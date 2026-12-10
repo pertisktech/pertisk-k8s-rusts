@@ -1,16 +1,11 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 
-use k8s_transport::{SessionRequest, StreamOp, PORT_FORWARD_V1, REMOTE_COMMAND_V5};
-
-use crate::ApiError;
+use k8s_transport::{CommandStream, SessionRequest, StreamOp, PORT_FORWARD_V1, REMOTE_COMMAND_V5};
 
 pub const PROTOCOL_HEADER: &str = "x-stream-protocol-version";
-
-const STDOUT: u8 = 1;
-const STDERR: u8 = 2;
-const ERROR: u8 = 3;
-const CLOSE: u8 = 255;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecOutput {
@@ -18,6 +13,8 @@ pub struct ExecOutput {
     pub stderr: Vec<u8>,
     pub message: String,
     pub code: u8,
+    /// Terminal size accepted on the resize stream, `WIDTHxHEIGHT`.
+    pub resize: String,
 }
 
 pub fn check_protocol(header: Option<&str>) -> Result<(), String> {
@@ -50,14 +47,129 @@ fn check_stream(op: StreamOp, header: Option<&str>) -> Result<(), String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PodAction {
     Exec,
+    Attach,
     Log,
     PortForward,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecChannel {
+    Open,
+    StdIn,
+    StdOut,
+    StdErr,
+    Error,
+    Resize,
+    Close,
+}
+
+pub struct ChannelSession {
+    command: Vec<String>,
+    state: Mutex<SessionState>,
+    resize: Mutex<String>,
+    ready: Condvar,
+}
+
+struct SessionState {
+    output: Option<ExecOutput>,
+    stdin_sent: bool,
+}
+
+impl ChannelSession {
+    pub fn new(command: Vec<String>) -> Self {
+        Self {
+            command,
+            state: Mutex::new(SessionState {
+                output: None,
+                stdin_sent: false,
+            }),
+            resize: Mutex::new(String::new()),
+            ready: Condvar::new(),
+        }
+    }
+
+    pub fn command(&self) -> &[String] {
+        &self.command
+    }
+
+    pub fn accept_stdin(&self) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        if state.stdin_sent {
+            return false;
+        }
+        state.stdin_sent = true;
+        true
+    }
+
+    pub fn finish(&self, mut output: ExecOutput) {
+        if output.resize.is_empty() {
+            output.resize = self.resize.lock().unwrap_or_else(|err| err.into_inner()).clone();
+        }
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        state.output = Some(output);
+        self.ready.notify_all();
+    }
+
+    pub fn wait(&self) -> Result<ExecOutput, String> {
+        let state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        let (state, timeout) = self
+            .ready
+            .wait_timeout_while(state, Duration::from_secs(8), |state| state.output.is_none())
+            .unwrap_or_else(|err| err.into_inner());
+        if timeout.timed_out() {
+            return Err("exec stream timed out waiting for the process".into());
+        }
+        state
+            .output
+            .clone()
+            .ok_or_else(|| "exec stream closed without a status".into())
+    }
+
+    pub fn set_resize(&self, text: String) {
+        *self.resize.lock().unwrap_or_else(|err| err.into_inner()) = text;
+    }
+}
+
+pub fn exec_channel(query: &str) -> Result<ExecChannel, String> {
+    let Some(stream) = query_value(query, "stream") else {
+        return Err("exec requires stream=".into());
+    };
+    let id = |stream: CommandStream| stream.id().to_string();
+    if stream == "open" {
+        Ok(ExecChannel::Open)
+    } else if stream == id(CommandStream::StdIn) {
+        Ok(ExecChannel::StdIn)
+    } else if stream == id(CommandStream::StdOut) {
+        Ok(ExecChannel::StdOut)
+    } else if stream == id(CommandStream::StdErr) {
+        Ok(ExecChannel::StdErr)
+    } else if stream == id(CommandStream::Error) {
+        Ok(ExecChannel::Error)
+    } else if stream == id(CommandStream::Resize) {
+        Ok(ExecChannel::Resize)
+    } else if stream == id(CommandStream::Close) {
+        Ok(ExecChannel::Close)
+    } else {
+        Err(format!("unknown exec stream {stream}"))
+    }
+}
+
+pub fn session_id(query: &str) -> Option<u64> {
+    query_value(query, "session")?.parse().ok()
+}
+
+pub fn resize_text(body: &[u8]) -> Result<String, String> {
+    let value: serde_json::Value = serde_json::from_slice(body).map_err(|err| err.to_string())?;
+    let width = value["width"].as_u64().ok_or_else(|| "resize requires width".to_string())?;
+    let height = value["height"].as_u64().ok_or_else(|| "resize requires height".to_string())?;
+    Ok(format!("{width}x{height}"))
 }
 
 pub fn pod_action(path: &str) -> Option<(String, String, PodAction)> {
     let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
     let action = match parts.as_slice() {
         ["api", "v1", "namespaces", _, "pods", _, "exec"] => PodAction::Exec,
+        ["api", "v1", "namespaces", _, "pods", _, "attach"] => PodAction::Attach,
         ["api", "v1", "namespaces", _, "pods", _, "log"] => PodAction::Log,
         ["api", "v1", "namespaces", _, "pods", _, "portforward"] => PodAction::PortForward,
         _ => return None,
@@ -66,10 +178,16 @@ pub fn pod_action(path: &str) -> Option<(String, String, PodAction)> {
 }
 
 pub fn query_port(query: &str) -> Option<u16> {
+    query_value(query, "port")
+        .or_else(|| query_value(query, "ports"))
+        .and_then(|value| value.parse().ok())
+}
+
+fn query_value(query: &str, key: &str) -> Option<String> {
     query.split('&').find_map(|pair| {
-        let (key, value) = pair.split_once('=')?;
-        if key == "port" || key == "ports" {
-            value.parse().ok()
+        let (name, value) = pair.split_once('=')?;
+        if name == key {
+            Some(percent_decode(value))
         } else {
             None
         }
@@ -139,9 +257,15 @@ pub fn commands_from_query(query: &str) -> Vec<String> {
         .collect()
 }
 
-pub fn run_local(argv: &[String], stdin: &[u8]) -> Vec<u8> {
+pub fn capture_output(argv: &[String], stdin: &[u8]) -> ExecOutput {
     if argv.is_empty() {
-        return encode(b"", b"", "command is required", 1);
+        return ExecOutput {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            message: "command is required".into(),
+            code: 1,
+            resize: String::new(),
+        };
     }
     let mut child = match Command::new(&argv[0])
         .args(&argv[1..])
@@ -151,7 +275,15 @@ pub fn run_local(argv: &[String], stdin: &[u8]) -> Vec<u8> {
         .spawn()
     {
         Ok(child) => child,
-        Err(err) => return encode(b"", b"", &format!("exec: {err}"), 127),
+        Err(err) => {
+            return ExecOutput {
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                message: format!("exec: {err}"),
+                code: 127,
+                resize: String::new(),
+            };
+        }
     };
     if let Some(mut pipe) = child.stdin.take() {
         let _ = pipe.write_all(stdin);
@@ -159,66 +291,22 @@ pub fn run_local(argv: &[String], stdin: &[u8]) -> Vec<u8> {
     match child.wait_with_output() {
         Ok(output) => {
             let code = output.status.code().unwrap_or(1);
-            let code = u8::try_from(code).unwrap_or(1);
-            encode(&output.stdout, &output.stderr, "", code)
+            ExecOutput {
+                stdout: output.stdout,
+                stderr: output.stderr,
+                message: String::new(),
+                code: u8::try_from(code).unwrap_or(1),
+                resize: String::new(),
+            }
         }
-        Err(err) => encode(b"", b"", &err.to_string(), 1),
+        Err(err) => ExecOutput {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            message: err.to_string(),
+            code: 1,
+            resize: String::new(),
+        },
     }
-}
-
-pub fn decode_output(bytes: &[u8]) -> Result<ExecOutput, ApiError> {
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    let mut message = String::new();
-    let mut code = None;
-    let mut rest = bytes;
-    while !rest.is_empty() {
-        if rest.len() < 5 {
-            return Err(ApiError::message("truncated exec frame"));
-        }
-        let id = rest[0];
-        let len = u32::from_be_bytes(rest[1..5].try_into().unwrap()) as usize;
-        rest = &rest[5..];
-        if rest.len() < len {
-            return Err(ApiError::message("truncated exec frame"));
-        }
-        let payload = &rest[..len];
-        rest = &rest[len..];
-        match id {
-            STDOUT => stdout.extend_from_slice(payload),
-            STDERR => stderr.extend_from_slice(payload),
-            ERROR => message = String::from_utf8_lossy(payload).into_owned(),
-            CLOSE => code = Some(*payload.first().unwrap_or(&1)),
-            _ => {}
-        }
-    }
-    let Some(code) = code else {
-        return Err(ApiError::message("exec session closed without a status"));
-    };
-    Ok(ExecOutput {
-        stdout,
-        stderr,
-        message,
-        code,
-    })
-}
-
-fn encode(stdout: &[u8], stderr: &[u8], message: &str, code: u8) -> Vec<u8> {
-    let mut out = Vec::new();
-    push(&mut out, STDOUT, stdout);
-    push(&mut out, STDERR, stderr);
-    if !message.is_empty() {
-        push(&mut out, ERROR, message.as_bytes());
-    }
-    push(&mut out, CLOSE, &[code]);
-    out
-}
-
-fn push(out: &mut Vec<u8>, id: u8, data: &[u8]) {
-    let data = if data.len() > 1024 * 1024 { &data[..1024 * 1024] } else { data };
-    out.push(id);
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    out.extend_from_slice(data);
 }
 
 fn percent_encode(value: &str) -> String {
@@ -261,11 +349,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn echo_is_framed_on_stdout() {
-        let framed = run_local(&["echo".into(), "hello".into()], b"");
-        let output = decode_output(&framed).unwrap();
+    fn echo_splits_stdout_from_stderr() {
+        let output = capture_output(
+            &["/bin/sh".into(), "-c".into(), "echo hello; echo fail >&2".into()],
+            b"",
+        );
         assert_eq!(output.stdout, b"hello\n");
+        assert_eq!(output.stderr, b"fail\n");
         assert_eq!(output.code, 0);
+        assert_eq!(resize_text(br#"{"width":80,"height":24}"#).unwrap(), "80x24");
+        assert_eq!(exec_channel("stream=1").unwrap(), ExecChannel::StdOut);
+        assert_eq!(exec_channel("stream=255").unwrap(), ExecChannel::Close);
     }
 
     #[test]

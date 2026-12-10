@@ -37,42 +37,179 @@ pub fn upload_kubelet_config(options: &RunOptions) -> Result<(), PhaseError> {
     put_configmap(options, "kubelet-config", "kubelet", &text)
 }
 
+const SHARED_CERTS: &[&str] = &[
+    "ca.crt",
+    "ca.key",
+    "apiserver.crt",
+    "apiserver.key",
+    "apiserver-kubelet-client.crt",
+    "apiserver-kubelet-client.key",
+    "front-proxy-ca.crt",
+    "front-proxy-ca.key",
+    "front-proxy-client.crt",
+    "front-proxy-client.key",
+    "etcd/ca.crt",
+    "etcd/ca.key",
+    "etcd/server.crt",
+    "etcd/server.key",
+    "etcd/peer.crt",
+    "etcd/peer.key",
+    "etcd/healthcheck-client.crt",
+    "etcd/healthcheck-client.key",
+    "apiserver-etcd-client.crt",
+    "apiserver-etcd-client.key",
+    "sa.pub",
+    "sa.key",
+];
+
+const NODE_LOCAL_CERTS: &[&str] = &[
+    "apiserver.crt",
+    "apiserver.key",
+    "etcd/server.crt",
+    "etcd/server.key",
+    "etcd/peer.crt",
+    "etcd/peer.key",
+];
+
 pub fn upload_certs(options: &RunOptions) -> Result<(), PhaseError> {
-    let mut data = serde_json::Map::new();
-    for relative in [
-        "ca.crt",
-        "ca.key",
-        "apiserver.crt",
-        "apiserver.key",
-        "apiserver-kubelet-client.crt",
-        "apiserver-kubelet-client.key",
-        "front-proxy-ca.crt",
-        "front-proxy-ca.key",
-        "front-proxy-client.crt",
-        "front-proxy-client.key",
-        "etcd/ca.crt",
-        "etcd/ca.key",
-        "etcd/server.crt",
-        "etcd/server.key",
-        "etcd/peer.crt",
-        "etcd/peer.key",
-        "etcd/healthcheck-client.crt",
-        "etcd/healthcheck-client.key",
-        "apiserver-etcd-client.crt",
-        "apiserver-etcd-client.key",
-        "sa.pub",
-        "sa.key",
-    ] {
+    let mut files = serde_json::Map::new();
+    for relative in SHARED_CERTS {
         let bytes = std::fs::read(options.pki(relative)).map_err(|err| {
             PhaseError::new(format!("read {}: {err}", options.pki(relative).display()))
         })?;
-        let key = relative.replace('/', "-");
-        data.insert(
-            key,
+        files.insert(
+            (*relative).to_string(),
             json!(base64::engine::general_purpose::STANDARD.encode(bytes)),
         );
     }
+    let key = options.certificate_key.trim();
+    if !key.is_empty() {
+        let plain = serde_json::to_vec(&files).map_err(|err| PhaseError::new(err.to_string()))?;
+        let sealed = crate::sealed::seal(key, &plain)?;
+        let mut data = serde_json::Map::new();
+        data.insert("encrypted".into(), json!(sealed));
+        crate::layout::write_text(&options.root.join("certificate-key"), &format!("{key}\n"), true)?;
+        return put_secret(options, "kubeadm-certs", "Opaque", data);
+    }
+    let mut data = serde_json::Map::new();
+    for (relative, value) in files {
+        data.insert(relative.replace('/', "-"), value);
+    }
     put_secret(options, "kubeadm-certs", "Opaque", data)
+}
+
+pub fn download_certs(options: &RunOptions) -> Result<(), PhaseError> {
+    let key = options.certificate_key.trim();
+    if key.is_empty() {
+        return Err(PhaseError::new(
+            "control-plane-prepare/download-certs: pass --certificate-key",
+        ));
+    }
+    let (addr, server_name, ca) = discover_verified_ca(options)?;
+    let sealed = Client::download_sealed_certs(addr, &server_name, &ca, options.token.trim())
+        .map_err(phase)?;
+    let plain = crate::sealed::open(key, &sealed).map_err(|err| {
+        PhaseError::new(format!("control-plane-prepare/download-certs: {err}"))
+    })?;
+    let files: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&plain).map_err(|err| {
+            PhaseError::new(format!(
+                "control-plane-prepare/download-certs: sealed certificates are malformed: {err}"
+            ))
+        })?;
+    for (relative, value) in &files {
+        if NODE_LOCAL_CERTS.contains(&relative.as_str()) {
+            continue;
+        }
+        let Some(encoded) = value.as_str() else {
+            return Err(PhaseError::new(format!(
+                "control-plane-prepare/download-certs: {relative} is missing"
+            )));
+        };
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded.trim())
+            .map_err(|err| {
+                PhaseError::new(format!(
+                    "control-plane-prepare/download-certs: {relative}: {err}"
+                ))
+            })?;
+        let text = String::from_utf8(bytes).map_err(|err| {
+            PhaseError::new(format!(
+                "control-plane-prepare/download-certs: {relative}: {err}"
+            ))
+        })?;
+        crate::layout::write_text(
+            &options.pki(relative),
+            &text,
+            relative.ends_with(".key"),
+        )?;
+    }
+    let written = crate::layout::read_to_string(&options.pki("ca.crt"))?;
+    if crate::pki::certificate_hash(&written)? != crate::pki::certificate_hash(&ca)? {
+        return Err(PhaseError::new(
+            "control-plane-prepare/download-certs: downloaded CA does not match discovery",
+        ));
+    }
+    Ok(())
+}
+
+pub fn check_etcd(options: &RunOptions) -> Result<(), PhaseError> {
+    let client = admin_client(options)?;
+    let mut last = String::from("kube-apiserver did not answer");
+    for _ in 0..10 {
+        match client.request("GET", "/healthz", b"", Duration::from_millis(500)) {
+            Ok((200, body)) if String::from_utf8_lossy(&body).contains("ok") => return Ok(()),
+            Ok((status, body)) => {
+                last = format!("HTTP {status}: {}", String::from_utf8_lossy(&body));
+            }
+            Err(ApiError::Unreachable(err)) => last = err,
+            Err(err) => return Err(phase(err)),
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err(PhaseError::new(format!(
+        "check-etcd: {last}; etcd is not healthy"
+    )))
+}
+
+pub fn join_etcd(options: &RunOptions) -> Result<(), PhaseError> {
+    let client = admin_client(options)?;
+    let path = "/api/v1/namespaces/kube-system/configmaps/etcd-members";
+    let mut object = match client.get_json(path) {
+        Ok(object) => object,
+        Err(ApiError::Status { code: 404, .. }) => json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "etcd-members", "namespace": "kube-system"},
+            "data": {}
+        }),
+        Err(err) => return Err(phase(err)),
+    };
+    object["data"][&options.node_name] = json!("existing");
+    client.put_json(path, &object).map_err(phase)?;
+    crate::layout::write_text(
+        &options.root.join("etcd-member"),
+        &format!("{}\n", options.node_name),
+        false,
+    )
+}
+
+pub fn confirm_etcd_member(options: &RunOptions) -> Result<(), PhaseError> {
+    let manifest = read_to_string(&options.manifest("etcd.yaml"))?;
+    if !manifest.contains("--initial-cluster-state=existing") {
+        return Err(PhaseError::new(
+            "control-plane-join/etcd: etcd manifest is not joining an existing cluster",
+        ));
+    }
+    let object = admin_client(options)?
+        .get_json("/api/v1/namespaces/kube-system/configmaps/etcd-members")
+        .map_err(phase)?;
+    if object["data"][&options.node_name].as_str() != Some("existing") {
+        return Err(PhaseError::new(
+            "control-plane-join/etcd: etcd member was not recorded",
+        ));
+    }
+    Ok(())
 }
 
 pub fn upload_bootstrap_token_best_effort(options: &RunOptions) -> Result<(), PhaseError> {
@@ -138,6 +275,20 @@ pub fn bootstrap_worker(options: &RunOptions) -> Result<(), PhaseError> {
     if kubeconfig_path.is_file() {
         return Ok(());
     }
+    let (addr, server_name, ca) = discover_verified_ca(options)?;
+    let (cert, key) = Client::bootstrap_kubelet_cert(
+        addr,
+        &server_name,
+        &ca,
+        options.token.trim(),
+        &options.node_name,
+    )
+    .map_err(phase)?;
+    crate::layout::write_text(&options.pki("ca.crt"), &ca, false)?;
+    crate::kubeconfig::kubelet_material(options, &ca, &cert, &key)
+}
+
+fn discover_verified_ca(options: &RunOptions) -> Result<(std::net::SocketAddr, String, String), PhaseError> {
     let token = options.token.trim();
     if token.is_empty() || options.discovery_hash.trim().is_empty() {
         return Err(PhaseError::new(
@@ -147,7 +298,7 @@ pub fn bootstrap_worker(options: &RunOptions) -> Result<(), PhaseError> {
     let addr: std::net::SocketAddr = options.api_server().parse().map_err(|err| {
         PhaseError::new(format!("join: API server address {}: {err}", options.api_server()))
     })?;
-    let ca = k8s_api::Client::discover_cluster_ca(addr).map_err(phase)?;
+    let ca = Client::discover_cluster_ca(addr).map_err(phase)?;
     let got = crate::pki::certificate_hash(&ca)?;
     if !got.eq_ignore_ascii_case(options.discovery_hash.trim()) {
         return Err(PhaseError::new(format!(
@@ -160,16 +311,7 @@ pub fn bootstrap_worker(options: &RunOptions) -> Result<(), PhaseError> {
     } else {
         options.advertise_address.clone()
     };
-    let (cert, key) = k8s_api::Client::bootstrap_kubelet_cert(
-        addr,
-        &server_name,
-        &ca,
-        token,
-        &options.node_name,
-    )
-    .map_err(phase)?;
-    crate::layout::write_text(&options.pki("ca.crt"), &ca, false)?;
-    crate::kubeconfig::kubelet_material(options, &ca, &cert, &key)
+    Ok((addr, server_name, ca))
 }
 
 pub fn mark_control_plane(options: &RunOptions) -> Result<(), PhaseError> {

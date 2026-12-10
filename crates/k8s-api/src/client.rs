@@ -136,35 +136,46 @@ impl Client {
             "/api/v1/namespaces/{namespace}/pods/{name}/exec?{}",
             crate::exec::exec_query(command)
         );
-        let client = self.clone();
+        self.open_exec_streams(&path, protocol)
+    }
+
+    pub fn attach_pod(
+        &self,
+        namespace: &str,
+        name: &str,
+        protocol: &str,
+    ) -> Result<crate::exec::ExecOutput, ApiError> {
+        let path = format!("/api/v1/namespaces/{namespace}/pods/{name}/attach");
+        self.open_exec_streams(&path, protocol)
+    }
+
+    fn open_exec_streams(&self, path: &str, protocol: &str) -> Result<crate::exec::ExecOutput, ApiError> {
+        install_crypto();
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in load_certs(&self.ca_pem)? {
+            roots.add(cert).map_err(ApiError::message)?;
+        }
+        let mut tls = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(load_certs(&self.cert_pem)?, load_key(&self.key_pem)?)
+            .map_err(ApiError::message)?;
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let addr = self.addr;
+        let server_name = self.server_name.clone();
+        let path = path.to_string();
         let protocol = protocol.to_string();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(ApiError::message)?;
-        let (status, body) = runtime.block_on(async move {
+        runtime.block_on(async move {
             tokio::time::timeout(
                 Duration::from_secs(15),
-                client.exchange(
-                    "POST",
-                    &path,
-                    b"",
-                    &[
-                        (crate::exec::PROTOCOL_HEADER, protocol.as_str()),
-                        ("content-type", "application/octet-stream"),
-                    ],
-                ),
+                exec_channels(addr, &server_name, tls, &path, &protocol),
             )
             .await
-            .map_err(|_| ApiError::Unreachable(format!("timed out talking to {}", client.addr)))?
-        })?;
-        if status >= 400 {
-            return Err(ApiError::Status {
-                code: status,
-                body: String::from_utf8_lossy(&body).into_owned(),
-            });
-        }
-        crate::exec::decode_output(&body)
+            .map_err(|_| ApiError::Unreachable(format!("timed out talking to {addr}")))?
+        })
     }
 
     pub fn get_json(&self, path: &str) -> Result<serde_json::Value, ApiError> {
@@ -275,6 +286,36 @@ impl Client {
             .ok_or_else(|| ApiError::message("bootstrap response has no key"))?
             .to_string();
         Ok((cert, key))
+    }
+
+    /// Download the sealed control-plane certificate bundle with a bootstrap token.
+    pub fn download_sealed_certs(
+        addr: SocketAddr,
+        server_name: &str,
+        ca_pem: &str,
+        token: &str,
+    ) -> Result<String, ApiError> {
+        let authorization = format!("Bearer {token}");
+        let (status, response) = block_round_trip(
+            addr,
+            server_name,
+            anonymous_client_config(ca_pem)?,
+            "GET",
+            "/api/v1/bootstrap/certs",
+            b"",
+            &[("authorization", authorization.as_str())],
+        )?;
+        if status >= 400 {
+            return Err(ApiError::Status {
+                code: status,
+                body: String::from_utf8_lossy(&response).into_owned(),
+            });
+        }
+        let parsed: serde_json::Value = serde_json::from_slice(&response).map_err(ApiError::message)?;
+        parsed["encrypted"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| ApiError::message("bootstrap certs response has no encrypted bundle"))
     }
 
     /// Hold one HTTP/3 connection open and read newline-delimited watch events.
@@ -582,6 +623,175 @@ async fn http_round_trip(
     let (result, _) = tokio::join!(request, drive);
     endpoint.close(0u32.into(), b"done");
     result
+}
+
+async fn exec_channels(
+    addr: SocketAddr,
+    server_name: &str,
+    tls: rustls::ClientConfig,
+    path: &str,
+    protocol: &str,
+) -> Result<crate::exec::ExecOutput, ApiError> {
+    let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse().expect("unspecified"))
+        .map_err(|err| ApiError::Unreachable(err.to_string()))?;
+    let crypto = QuicClientConfig::try_from(tls).map_err(ApiError::message)?;
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
+    let connection = endpoint
+        .connect(addr, server_name)
+        .map_err(|err| ApiError::Unreachable(err.to_string()))?
+        .await
+        .map_err(|err| ApiError::Unreachable(err.to_string()))?;
+    let (mut driver, mut send_request) = h3::client::new(h3_quinn::Connection::new(connection))
+        .await
+        .map_err(ApiError::message)?;
+    let drive = async move { futures::future::poll_fn(|cx| driver.poll_close(cx)).await };
+    let mut drive = std::pin::pin!(drive);
+    let headers = [
+        (crate::exec::PROTOCOL_HEADER, protocol),
+        ("content-type", "application/octet-stream"),
+    ];
+    let joiner = if path.contains('?') { "&" } else { "?" };
+    let (status, body) = channel_round(
+        &mut send_request,
+        &mut drive,
+        server_name,
+        "POST",
+        &format!("{path}{joiner}stream=open"),
+        b"",
+        &headers,
+    )
+    .await?;
+    if status >= 400 {
+        endpoint.close(0u32.into(), b"done");
+        return Err(ApiError::Status {
+            code: status,
+            body: String::from_utf8_lossy(&body).into_owned(),
+        });
+    }
+    let session = String::from_utf8_lossy(&body).trim().to_string();
+    let base = format!("{path}{joiner}session={session}");
+    let resize_stream = k8s_transport::CommandStream::Resize.id();
+    let stdin_stream = k8s_transport::CommandStream::StdIn.id();
+    let stdout_stream = k8s_transport::CommandStream::StdOut.id();
+    let stderr_stream = k8s_transport::CommandStream::StdErr.id();
+    let error_stream = k8s_transport::CommandStream::Error.id();
+    let close_stream = k8s_transport::CommandStream::Close.id();
+    let (_, resize) = channel_round(
+        &mut send_request,
+        &mut drive,
+        server_name,
+        "POST",
+        &format!("{base}&stream={resize_stream}"),
+        br#"{"width":80,"height":24}"#,
+        &headers,
+    )
+    .await?;
+    let _ = channel_round(
+        &mut send_request,
+        &mut drive,
+        server_name,
+        "POST",
+        &format!("{base}&stream={stdin_stream}"),
+        b"",
+        &headers,
+    )
+    .await?;
+    let (_, stdout) = channel_round(
+        &mut send_request,
+        &mut drive,
+        server_name,
+        "GET",
+        &format!("{base}&stream={stdout_stream}"),
+        b"",
+        &headers,
+    )
+    .await?;
+    let (_, stderr) = channel_round(
+        &mut send_request,
+        &mut drive,
+        server_name,
+        "GET",
+        &format!("{base}&stream={stderr_stream}"),
+        b"",
+        &headers,
+    )
+    .await?;
+    let (_, message) = channel_round(
+        &mut send_request,
+        &mut drive,
+        server_name,
+        "GET",
+        &format!("{base}&stream={error_stream}"),
+        b"",
+        &headers,
+    )
+    .await?;
+    let (_, close) = channel_round(
+        &mut send_request,
+        &mut drive,
+        server_name,
+        "GET",
+        &format!("{base}&stream={close_stream}"),
+        b"",
+        &headers,
+    )
+    .await?;
+    endpoint.close(0u32.into(), b"done");
+    Ok(crate::exec::ExecOutput {
+        stdout,
+        stderr,
+        message: String::from_utf8_lossy(&message).into_owned(),
+        code: close.first().copied().unwrap_or(1),
+        resize: String::from_utf8_lossy(&resize).into_owned(),
+    })
+}
+
+async fn channel_round(
+    send_request: &mut h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    drive: &mut std::pin::Pin<&mut impl std::future::Future<Output = impl std::fmt::Display>>,
+    server_name: &str,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    headers: &[(&str, &str)],
+) -> Result<(u16, Vec<u8>), ApiError> {
+    let payload = Bytes::copy_from_slice(body);
+    let mut builder = http::Request::builder()
+        .method(method)
+        .uri(format!("https://{server_name}{path}"));
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    let request = builder.body(()).map_err(ApiError::message)?;
+    let request = async {
+        let mut stream = send_request
+            .send_request(request)
+            .await
+            .map_err(ApiError::message)?;
+        if !payload.is_empty() {
+            stream.send_data(payload).await.map_err(ApiError::message)?;
+        }
+        stream.finish().await.map_err(ApiError::message)?;
+        let response = stream.recv_response().await.map_err(ApiError::message)?;
+        let status = response.status().as_u16();
+        let mut payload = Vec::new();
+        while let Some(mut chunk) = stream.recv_data().await.map_err(ApiError::message)? {
+            use bytes::Buf;
+            let bytes = chunk.copy_to_bytes(chunk.remaining());
+            payload.extend_from_slice(&bytes);
+        }
+        if status >= 400 {
+            return Err(ApiError::Status {
+                code: status,
+                body: String::from_utf8_lossy(&payload).into_owned(),
+            });
+        }
+        Ok((status, payload))
+    };
+    tokio::select! {
+        result = request => result,
+        err = drive.as_mut() => Err(ApiError::message(format!("exec connection closed: {err}"))),
+    }
 }
 
 pub(crate) enum WatchNote {

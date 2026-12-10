@@ -19,13 +19,20 @@ pub fn scheduler_sync_once(kubeconfig: &Path) -> Result<String, ApiError> {
 pub fn proxy_sync_once(kubeconfig: &Path, root: &Path) -> Result<String, ApiError> {
     let client = Client::from_kubeconfig_file(kubeconfig)?;
     let rules = sync_proxy(&client)?;
+    let mut text = rules;
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    for forward in crate::forward::program(&text) {
+        text.push_str(&format!("FORWARD {} -> {}\n", forward.local, forward.backend));
+    }
     let path = root.join("kube-proxy-rules");
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(ApiError::message)?;
     }
-    std::fs::write(&path, &rules)
+    std::fs::write(&path, &text)
         .map_err(|err| ApiError::message(format!("write {}: {err}", path.display())))?;
-    Ok(rules)
+    Ok(text)
 }
 
 pub fn sync_controllers(client: &Client) -> Result<String, ApiError> {
@@ -92,10 +99,12 @@ pub fn sync_proxy(client: &Client) -> Result<String, ApiError> {
         let endpoints = client
             .get_json(&format!("/api/v1/namespaces/{namespace}/endpoints/{name}"))
             .unwrap_or(Value::Null);
-        let addresses = endpoint_targets(&endpoints);
         let ports = service["spec"]["ports"].as_array().cloned().unwrap_or_default();
         if ports.is_empty() {
-            lines.push(format!("SERVICE {namespace}/{name} {cluster_ip} -> {addresses}"));
+            lines.push(format!(
+                "SERVICE {namespace}/{name} {cluster_ip} -> {}",
+                endpoint_targets(&endpoints, "TCP", 0)
+            ));
             continue;
         }
         for port in ports {
@@ -105,7 +114,10 @@ pub fn sync_proxy(client: &Client) -> Result<String, ApiError> {
                 Some(port) if !cluster_ip.is_empty() => format!("{cluster_ip}:{port}/{protocol}"),
                 _ => format!("{namespace}/{name}/{protocol}"),
             };
-            lines.push(format!("SERVICE {namespace}/{name} {cluster} -> {addresses}"));
+            lines.push(format!(
+                "SERVICE {namespace}/{name} {cluster} -> {}",
+                endpoint_targets(&endpoints, protocol, number.unwrap_or(0))
+            ));
         }
     }
     lines.push(String::new());
@@ -294,18 +306,30 @@ fn labels_match(pod_labels: &Value, selector: &serde_json::Map<String, Value>) -
     selector.iter().all(|(key, expected)| pod_labels.get(key) == Some(expected))
 }
 
-fn endpoint_targets(endpoints: &Value) -> String {
+fn endpoint_targets(endpoints: &Value, protocol: &str, service_port: u64) -> String {
     let Some(addresses) = endpoints["subsets"][0]["addresses"].as_array() else {
         return "no endpoints".into();
     };
     if addresses.is_empty() {
         return "no endpoints".into();
     }
+    let target_port = endpoints["subsets"][0]["ports"]
+        .as_array()
+        .and_then(|ports| {
+            ports.iter().find(|port| {
+                port["protocol"]
+                    .as_str()
+                    .unwrap_or("TCP")
+                    .eq_ignore_ascii_case(protocol)
+            })
+        })
+        .and_then(|port| number(&port["port"]))
+        .unwrap_or(service_port);
     addresses
         .iter()
         .map(|address| {
             format!(
-                "{}@{}",
+                "{}:{target_port}@{}",
                 address["ip"].as_str().unwrap_or(""),
                 address["nodeName"].as_str().unwrap_or("")
             )

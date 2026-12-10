@@ -17,7 +17,11 @@ pub fn etcd(options: &RunOptions) -> Result<(), PhaseError> {
             &format!("--listen-peer-urls={peer}"),
             &format!("--initial-advertise-peer-urls={peer}"),
             &format!("--initial-cluster={}={peer}", options.node_name),
-            "--initial-cluster-state=new",
+            if options.control_plane {
+                "--initial-cluster-state=existing"
+            } else {
+                "--initial-cluster-state=new"
+            },
             "--data-dir=/var/lib/etcd",
             "--cert-file=/etc/kubernetes/pki/etcd/server.crt",
             "--key-file=/etc/kubernetes/pki/etcd/server.key",

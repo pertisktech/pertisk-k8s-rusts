@@ -17,8 +17,8 @@ Target release is Kubernetes 1.38. The API is HTTP/3. Exec, logs, and port-forwa
 - [x] Init writes PKI, kubeconfigs, static pod manifests, kubelet config, and the join command under `--root-dir` (default `kubernetes/`)
 - [x] Idempotent certificates and kubeconfigs; reset deletes what init wrote
 - [x] Upload config, certificates, the bootstrap token, control-plane labels, and addon manifests when kube-apiserver is listening
-- [x] Join: a worker uses the token and CA hash, then kubelet registers
-- [ ] Upgrade apply and upgrade node
+- [x] Join: a worker uses the token and CA hash, then kubelet registers. `--control-plane --certificate-key` downloads the sealed certificates, writes this node's control-plane files, and marks the node
+- [x] Upgrade apply and upgrade node
 
 ## 3. HTTP/3 API
 
@@ -26,7 +26,7 @@ Target release is Kubernetes 1.38. The API is HTTP/3. Exec, logs, and port-forwa
 - [x] Nodes, namespaces, pods, services, endpoints, configmaps, secrets, deployments, daemonsets
 - [x] `kubectl get` and `kubectl apply`
 - [x] Watches as long-lived HTTP/3 streams
-- [ ] Replace the in-memory store with etcd over gRPC
+- [x] Replace the in-memory store with etcd over gRPC
 - [ ] Authentication beyond "certificate signed by the cluster CA"
 
 ## 4. Control plane loops
@@ -35,7 +35,7 @@ Target release is Kubernetes 1.38. The API is HTTP/3. Exec, logs, and port-forwa
 - [x] Scheduler binds pods that have no node to a Ready node
 - [x] kube-proxy writes `kube-proxy-rules` from Endpoints
 - [x] Controllers, scheduler, kubelet, and kube-proxy follow watches instead of `--once`
-- [ ] kube-proxy programs host forwarding, not only a rules file
+- [x] kube-proxy programs host forwarding, not only a rules file
 
 ## 5. Kubelet and node streams
 
@@ -45,9 +45,9 @@ Target release is Kubernetes 1.38. The API is HTTP/3. Exec, logs, and port-forwa
 - [x] `kubectl logs` and `kubectl port-forward` (`portforward.k8s.io`)
 - [x] Kubelet starts a pod `command` in `pods/<namespace>/<name>/` and stores its output
 - [x] Run that process in its own network namespace, not on the host network
-- [ ] Pull and run container images; today a pod with only an image is skipped
-- [ ] Start host-network static pods (etcd, kube-apiserver, controller-manager, scheduler) without fighting a process that is already bound to the same port
-- [ ] Attach, resize, and separate QUIC streams per channel (stdin, stdout, stderr, error, resize, close)
+- [x] Pull a container image and run its entrypoint from the unpacked root
+- [x] Start host-network static pods (etcd, kube-apiserver, controller-manager, scheduler) without fighting a process that is already bound to the same port
+- [x] Attach, resize, and separate QUIC streams per channel (stdin, stdout, stderr, error, resize, close)
 
 ## 6. A cluster you can start from this checkout
 

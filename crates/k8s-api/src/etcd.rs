@@ -1,0 +1,748 @@
+//! A single-node etcd v3 key-value server.
+//!
+//! kube-apiserver talks to it with the etcd gRPC methods `Range`, `Put`, and
+//! `DeleteRange`. Keys are persisted under the data directory, so a new
+//! process sees the same objects. There is no Raft and no TLS: the listener is
+//! on loopback.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Sender};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use bytes::Bytes;
+use serde::{Deserialize, Serialize};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc as async_mpsc, watch};
+
+use crate::ApiError;
+
+const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(crate) struct Server {
+    addr: SocketAddr,
+    shutdown: Option<watch::Sender<bool>>,
+    thread: Option<JoinHandle<()>>,
+    ephemeral: Option<PathBuf>,
+}
+
+impl Server {
+    pub(crate) fn start(dir: &Path) -> Result<Self, ApiError> {
+        Self::bind(dir, "127.0.0.1:0".parse().expect("loopback"), None)
+    }
+
+    fn bind(dir: &Path, addr: SocketAddr, ephemeral: Option<PathBuf>) -> Result<Self, ApiError> {
+        fs::create_dir_all(dir).map_err(ApiError::message)?;
+        let dir = dir.to_path_buf();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let thread = std::thread::spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(runtime) => runtime,
+                Err(err) => {
+                    let _ = ready_tx.send(Err(err.to_string()));
+                    return;
+                }
+            };
+            runtime.block_on(async move {
+                let listener = match TcpListener::bind(addr).await {
+                    Ok(listener) => listener,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err.to_string()));
+                        return;
+                    }
+                };
+                let bound = match listener.local_addr() {
+                    Ok(bound) => bound,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err.to_string()));
+                        return;
+                    }
+                };
+                let db = match Db::open(&dir) {
+                    Ok(db) => std::sync::Arc::new(tokio::sync::Mutex::new(db)),
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err));
+                        return;
+                    }
+                };
+                let _ = ready_tx.send(Ok(bound));
+                accept_loop(listener, db, shutdown_rx).await;
+            });
+        });
+        let addr = ready_rx
+            .recv()
+            .map_err(|err| ApiError::message(err))?
+            .map_err(ApiError::message)?;
+        Ok(Self {
+            addr,
+            shutdown: Some(shutdown_tx),
+            thread: Some(thread),
+            ephemeral,
+        })
+    }
+
+    pub(crate) fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(true);
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        if let Some(dir) = self.ephemeral.take() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+pub(crate) struct Client {
+    jobs: async_mpsc::UnboundedSender<Job>,
+    thread: Option<JoinHandle<()>>,
+}
+
+struct Job {
+    path: String,
+    message: Vec<u8>,
+    reply: Sender<Result<Vec<u8>, String>>,
+}
+
+pub(crate) struct Kv {
+    pub value: Vec<u8>,
+    pub mod_revision: u64,
+}
+
+impl Client {
+    pub(crate) fn connect(addr: SocketAddr) -> Result<Self, ApiError> {
+        let (jobs_tx, jobs_rx) = async_mpsc::unbounded_channel();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(runtime) => runtime,
+                Err(err) => {
+                    let _ = ready_tx.send(Err(err.to_string()));
+                    return;
+                }
+            };
+            runtime.block_on(run_client(addr, jobs_rx, ready_tx));
+        });
+        ready_rx
+            .recv()
+            .map_err(|err| ApiError::message(err))?
+            .map_err(ApiError::message)?;
+        Ok(Self {
+            jobs: jobs_tx,
+            thread: Some(thread),
+        })
+    }
+
+    pub(crate) fn put(&self, key: &str, value: &[u8]) -> Result<u64, String> {
+        let body = self.call("/etcdserverpb.KV/Put", encode_put(key, value))?;
+        revision_of(&body)
+    }
+
+    pub(crate) fn range_exact(&self, key: &str) -> Result<Option<Kv>, String> {
+        let mut found = self.range(key, "")?;
+        Ok(found.pop())
+    }
+
+    pub(crate) fn range_prefix(&self, prefix: &str) -> Result<Vec<Kv>, String> {
+        self.range(prefix, &prefix_end(prefix))
+    }
+
+    pub(crate) fn delete(&self, key: &str) -> Result<bool, String> {
+        let body = self.call("/etcdserverpb.KV/DeleteRange", encode_delete(key))?;
+        let mut deleted = 0;
+        for (field, value) in read_fields(&body)? {
+            if field == 2 {
+                if let Field::Varint(count) = value {
+                    deleted = count;
+                }
+            }
+        }
+        Ok(deleted > 0)
+    }
+
+    fn range(&self, key: &str, range_end: &str) -> Result<Vec<Kv>, String> {
+        let body = self.call("/etcdserverpb.KV/Range", encode_range(key, range_end))?;
+        let mut found = Vec::new();
+        for (field, value) in read_fields(&body)? {
+            if field != 2 {
+                continue;
+            }
+            let Field::Bytes(kv) = value else { continue };
+            let mut key = Vec::new();
+            let mut raw = Vec::new();
+            let mut mod_revision = 0;
+            for (inner, inner_value) in read_fields(&kv)? {
+                match (inner, inner_value) {
+                    (1, Field::Bytes(bytes)) => key = bytes,
+                    (3, Field::Varint(revision)) => mod_revision = revision,
+                    (5, Field::Bytes(bytes)) => raw = bytes,
+                    _ => {}
+                }
+            }
+            let _ = key;
+            found.push(Kv {
+                value: raw,
+                mod_revision,
+            });
+        }
+        Ok(found)
+    }
+
+    fn call(&self, path: &str, message: Vec<u8>) -> Result<Vec<u8>, String> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.jobs
+            .send(Job {
+                path: path.to_string(),
+                message,
+                reply: reply_tx,
+            })
+            .map_err(|_| "etcd client stopped".to_string())?;
+        reply_rx
+            .recv_timeout(CALL_TIMEOUT)
+            .map_err(|_| "etcd call timed out".to_string())?
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        let (reply_tx, _reply_rx) = mpsc::channel();
+        let _ = self.jobs.send(Job {
+            path: String::new(),
+            message: Vec::new(),
+            reply: reply_tx,
+        });
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+async fn run_client(addr: SocketAddr, mut jobs: async_mpsc::UnboundedReceiver<Job>, ready: Sender<Result<(), String>>) {
+    let connected = async {
+        let stream = tokio::time::timeout(CALL_TIMEOUT, TcpStream::connect(addr))
+            .await
+            .map_err(|_| format!("etcd connect to {addr} timed out"))?
+            .map_err(|err| format!("etcd connect to {addr}: {err}"))?;
+        stream.set_nodelay(true).ok();
+        let (send, connection) = h2::client::handshake(stream)
+            .await
+            .map_err(|err| format!("etcd handshake: {err}"))?;
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        Ok::<_, String>(send)
+    };
+    let mut send = match connected.await {
+        Ok(send) => {
+            let _ = ready.send(Ok(()));
+            send
+        }
+        Err(err) => {
+            let _ = ready.send(Err(err));
+            return;
+        }
+    };
+    while let Some(job) = jobs.recv().await {
+        if job.path.is_empty() {
+            break;
+        }
+        let result = grpc_call(send, addr, &job.path, &job.message).await;
+        send = match result {
+            Ok((next, body)) => {
+                let _ = job.reply.send(Ok(body));
+                next
+            }
+            Err((Some(next), err)) => {
+                let _ = job.reply.send(Err(err));
+                next
+            }
+            Err((None, err)) => {
+                let _ = job.reply.send(Err(err));
+                break;
+            }
+        };
+    }
+}
+
+async fn grpc_call(
+    send: h2::client::SendRequest<Bytes>,
+    addr: SocketAddr,
+    path: &str,
+    message: &[u8],
+) -> Result<(h2::client::SendRequest<Bytes>, Vec<u8>), (Option<h2::client::SendRequest<Bytes>>, String)> {
+    let mut send = match send.ready().await {
+        Ok(send) => send,
+        Err(err) => return Err((None, format!("etcd ready: {err}"))),
+    };
+    let request = match http::Request::builder()
+        .method("POST")
+        .version(http::Version::HTTP_2)
+        .uri(format!("http://{addr}{path}"))
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .body(())
+    {
+        Ok(request) => request,
+        Err(err) => return Err((Some(send), err.to_string())),
+    };
+    let (response, mut stream) = match send.send_request(request, false) {
+        Ok(parts) => parts,
+        Err(err) => return Err((Some(send), format!("etcd send: {err}"))),
+    };
+    if let Err(err) = stream.send_data(Bytes::from(grpc_frame(message)), true) {
+        return Err((Some(send), format!("etcd send: {err}")));
+    }
+    let response = match response.await {
+        Ok(response) => response,
+        Err(err) => return Err((Some(send), format!("etcd response: {err}"))),
+    };
+    let (parts, mut body) = response.into_parts();
+    if parts.status != http::StatusCode::OK {
+        return Err((Some(send), format!("etcd HTTP {}", parts.status)));
+    }
+    let mut raw = Vec::new();
+    while let Some(chunk) = body.data().await {
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(err) => return Err((Some(send), format!("etcd body: {err}"))),
+        };
+        let len = chunk.len();
+        raw.extend_from_slice(&chunk);
+        let _ = body.flow_control().release_capacity(len);
+    }
+    let _ = body.trailers().await;
+    match grpc_message(&raw) {
+        Ok(message) => Ok((send, message)),
+        Err(err) => Err((Some(send), err)),
+    }
+}
+
+async fn accept_loop(
+    listener: TcpListener,
+    db: std::sync::Arc<tokio::sync::Mutex<Db>>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                let Ok((stream, _)) = accepted else { break };
+                stream.set_nodelay(true).ok();
+                let db = db.clone();
+                tokio::spawn(async move {
+                    let Ok(mut connection) = h2::server::handshake(stream).await else { return };
+                    while let Some(result) = connection.accept().await {
+                        let Ok((request, respond)) = result else { break };
+                        let db = db.clone();
+                        tokio::spawn(async move {
+                            let _ = serve_rpc(request, respond, db).await;
+                        });
+                    }
+                });
+            }
+        }
+    }
+}
+
+async fn serve_rpc(
+    request: http::Request<h2::RecvStream>,
+    mut respond: h2::server::SendResponse<Bytes>,
+    db: std::sync::Arc<tokio::sync::Mutex<Db>>,
+) -> Result<(), String> {
+    let path = request.uri().path().to_string();
+    let (parts, mut body) = request.into_parts();
+    let _ = parts;
+    let mut raw = Vec::new();
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.map_err(|err| err.to_string())?;
+        let len = chunk.len();
+        raw.extend_from_slice(&chunk);
+        let _ = body.flow_control().release_capacity(len);
+        if raw.len() > 16 * 1024 * 1024 {
+            return Err("etcd request is too large".into());
+        }
+    }
+    let message = grpc_message(&raw).unwrap_or_default();
+    let response = {
+        let mut db = db.lock().await;
+        match path.as_str() {
+            "/etcdserverpb.KV/Put" => db.put(&message),
+            "/etcdserverpb.KV/Range" => db.range(&message),
+            "/etcdserverpb.KV/DeleteRange" => db.delete(&message),
+            _ => Err(format!("unknown etcd method {path}")),
+        }
+    };
+    let payload = match response {
+        Ok(payload) => payload,
+        Err(err) => {
+            let _ = respond.send_response(grpc_status_response(&err), true);
+            return Err(err);
+        }
+    };
+    let mut stream = respond
+        .send_response(grpc_ok_response(), false)
+        .map_err(|err| err.to_string())?;
+    stream
+        .send_data(Bytes::from(grpc_frame(&payload)), true)
+        .map_err(|err| err.to_string())?;
+    Ok(())
+}
+
+struct Db {
+    path: PathBuf,
+    revision: u64,
+    keys: BTreeMap<String, Record>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Record {
+    mod_revision: u64,
+    create_revision: u64,
+    value: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Snapshot {
+    revision: u64,
+    keys: BTreeMap<String, Record>,
+}
+
+impl Db {
+    fn open(dir: &Path) -> Result<Self, String> {
+        let path = dir.join("kv.json");
+        if !path.exists() {
+            return Ok(Self {
+                path,
+                revision: 0,
+                keys: BTreeMap::new(),
+            });
+        }
+        let bytes = fs::read(&path).map_err(|err| format!("read {}: {err}", path.display()))?;
+        let snapshot: Snapshot = serde_json::from_slice(&bytes)
+            .map_err(|err| format!("parse {}: {err}", path.display()))?;
+        Ok(Self {
+            path,
+            revision: snapshot.revision,
+            keys: snapshot.keys,
+        })
+    }
+
+    fn save(&self) -> Result<(), String> {
+        let snapshot = Snapshot {
+            revision: self.revision,
+            keys: self.keys.clone(),
+        };
+        let bytes = serde_json::to_vec(&snapshot).map_err(|err| err.to_string())?;
+        let tmp = self.path.with_extension("json.tmp");
+        fs::write(&tmp, &bytes).map_err(|err| format!("write {}: {err}", tmp.display()))?;
+        fs::rename(&tmp, &self.path).map_err(|err| format!("rename {}: {err}", self.path.display()))
+    }
+
+    fn put(&mut self, message: &[u8]) -> Result<Vec<u8>, String> {
+        let (key, value) = put_parts(message)?;
+        let value = String::from_utf8(value).map_err(|_| "etcd value is not utf-8".to_string())?;
+        self.revision += 1;
+        let revision = self.revision;
+        let create_revision = self
+            .keys
+            .get(&key)
+            .map(|record| record.create_revision)
+            .unwrap_or(revision);
+        self.keys.insert(
+            key,
+            Record {
+                mod_revision: revision,
+                create_revision,
+                value,
+            },
+        );
+        self.save()?;
+        Ok(encode_header_message(revision))
+    }
+
+    fn range(&self, message: &[u8]) -> Result<Vec<u8>, String> {
+        let (key, range_end) = range_parts(message)?;
+        let matched: Vec<(String, Record)> = if range_end.is_empty() {
+            self.keys
+                .get(&key)
+                .cloned()
+                .into_iter()
+                .map(|record| (key.clone(), record))
+                .collect()
+        } else {
+            self.keys
+                .range(key..range_end)
+                .map(|(key, record)| (key.clone(), record.clone()))
+                .collect()
+        };
+        let mut out = encode_header_message(self.revision);
+        for (key, record) in &matched {
+            let kv = encode_kv(key, record.value.as_bytes(), record.mod_revision);
+            append_bytes(&mut out, 2, &kv);
+        }
+        Ok(out)
+    }
+
+    fn delete(&mut self, message: &[u8]) -> Result<Vec<u8>, String> {
+        let key = delete_key(message)?;
+        let removed = self.keys.remove(&key).is_some();
+        if removed {
+            self.revision += 1;
+            self.save()?;
+        }
+        let mut out = encode_header_message(self.revision);
+        append_varint(&mut out, 2, u64::from(removed));
+        Ok(out)
+    }
+}
+
+fn encode_put(key: &str, value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    append_bytes(&mut out, 1, key.as_bytes());
+    append_bytes(&mut out, 2, value);
+    out
+}
+
+fn encode_range(key: &str, range_end: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    append_bytes(&mut out, 1, key.as_bytes());
+    if !range_end.is_empty() {
+        append_bytes(&mut out, 2, range_end.as_bytes());
+    }
+    out
+}
+
+fn encode_delete(key: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    append_bytes(&mut out, 1, key.as_bytes());
+    out
+}
+
+fn encode_header_message(revision: u64) -> Vec<u8> {
+    let mut header = Vec::new();
+    append_varint(&mut header, 3, revision);
+    let mut out = Vec::new();
+    append_bytes(&mut out, 1, &header);
+    out
+}
+
+fn encode_kv(key: &str, value: &[u8], mod_revision: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    append_bytes(&mut out, 1, key.as_bytes());
+    append_varint(&mut out, 3, mod_revision);
+    append_bytes(&mut out, 5, value);
+    out
+}
+
+fn put_parts(message: &[u8]) -> Result<(String, Vec<u8>), String> {
+    let mut key = Vec::new();
+    let mut value = Vec::new();
+    for (field, part) in read_fields(message)? {
+        match (field, part) {
+            (1, Field::Bytes(bytes)) => key = bytes,
+            (2, Field::Bytes(bytes)) => value = bytes,
+            _ => {}
+        }
+    }
+    let key = String::from_utf8(key).map_err(|_| "etcd key is not utf-8".to_string())?;
+    if key.is_empty() {
+        return Err("etcd key is empty".into());
+    }
+    Ok((key, value))
+}
+
+fn range_parts(message: &[u8]) -> Result<(String, String), String> {
+    let mut key = Vec::new();
+    let mut range_end = Vec::new();
+    for (field, part) in read_fields(message)? {
+        match (field, part) {
+            (1, Field::Bytes(bytes)) => key = bytes,
+            (2, Field::Bytes(bytes)) => range_end = bytes,
+            _ => {}
+        }
+    }
+    Ok((
+        String::from_utf8(key).map_err(|_| "etcd key is not utf-8".to_string())?,
+        String::from_utf8(range_end).map_err(|_| "etcd range end is not utf-8".to_string())?,
+    ))
+}
+
+fn delete_key(message: &[u8]) -> Result<String, String> {
+    Ok(range_parts(message)?.0)
+}
+
+fn revision_of(message: &[u8]) -> Result<u64, String> {
+    for (field, value) in read_fields(message)? {
+        if field == 1 {
+            let Field::Bytes(header) = value else { continue };
+            for (inner, inner_value) in read_fields(&header)? {
+                if inner == 3 {
+                    if let Field::Varint(revision) = inner_value {
+                        return Ok(revision);
+                    }
+                }
+            }
+        }
+    }
+    Err("etcd response has no revision".into())
+}
+
+fn prefix_end(prefix: &str) -> String {
+    let mut bytes = prefix.as_bytes().to_vec();
+    while let Some(last) = bytes.pop() {
+        if last < 255 {
+            bytes.push(last + 1);
+            break;
+        }
+    }
+    String::from_utf8(bytes).unwrap_or_default()
+}
+
+enum Field {
+    Varint(u64),
+    Bytes(Vec<u8>),
+}
+
+fn read_fields(data: &[u8]) -> Result<Vec<(u32, Field)>, String> {
+    let mut index = 0;
+    let mut fields = Vec::new();
+    while index < data.len() {
+        let key = read_varint(data, &mut index).ok_or("truncated protobuf")?;
+        let field = (key >> 3) as u32;
+        match key & 7 {
+            0 => {
+                let value = read_varint(data, &mut index).ok_or("truncated varint")?;
+                fields.push((field, Field::Varint(value)));
+            }
+            1 => {
+                if index + 8 > data.len() {
+                    return Err("truncated protobuf".into());
+                }
+                index += 8;
+            }
+            2 => {
+                let len = read_varint(data, &mut index).ok_or("truncated length")? as usize;
+                if index + len > data.len() {
+                    return Err("truncated protobuf".into());
+                }
+                fields.push((field, Field::Bytes(data[index..index + len].to_vec())));
+                index += len;
+            }
+            5 => {
+                if index + 4 > data.len() {
+                    return Err("truncated protobuf".into());
+                }
+                index += 4;
+            }
+            other => return Err(format!("unsupported protobuf wire type {other}")),
+        }
+    }
+    Ok(fields)
+}
+
+fn read_varint(data: &[u8], index: &mut usize) -> Option<u64> {
+    let mut result = 0u64;
+    let mut shift = 0;
+    while *index < data.len() && shift < 64 {
+        let byte = data[*index];
+        *index += 1;
+        result |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(result);
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn append_varint(out: &mut Vec<u8>, field: u32, value: u64) {
+    write_varint(out, u64::from(field << 3));
+    write_varint(out, value);
+}
+
+fn append_bytes(out: &mut Vec<u8>, field: u32, bytes: &[u8]) {
+    write_varint(out, u64::from((field << 3) | 2));
+    write_varint(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}
+
+fn write_varint(out: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+fn grpc_frame(message: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + message.len());
+    out.push(0);
+    out.extend_from_slice(&(message.len() as u32).to_be_bytes());
+    out.extend_from_slice(message);
+    out
+}
+
+fn grpc_message(frame: &[u8]) -> Result<Vec<u8>, String> {
+    if frame.len() < 5 {
+        return Err("truncated grpc frame".into());
+    }
+    let len = u32::from_be_bytes(frame[1..5].try_into().expect("4 bytes")) as usize;
+    if frame.len() < 5 + len {
+        return Err("truncated grpc message".into());
+    }
+    Ok(frame[5..5 + len].to_vec())
+}
+
+fn grpc_ok_response() -> http::Response<()> {
+    http::Response::builder()
+        .status(200)
+        .header("content-type", "application/grpc")
+        .body(())
+        .expect("grpc response")
+}
+
+fn grpc_status_response(err: &str) -> http::Response<()> {
+    let message = err.replace(|ch: char| !ch.is_ascii() || ch.is_control(), " ");
+    http::Response::builder()
+        .status(200)
+        .header("content-type", "application/grpc")
+        .header("grpc-status", "13")
+        .header("grpc-message", message)
+        .body(())
+        .unwrap_or_else(|_| grpc_ok_response())
+}
+
+pub(crate) fn ephemeral() -> Result<(Server, Client), ApiError> {
+    let dir = std::env::temp_dir().join(format!(
+        "k8s-etcd-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    let server = Server::bind(&dir, "127.0.0.1:0".parse().expect("loopback"), Some(dir.clone()))?;
+    let client = Client::connect(server.addr())?;
+    Ok((server, client))
+}

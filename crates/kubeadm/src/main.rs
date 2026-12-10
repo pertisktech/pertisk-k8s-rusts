@@ -73,9 +73,12 @@ struct WorkflowArgs {
     /// Image repository for control-plane static pods.
     #[arg(long, default_value = "registry.k8s.io")]
     image_repository: String,
-    /// Join this node as another control plane. That path is not implemented.
+    /// Join this node as another control plane.
     #[arg(long)]
     control_plane: bool,
+    /// Key that decrypts certificates uploaded by `kubeadm init`.
+    #[arg(long)]
+    certificate_key: Option<String>,
     /// Bootstrap token from `kubeadm init`.
     #[arg(long)]
     token: Option<String>,
@@ -158,6 +161,7 @@ fn workflow(workflow: Workflow, args: WorkflowArgs) -> i32 {
         token: args.token.unwrap_or_default(),
         discovery_hash: args.discovery_token_ca_cert_hash.unwrap_or_default(),
         control_plane: args.control_plane,
+        certificate_key: args.certificate_key.unwrap_or_default(),
     };
     match execute(workflow, options, &args.filter, &args.skip_phases) {
         Ok(ran) => {

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -16,7 +17,7 @@ use crate::Client;
 
 #[derive(Clone)]
 pub enum ExecRole {
-    /// Kubelet runs the process and writes v5 frames.
+    /// Kubelet runs the process. Each exec channel is its own HTTP/3 stream.
     Terminate,
     /// kube-apiserver checks the pod, then forwards the session to kubelet.
     Proxy {
@@ -36,12 +37,16 @@ pub struct ServerConfig {
     pub pod_dir: Option<std::path::PathBuf>,
     /// Cluster CA key. Present on kube-apiserver so a worker can bootstrap a kubelet certificate.
     pub ca_key_pem: Option<String>,
+    /// Directory for the etcd key-value file. Empty uses a temporary directory.
+    pub etcd_dir: Option<std::path::PathBuf>,
 }
 
 struct Service {
     store: Store,
     role: ExecRole,
     logs: Mutex<HashMap<(String, String), Vec<u8>>>,
+    exec_sessions: Mutex<HashMap<u64, Arc<exec::ChannelSession>>>,
+    next_exec: AtomicU64,
     pod_dir: Option<std::path::PathBuf>,
     ca_pem: String,
     ca_key_pem: Option<String>,
@@ -50,6 +55,7 @@ struct Service {
 
 pub struct ServerHandle {
     pub addr: SocketAddr,
+    pub etcd_addr: SocketAddr,
     shutdown: Option<watch::Sender<bool>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -79,6 +85,7 @@ pub fn spawn_background(config: ServerConfig) -> Result<ServerHandle, ApiError> 
                 return;
             }
         };
+        let etcd_dir = config.etcd_dir.clone();
         let role = config.role.clone();
         let pod_dir = config.pod_dir.clone();
         let ca_pem = config.client_ca_pem.clone();
@@ -99,14 +106,28 @@ pub fn spawn_background(config: ServerConfig) -> Result<ServerHandle, ApiError> 
                 return;
             }
         };
-        let _ = ready_tx.send(Ok(addr));
+        let store = match etcd_dir {
+            Some(dir) => Store::open(&dir),
+            None => Store::ephemeral(),
+        };
+        let store = match store {
+            Ok(store) => store,
+            Err(err) => {
+                let _ = ready_tx.send(Err(err));
+                return;
+            }
+        };
+        let etcd_addr = store.etcd_addr();
+        let _ = ready_tx.send(Ok((addr, etcd_addr)));
         runtime.block_on(accept_loop(
             endpoint,
             shutdown_rx,
             Arc::new(Service {
-                store: Store::default(),
+                store,
                 role,
                 logs: Mutex::new(HashMap::new()),
+                exec_sessions: Mutex::new(HashMap::new()),
+                next_exec: AtomicU64::new(1),
                 pod_dir,
                 ca_pem,
                 ca_key_pem,
@@ -114,11 +135,12 @@ pub fn spawn_background(config: ServerConfig) -> Result<ServerHandle, ApiError> 
             }),
         ));
     });
-    let addr = ready_rx
+    let (addr, etcd_addr) = ready_rx
         .recv()
         .map_err(|err| ApiError::message(err))??;
     Ok(ServerHandle {
         addr,
+        etcd_addr,
         shutdown: Some(shutdown_tx),
         thread: Some(thread),
     })
@@ -224,6 +246,10 @@ where
         let (status, payload) = bootstrap_kubelet(&service, authorization.as_deref(), &body);
         return send_bytes::<C>(&mut stream, status, "application/json", &payload).await;
     }
+    if method == "GET" && path == "/api/v1/bootstrap/certs" {
+        let (status, payload) = bootstrap_certs(&service, authorization.as_deref());
+        return send_bytes::<C>(&mut stream, status, "application/json", &payload).await;
+    }
     if method == "GET" && exec::pod_action(&path).is_none() && watch_requested(&query) {
         return serve_watch::<C>(service, stream, &path).await;
     }
@@ -260,17 +286,12 @@ where
 fn public_request(method: &str, path: &str) -> bool {
     (method == "GET" && path == "/api/v1/namespaces/kube-public/configmaps/cluster-info")
         || (method == "POST" && path == "/api/v1/bootstrap/kubelet")
+        || (method == "GET" && path == "/api/v1/bootstrap/certs")
 }
 
 fn bootstrap_kubelet(service: &Service, authorization: Option<&str>, body: &[u8]) -> (u16, Vec<u8>) {
-    let Some(token) = bearer(authorization) else {
-        return status_bytes(401, "bootstrap requires a bearer token");
-    };
-    let Some((id, secret)) = token.split_once('.') else {
-        return status_bytes(401, "bootstrap token is malformed");
-    };
-    if id.is_empty() || secret.is_empty() {
-        return status_bytes(401, "bootstrap token is malformed");
+    if let Err(err) = authorize_bootstrap(service, authorization) {
+        return err;
     }
     let request: serde_json::Value = match serde_json::from_slice(body) {
         Ok(value) => value,
@@ -279,22 +300,6 @@ fn bootstrap_kubelet(service: &Service, authorization: Option<&str>, body: &[u8]
     let Some(node_name) = request["nodeName"].as_str().filter(|name| !name.is_empty()) else {
         return status_bytes(400, "nodeName is required");
     };
-    let secret_path = format!("/api/v1/namespaces/kube-system/secrets/bootstrap-token-{id}");
-    let (status, stored) = service.store.handle("GET", &secret_path, b"");
-    if status != 200 {
-        return status_bytes(401, "bootstrap token was rejected");
-    }
-    let stored: serde_json::Value = match serde_json::from_slice(&stored) {
-        Ok(value) => value,
-        Err(err) => return status_bytes(500, &err.to_string()),
-    };
-    if !token_field_eq(&stored, "token-id", id)
-        || !token_field_eq(&stored, "token-secret", secret)
-        || !token_field_eq(&stored, "usage-bootstrap-authentication", "true")
-        || !token_field_eq(&stored, "usage-bootstrap-signing", "true")
-    {
-        return status_bytes(401, "bootstrap token was rejected");
-    }
     let Some(ca_key) = service.ca_key_pem.as_deref() else {
         return status_bytes(500, "apiserver has no CA key");
     };
@@ -308,6 +313,64 @@ fn bootstrap_kubelet(service: &Service, authorization: Option<&str>, body: &[u8]
         }
         Err(err) => status_bytes(500, &err.to_string()),
     }
+}
+
+fn authorize_bootstrap(service: &Service, authorization: Option<&str>) -> Result<(), (u16, Vec<u8>)> {
+    let Some(token) = bearer(authorization) else {
+        return Err(status_bytes(401, "bootstrap requires a bearer token"));
+    };
+    let Some((id, secret)) = token.split_once('.') else {
+        return Err(status_bytes(401, "bootstrap token is malformed"));
+    };
+    if id.is_empty() || secret.is_empty() {
+        return Err(status_bytes(401, "bootstrap token is malformed"));
+    }
+    let secret_path = format!("/api/v1/namespaces/kube-system/secrets/bootstrap-token-{id}");
+    let (status, stored) = service.store.handle("GET", &secret_path, b"");
+    if status != 200 {
+        return Err(status_bytes(401, "bootstrap token was rejected"));
+    }
+    let stored: serde_json::Value = match serde_json::from_slice(&stored) {
+        Ok(value) => value,
+        Err(err) => return Err(status_bytes(500, &err.to_string())),
+    };
+    if !token_field_eq(&stored, "token-id", id)
+        || !token_field_eq(&stored, "token-secret", secret)
+        || !token_field_eq(&stored, "usage-bootstrap-authentication", "true")
+        || !token_field_eq(&stored, "usage-bootstrap-signing", "true")
+    {
+        return Err(status_bytes(401, "bootstrap token was rejected"));
+    }
+    Ok(())
+}
+
+fn bootstrap_certs(service: &Service, authorization: Option<&str>) -> (u16, Vec<u8>) {
+    if let Err(err) = authorize_bootstrap(service, authorization) {
+        return err;
+    }
+    let (status, stored) = service.store.handle(
+        "GET",
+        "/api/v1/namespaces/kube-system/secrets/kubeadm-certs",
+        b"",
+    );
+    if status != 200 {
+        return status_bytes(404, "control plane certificates were not uploaded");
+    }
+    let stored: serde_json::Value = match serde_json::from_slice(&stored) {
+        Ok(value) => value,
+        Err(err) => return status_bytes(500, &err.to_string()),
+    };
+    let Some(encrypted) = stored["data"]["encrypted"].as_str() else {
+        return status_bytes(
+            404,
+            "control plane certificates were not sealed with a certificate key",
+        );
+    };
+    let body = serde_json::json!({"encrypted": encrypted});
+    (
+        200,
+        serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec()),
+    )
 }
 
 fn bearer(authorization: Option<&str>) -> Option<&str> {
@@ -465,7 +528,7 @@ async fn handle_pod(
         return (404, "text/plain", b"unknown pod subresource\n".to_vec());
     };
     let protocol_error = match action {
-        exec::PodAction::Exec => exec::check_protocol(protocol).err(),
+        exec::PodAction::Exec | exec::PodAction::Attach => exec::check_protocol(protocol).err(),
         exec::PodAction::PortForward => exec::check_port_forward(protocol).err(),
         exec::PodAction::Log => None,
     };
@@ -478,8 +541,14 @@ async fn handle_pod(
     if matches!(action, exec::PodAction::Log) && method != "GET" {
         return (405, "text/plain", b"logs require GET\n".to_vec());
     }
-    if !matches!(action, exec::PodAction::Log) && method != "POST" {
-        return (405, "text/plain", b"this subresource requires POST\n".to_vec());
+    if matches!(action, exec::PodAction::PortForward) && method != "POST" {
+        return (405, "text/plain", b"portforward requires POST\n".to_vec());
+    }
+    if matches!(action, exec::PodAction::Exec | exec::PodAction::Attach)
+        && method != "POST"
+        && method != "GET"
+    {
+        return (405, "text/plain", b"exec requires POST or GET\n".to_vec());
     }
     match &service.role {
         ExecRole::Terminate => (500, "text/plain", b"unreachable\n".to_vec()),
@@ -532,7 +601,7 @@ async fn handle_pod(
                 "application/octet-stream"
             };
             let headers: Vec<(&str, &str)> = match action {
-                exec::PodAction::Exec => vec![
+                exec::PodAction::Exec | exec::PodAction::Attach => vec![
                     (PROTOCOL_HEADER, exec::native_protocol()),
                     ("content-type", "application/octet-stream"),
                 ],
@@ -565,17 +634,7 @@ async fn terminate_pod(
             if method != "GET" {
                 return (405, "text/plain", b"logs require GET\n".to_vec());
             }
-            let mut body = Vec::new();
-            if let Some(dir) = &service.pod_dir {
-                if let Ok(file) = std::fs::read(dir.join(namespace).join(name).join("log")) {
-                    body.extend(file);
-                }
-            }
-            let logs = service.logs.lock().unwrap_or_else(|err| err.into_inner());
-            if let Some(extra) = logs.get(&(namespace.to_string(), name.to_string())) {
-                body.extend(extra);
-            }
-            (200, "text/plain", body)
+            (200, "text/plain", pod_log_bytes(service, namespace, name))
         }
         exec::PodAction::PortForward => {
             if method != "POST" {
@@ -591,27 +650,156 @@ async fn terminate_pod(
                 Err(err) => (500, "text/plain", format!("{err}\n").into_bytes()),
             }
         }
-        exec::PodAction::Exec => {
-            if method != "POST" {
-                return (405, "text/plain", b"exec requires POST\n".to_vec());
-            }
-            let command = exec::commands_from_query(query);
-            let stdin = stdin.to_vec();
-            let framed = tokio::task::spawn_blocking(move || exec::run_local(&command, &stdin))
-                .await
-                .unwrap_or_else(|_| exec::run_local(&[], b""));
-            if let Ok(output) = exec::decode_output(&framed) {
-                let mut logs = service.logs.lock().unwrap_or_else(|err| err.into_inner());
-                let entry = logs.entry((namespace.to_string(), name.to_string())).or_default();
-                entry.extend_from_slice(&output.stdout);
-                entry.extend_from_slice(&output.stderr);
-                if entry.len() > 256 * 1024 {
-                    let drain = entry.len() - 256 * 1024;
-                    entry.drain(..drain);
-                }
-            }
-            (200, "application/octet-stream", framed)
+        exec::PodAction::Exec | exec::PodAction::Attach => {
+            exec_stream(service, namespace, name, action == exec::PodAction::Attach, method, query, stdin).await
         }
+    }
+}
+
+async fn exec_stream(
+    service: &Service,
+    namespace: &str,
+    name: &str,
+    attach: bool,
+    method: &str,
+    query: &str,
+    stdin: &[u8],
+) -> (u16, &'static str, Vec<u8>) {
+    let channel = match exec::exec_channel(query) {
+        Ok(channel) => channel,
+        Err(err) => return (400, "text/plain", format!("{err}\n").into_bytes()),
+    };
+    if channel == exec::ExecChannel::Open {
+        if method != "POST" {
+            return (405, "text/plain", b"exec open requires POST\n".to_vec());
+        }
+        let command = exec::commands_from_query(query);
+        if command.is_empty() && !attach {
+            return (400, "text/plain", b"command is required\n".to_vec());
+        }
+        let id = service.next_exec.fetch_add(1, Ordering::Relaxed);
+        service
+            .exec_sessions
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(id, Arc::new(exec::ChannelSession::new(command)));
+        return (200, "text/plain", id.to_string().into_bytes());
+    }
+    let Some(id) = exec::session_id(query) else {
+        return (400, "text/plain", b"exec stream requires session=\n".to_vec());
+    };
+    let session = {
+        let sessions = service
+            .exec_sessions
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let Some(session) = sessions.get(&id).cloned() else {
+            return (404, "text/plain", b"exec session not found\n".to_vec());
+        };
+        session
+    };
+    match channel {
+        exec::ExecChannel::Open => (500, "text/plain", b"unreachable\n".to_vec()),
+        exec::ExecChannel::Resize => {
+            if method != "POST" {
+                return (405, "text/plain", b"resize requires POST\n".to_vec());
+            }
+            let text = match exec::resize_text(stdin) {
+                Ok(text) => text,
+                Err(err) => return (400, "text/plain", format!("{err}\n").into_bytes()),
+            };
+            session.set_resize(text.clone());
+            (200, "text/plain", text.into_bytes())
+        }
+        exec::ExecChannel::StdIn => {
+            if method != "POST" {
+                return (405, "text/plain", b"stdin requires POST\n".to_vec());
+            }
+            if !session.accept_stdin() {
+                return (409, "text/plain", b"stdin was already sent\n".to_vec());
+            }
+            let output = if session.command().is_empty() {
+                exec::ExecOutput {
+                    stdout: pod_log_bytes(service, namespace, name),
+                    stderr: Vec::new(),
+                    message: String::new(),
+                    code: 0,
+                    resize: String::new(),
+                }
+            } else {
+                let command = session.command().to_vec();
+                let body = stdin.to_vec();
+                match tokio::task::spawn_blocking(move || exec::capture_output(&command, &body)).await {
+                    Ok(output) => output,
+                    Err(err) => exec::ExecOutput {
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        message: err.to_string(),
+                        code: 1,
+                        resize: String::new(),
+                    },
+                }
+            };
+            if !session.command().is_empty() {
+                remember_output(service, namespace, name, &output);
+            }
+            session.finish(output);
+            (200, "application/octet-stream", Vec::new())
+        }
+        exec::ExecChannel::StdOut
+        | exec::ExecChannel::StdErr
+        | exec::ExecChannel::Error
+        | exec::ExecChannel::Close => {
+            if method != "GET" {
+                return (405, "text/plain", b"this exec stream requires GET\n".to_vec());
+            }
+            let output = match session.wait() {
+                Ok(output) => output,
+                Err(err) => return (504, "text/plain", format!("{err}\n").into_bytes()),
+            };
+            if channel == exec::ExecChannel::Close {
+                service
+                    .exec_sessions
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .remove(&id);
+            }
+            let body = match channel {
+                exec::ExecChannel::StdOut => output.stdout,
+                exec::ExecChannel::StdErr => output.stderr,
+                exec::ExecChannel::Error => output.message.into_bytes(),
+                exec::ExecChannel::Close => vec![output.code],
+                _ => Vec::new(),
+            };
+            (200, "application/octet-stream", body)
+        }
+    }
+}
+
+fn pod_log_bytes(service: &Service, namespace: &str, name: &str) -> Vec<u8> {
+    let mut body = Vec::new();
+    if let Some(dir) = &service.pod_dir {
+        if let Ok(file) = std::fs::read(dir.join(namespace).join(name).join("log")) {
+            body.extend(file);
+        }
+    }
+    let logs = service.logs.lock().unwrap_or_else(|err| err.into_inner());
+    if let Some(extra) = logs.get(&(namespace.to_string(), name.to_string())) {
+        body.extend(extra);
+    }
+    body
+}
+
+fn remember_output(service: &Service, namespace: &str, name: &str, output: &exec::ExecOutput) {
+    let mut logs = service.logs.lock().unwrap_or_else(|err| err.into_inner());
+    let entry = logs
+        .entry((namespace.to_string(), name.to_string()))
+        .or_default();
+    entry.extend_from_slice(&output.stdout);
+    entry.extend_from_slice(&output.stderr);
+    if entry.len() > 256 * 1024 {
+        let drain = entry.len() - 256 * 1024;
+        entry.drain(..drain);
     }
 }
 
@@ -651,6 +839,7 @@ pub fn config_from_root(root: &std::path::Path, bind: SocketAddr) -> Result<Serv
         },
         pod_dir: None,
         ca_key_pem: Some(read("pki/ca.key")?),
+        etcd_dir: Some(root.join("etcd-data")),
     })
 }
 
@@ -670,6 +859,7 @@ pub fn kubelet_server_config(root: &std::path::Path, bind: SocketAddr) -> Result
         role: ExecRole::Terminate,
         pod_dir: Some(root.join("pods")),
         ca_key_pem: None,
+        etcd_dir: None,
     })
 }
 

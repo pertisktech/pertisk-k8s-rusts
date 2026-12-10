@@ -6,7 +6,7 @@ use clap::Parser;
 #[derive(Parser)]
 #[command(
     name = "kube-proxy",
-    about = "Write service forwarding rules from Endpoints"
+    about = "Forward TCP services and write kube-proxy-rules"
 )]
 struct Cli {
     #[arg(long, default_value = "kubernetes/admin.conf")]

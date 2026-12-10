@@ -5,7 +5,10 @@
 //! This is the native API surface, not a proxy in front of the Go apiserver.
 
 mod client;
+mod etcd;
 mod exec;
+mod forward;
+mod images;
 mod kubeconfig;
 mod kubelet_sync;
 mod kubectl;
@@ -18,6 +21,7 @@ mod watch;
 pub use client::Client;
 pub use kubeconfig::Kubeconfig;
 pub use exec::{native_protocol as native_exec_protocol, ExecOutput};
+pub use forward::program as program_service_forwarding;
 pub use kubelet_sync::sync_once as kubelet_sync_once;
 pub use kubelet_sync::sync_once_serving as kubelet_sync_serving;
 pub use runtime::supervise as supervise_pods;

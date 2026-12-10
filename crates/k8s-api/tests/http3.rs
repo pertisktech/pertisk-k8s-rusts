@@ -18,6 +18,7 @@ fn healthz_and_node_over_http3() {
         role: ExecRole::Terminate,
         pod_dir: None,
         ca_key_pem: None,
+        etcd_dir: None,
     })
     .unwrap();
     let client = Client {
@@ -55,6 +56,7 @@ fn deployment_is_scheduled_and_proxied() {
         role: ExecRole::Terminate,
         pod_dir: None,
         ca_key_pem: None,
+        etcd_dir: None,
     })
     .unwrap();
     let client = Client {
@@ -130,6 +132,7 @@ fn exec_is_proxied_to_kubelet_over_v5() {
         role: ExecRole::Terminate,
         pod_dir: None,
         ca_key_pem: None,
+        etcd_dir: None,
     })
     .unwrap();
     let api = k8s_api::spawn_background(ServerConfig {
@@ -144,6 +147,7 @@ fn exec_is_proxied_to_kubelet_over_v5() {
         },
         pod_dir: None,
         ca_key_pem: None,
+        etcd_dir: None,
     })
     .unwrap();
     let client = Client {
@@ -189,9 +193,31 @@ fn exec_is_proxied_to_kubelet_over_v5() {
         )
         .unwrap();
     assert_eq!(output.stdout, b"hello\n");
+    assert_eq!(output.stderr, b"");
     assert_eq!(output.code, 0);
+    assert_eq!(output.resize, "80x24");
+    let split = client
+        .exec_pod(
+            "default",
+            "netshoot",
+            &[
+                "/bin/sh".into(),
+                "-c".into(),
+                "echo out; echo err >&2".into(),
+            ],
+            "v5.channel.k8s.io",
+        )
+        .unwrap();
+    assert_eq!(split.stdout, b"out\n");
+    assert_eq!(split.stderr, b"err\n");
+    assert_eq!(split.code, 0);
     let logs = client.pod_logs("default", "netshoot").unwrap();
-    assert_eq!(logs, b"hello\n");
+    assert_eq!(logs, b"hello\nout\nerr\n");
+    let attached = client
+        .attach_pod("default", "netshoot", "v5.channel.k8s.io")
+        .unwrap();
+    assert_eq!(attached.stdout, b"hello\nout\nerr\n");
+    assert_eq!(attached.code, 0);
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -234,6 +260,7 @@ fn kubelet_runs_a_pod_command_and_logs_it() {
         role: ExecRole::Terminate,
         pod_dir: Some(pod_dir.clone()),
         ca_key_pem: None,
+        etcd_dir: None,
     })
     .unwrap();
     let api = k8s_api::spawn_background(ServerConfig {
@@ -248,6 +275,7 @@ fn kubelet_runs_a_pod_command_and_logs_it() {
         },
         pod_dir: None,
         ca_key_pem: None,
+        etcd_dir: None,
     })
     .unwrap();
     let client = Client {
@@ -317,6 +345,7 @@ fn watch_is_a_long_lived_http3_stream() {
         role: ExecRole::Terminate,
         pod_dir: None,
         ca_key_pem: None,
+        etcd_dir: None,
     })
     .unwrap();
     let client = Client {
@@ -376,6 +405,7 @@ fn scheduler_binds_a_pod_when_its_watch_fires() {
         role: ExecRole::Terminate,
         pod_dir: None,
         ca_key_pem: None,
+        etcd_dir: None,
     })
     .unwrap();
     let client = Client {

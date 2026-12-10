@@ -48,6 +48,7 @@ fn serve(config: ServerConfig) -> Result<(), k8s_api::ApiError> {
         let bind = config.bind;
         let handle = k8s_api::spawn_background(config)?;
         eprintln!("kube-apiserver listening on {} (HTTP/3)", handle.addr);
+        eprintln!("etcd listening on {} (gRPC)", handle.etcd_addr);
         if handle.addr != bind && bind.port() != 0 {
             eprintln!("kube-apiserver: bound {} instead of {bind}", handle.addr);
         }

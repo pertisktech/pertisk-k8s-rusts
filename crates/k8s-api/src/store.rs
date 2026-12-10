@@ -1,19 +1,10 @@
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 use std::sync::Mutex;
 
 use serde_json::{json, Value};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-static RESOURCE_VERSION: AtomicU64 = AtomicU64::new(1);
-
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct Key {
-    api_version: String,
-    namespace: String,
-    kind: String,
-    name: String,
-}
+use crate::etcd::{self, Client as EtcdClient, Server as EtcdServer};
 
 #[derive(Clone, Copy)]
 struct Resource {
@@ -66,10 +57,66 @@ impl Change {
     }
 }
 
-#[derive(Default)]
 pub struct Store {
-    items: Mutex<BTreeMap<Key, Value>>,
+    etcd: EtcdClient,
+    server: Option<EtcdServer>,
+    gate: Mutex<()>,
     watchers: Mutex<Vec<UnboundedSender<Change>>>,
+    endpoint: std::net::SocketAddr,
+}
+
+impl Default for Store {
+    fn default() -> Self {
+        Self::ephemeral().expect("start etcd")
+    }
+}
+
+impl Store {
+    /// Open the on-disk etcd data directory and serve it over gRPC.
+    pub fn open(dir: &Path) -> Result<Self, crate::ApiError> {
+        let server = EtcdServer::start(dir)?;
+        let endpoint = server.addr();
+        let etcd = EtcdClient::connect(endpoint)?;
+        Ok(Self {
+            etcd,
+            server: Some(server),
+            gate: Mutex::new(()),
+            watchers: Mutex::new(Vec::new()),
+            endpoint,
+        })
+    }
+
+    #[cfg(test)]
+    fn connect(addr: std::net::SocketAddr) -> Result<Self, crate::ApiError> {
+        let etcd = EtcdClient::connect(addr)?;
+        Ok(Self {
+            etcd,
+            server: None,
+            gate: Mutex::new(()),
+            watchers: Mutex::new(Vec::new()),
+            endpoint: addr,
+        })
+    }
+
+    pub(crate) fn ephemeral() -> Result<Self, crate::ApiError> {
+        let (server, etcd) = etcd::ephemeral()?;
+        let endpoint = server.addr();
+        Ok(Self {
+            etcd,
+            server: Some(server),
+            gate: Mutex::new(()),
+            watchers: Mutex::new(Vec::new()),
+            endpoint,
+        })
+    }
+
+    pub fn etcd_addr(&self) -> std::net::SocketAddr {
+        self.server.as_ref().map(EtcdServer::addr).unwrap_or(self.endpoint)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.gate.lock().unwrap_or_else(|err| err.into_inner())
+    }
 }
 
 enum Target {
@@ -81,6 +128,7 @@ enum Target {
 
 impl Store {
     pub fn handle(&self, method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
+        let _gate = self.lock();
         let path = path.split('?').next().unwrap_or(path);
         let Some(target) = route(path) else {
             return status(404, format!("unknown path {path}"));
@@ -97,7 +145,10 @@ impl Store {
 
     fn collection(&self, method: &str, resource: Resource, namespace: &str, body: &[u8]) -> (u16, Vec<u8>) {
         match method {
-            "GET" => json_response(200, &self.list(resource, namespace)),
+            "GET" => match self.list(resource, namespace) {
+                Ok(list) => json_response(200, &list),
+                Err(err) => etcd_status(err),
+            },
             "POST" => self.insert(resource, namespace, None, body, true),
             _ => status(405, format!("method {method} is not allowed")),
         }
@@ -113,8 +164,9 @@ impl Store {
     ) -> (u16, Vec<u8>) {
         match method {
             "GET" => match self.get(resource, namespace, name) {
-                Some(object) => json_response(200, &object),
-                None => status(404, format!("{} {name} not found", resource.kind)),
+                Ok(Some(object)) => json_response(200, &object),
+                Ok(None) => status(404, format!("{} {name} not found", resource.kind)),
+                Err(err) => etcd_status(err),
             },
             "PUT" | "POST" => self.insert(resource, namespace, Some(name), body, false),
             "DELETE" => self.delete(resource, namespace, name),
@@ -168,36 +220,123 @@ impl Store {
         }
         object["apiVersion"] = json!(resource.api_version);
         object["kind"] = json!(resource.kind);
-        let key = Key {
-            api_version: resource.api_version.to_string(),
-            namespace: namespace.clone(),
-            kind: resource.kind.to_string(),
-            name: name.clone(),
+        let key = storage_key(resource, &namespace, &name);
+        let existing = match self.etcd.range_exact(&key) {
+            Ok(value) => value,
+            Err(err) => return etcd_status(err),
         };
-        let mut items = self.items.lock().expect("store");
-        let existed = items.contains_key(&key);
-        if create_only && existed {
+        if create_only && existing.is_some() {
             return status(409, format!("{} {name} already exists", resource.kind));
         }
-        if let Some(existing) = items.get(&key) {
-            if without_version(existing) == without_version(&object) {
-                return json_response(200, existing);
+        let persisted = without_version(&object);
+        if let Some(existing) = &existing {
+            if let Ok(stored) = serde_json::from_slice::<Value>(&existing.value) {
+                if without_version(&stored) == persisted {
+                    return json_response(200, &stamp(stored, existing.mod_revision));
+                }
             }
         }
         let mut created_namespace = None;
         if resource.namespaced {
-            created_namespace = self.ensure_namespace_locked(&mut items, &namespace);
+            match self.ensure_namespace(&namespace) {
+                Ok(created) => created_namespace = created,
+                Err(err) => return etcd_status(err),
+            }
         }
-        let action = if existed { "MODIFIED" } else { "ADDED" };
-        object["metadata"]["resourceVersion"] =
-            json!(RESOURCE_VERSION.fetch_add(1, Ordering::Relaxed).to_string());
-        items.insert(key, object.clone());
-        drop(items);
+        let bytes = match serde_json::to_vec(&persisted) {
+            Ok(bytes) => bytes,
+            Err(err) => return status(400, err.to_string()),
+        };
+        let revision = match self.etcd.put(&key, &bytes) {
+            Ok(revision) => revision,
+            Err(err) => return etcd_status(err),
+        };
+        let action = if existing.is_some() { "MODIFIED" } else { "ADDED" };
+        let object = stamp(persisted, revision);
         if let Some(namespace) = created_namespace {
             self.publish("ADDED", &namespace);
         }
         self.publish(action, &object);
-        json_response(if existed { 200 } else { 201 }, &object)
+        json_response(if existing.is_some() { 200 } else { 201 }, &object)
+    }
+
+    fn ensure_namespace(&self, namespace: &str) -> Result<Option<Value>, String> {
+        let key = format!("/registry/namespaces/{namespace}");
+        if self.etcd.range_exact(&key)?.is_some() {
+            return Ok(None);
+        }
+        let object = json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {"name": namespace}
+        });
+        let bytes = serde_json::to_vec(&object).map_err(|err| err.to_string())?;
+        let revision = self.etcd.put(&key, &bytes)?;
+        Ok(Some(stamp(object, revision)))
+    }
+
+    fn get(&self, resource: Resource, namespace: &str, name: &str) -> Result<Option<Value>, String> {
+        let namespace = if resource.namespaced { namespace } else { "" };
+        let key = storage_key(resource, namespace, name);
+        let Some(found) = self.etcd.range_exact(&key)? else {
+            return Ok(None);
+        };
+        let object = serde_json::from_slice(&found.value).map_err(|err| err.to_string())?;
+        Ok(Some(stamp(object, found.mod_revision)))
+    }
+
+    fn delete(&self, resource: Resource, namespace: &str, name: &str) -> (u16, Vec<u8>) {
+        let namespace = if resource.namespaced { namespace } else { "" };
+        let key = storage_key(resource, namespace, name);
+        let object = match self.get(resource, namespace, name) {
+            Ok(Some(object)) => object,
+            Ok(None) => return status(404, format!("{} {name} not found", resource.kind)),
+            Err(err) => return etcd_status(err),
+        };
+        match self.etcd.delete(&key) {
+            Ok(true) => {
+                self.publish("DELETED", &object);
+                json_response(200, &object)
+            }
+            Ok(false) => status(404, format!("{} {name} not found", resource.kind)),
+            Err(err) => etcd_status(err),
+        }
+    }
+
+    fn list(&self, resource: Resource, namespace: &str) -> Result<Value, String> {
+        let all_namespaces = resource.namespaced && namespace.is_empty();
+        let namespace = if resource.namespaced && !all_namespaces {
+            namespace
+        } else {
+            ""
+        };
+        let prefix = if namespace.is_empty() {
+            format!("/registry/{}/", resource.plural)
+        } else {
+            format!("/registry/{}/{namespace}/", resource.plural)
+        };
+        let found = self.etcd.range_prefix(&prefix)?;
+        let mut items: Vec<Value> = found
+            .iter()
+            .filter_map(|item| {
+                let object = serde_json::from_slice::<Value>(&item.value).ok()?;
+                if object["kind"] != resource.kind {
+                    return None;
+                }
+                Some(stamp(object, item.mod_revision))
+            })
+            .collect();
+        items.sort_by(|left, right| {
+            left["metadata"]["name"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(right["metadata"]["name"].as_str().unwrap_or(""))
+        });
+        Ok(json!({
+            "apiVersion": resource.api_version,
+            "kind": format!("{}List", resource.kind),
+            "items": items
+        }))
     }
 
     /// Subscribe before copying the collection so a write cannot land between
@@ -211,8 +350,9 @@ impl Store {
             Some(_) => return Err(status(400, "watch requires a collection".into())),
             None => return Err(status(404, format!("unknown path {path}"))),
         };
+        let _gate = self.lock();
         let events = self.subscribe();
-        let list = self.list(resource, &namespace);
+        let list = self.list(resource, &namespace).map_err(etcd_status)?;
         let items = list["items"].as_array().cloned().unwrap_or_default();
         Ok((items, events))
     }
@@ -230,84 +370,6 @@ impl Store {
         };
         let mut watchers = self.watchers.lock().expect("watchers");
         watchers.retain(|tx| tx.send(change.clone()).is_ok());
-    }
-
-    fn ensure_namespace_locked(&self, items: &mut BTreeMap<Key, Value>, namespace: &str) -> Option<Value> {
-        let key = Key {
-            api_version: "v1".into(),
-            namespace: String::new(),
-            kind: "Namespace".into(),
-            name: namespace.to_string(),
-        };
-        if items.contains_key(&key) {
-            return None;
-        }
-        let object = json!({
-            "apiVersion": "v1",
-            "kind": "Namespace",
-            "metadata": {
-                "name": namespace,
-                "resourceVersion": RESOURCE_VERSION.fetch_add(1, Ordering::Relaxed).to_string()
-            }
-        });
-        items.insert(key, object.clone());
-        Some(object)
-    }
-
-    fn get(&self, resource: Resource, namespace: &str, name: &str) -> Option<Value> {
-        let namespace = if resource.namespaced { namespace } else { "" };
-        self.items.lock().expect("store").get(&Key {
-            api_version: resource.api_version.into(),
-            namespace: namespace.into(),
-            kind: resource.kind.into(),
-            name: name.into(),
-        }).cloned()
-    }
-
-    fn delete(&self, resource: Resource, namespace: &str, name: &str) -> (u16, Vec<u8>) {
-        let namespace = if resource.namespaced { namespace } else { "" };
-        let removed = {
-            let mut items = self.items.lock().expect("store");
-            items.remove(&Key {
-                api_version: resource.api_version.into(),
-                namespace: namespace.into(),
-                kind: resource.kind.into(),
-                name: name.into(),
-            })
-        };
-        match removed {
-            Some(object) => {
-                self.publish("DELETED", &object);
-                json_response(200, &object)
-            }
-            None => status(404, format!("{} {name} not found", resource.kind)),
-        }
-    }
-
-    fn list(&self, resource: Resource, namespace: &str) -> Value {
-        let all_namespaces = resource.namespaced && namespace.is_empty();
-        let namespace = if resource.namespaced { namespace } else { "" };
-        let items = self.items.lock().expect("store");
-        let mut found: Vec<Value> = items
-            .iter()
-            .filter(|(key, _)| {
-                key.api_version == resource.api_version
-                    && key.kind == resource.kind
-                    && (all_namespaces || key.namespace == namespace)
-            })
-            .map(|(_, value)| value.clone())
-            .collect();
-        found.sort_by(|left, right| {
-            left["metadata"]["name"]
-                .as_str()
-                .unwrap_or("")
-                .cmp(right["metadata"]["name"].as_str().unwrap_or(""))
-        });
-        json!({
-            "apiVersion": resource.api_version,
-            "kind": format!("{}List", resource.kind),
-            "items": found
-        })
     }
 }
 
@@ -380,6 +442,33 @@ fn version_body() -> Value {
         "gitVersion": info.git_version,
         "platform": info.platform
     })
+}
+
+fn storage_key(resource: Resource, namespace: &str, name: &str) -> String {
+    if resource.namespaced {
+        format!("/registry/{}/{namespace}/{name}", resource.plural)
+    } else {
+        format!("/registry/{}/{name}", resource.plural)
+    }
+}
+
+fn stamp(mut object: Value, revision: u64) -> Value {
+    let meta = object
+        .as_object_mut()
+        .expect("object")
+        .entry("metadata")
+        .or_insert_with(|| json!({}));
+    if !meta.is_object() {
+        *meta = json!({});
+    }
+    meta.as_object_mut()
+        .expect("metadata")
+        .insert("resourceVersion".into(), json!(revision.to_string()));
+    object
+}
+
+fn etcd_status(err: String) -> (u16, Vec<u8>) {
+    status(500, format!("etcd: {err}"))
 }
 
 fn without_version(value: &Value) -> Value {
@@ -497,5 +586,46 @@ mod tests {
         let again: Value = serde_json::from_slice(&again).unwrap();
         assert_eq!(again["metadata"]["resourceVersion"], version);
         assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn objects_survive_a_new_client_and_an_etcd_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "k8s-etcd-keep-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let server = EtcdServer::start(&dir).unwrap();
+        let store = Store::connect(server.addr()).unwrap();
+        let (code, created) = store.handle(
+            "PUT",
+            "/api/v1/nodes/control-plane",
+            br#"{"metadata":{"name":"control-plane"}}"#,
+        );
+        assert_eq!(code, 201);
+        let created: Value = serde_json::from_slice(&created).unwrap();
+        let version = created["metadata"]["resourceVersion"].clone();
+        drop(store);
+        let store = Store::connect(server.addr()).unwrap();
+        let (code, body) = store.handle("GET", "/api/v1/nodes/control-plane", b"");
+        assert_eq!(code, 200);
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["metadata"]["resourceVersion"], version);
+        drop(store);
+        drop(server);
+
+        let server = EtcdServer::start(&dir).unwrap();
+        let store = Store::connect(server.addr()).unwrap();
+        let (code, body) = store.handle("GET", "/api/v1/nodes/control-plane", b"");
+        assert_eq!(code, 200);
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["metadata"]["name"], "control-plane");
+        assert_eq!(body["metadata"]["resourceVersion"], version);
+        drop(store);
+        drop(server);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

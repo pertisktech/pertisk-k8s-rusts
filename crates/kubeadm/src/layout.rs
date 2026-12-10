@@ -25,8 +25,10 @@ pub struct RunOptions {
     pub token: String,
     /// `sha256:` discovery hash of the cluster CA public key.
     pub discovery_hash: String,
-    /// Join this node as another control plane. That path is not implemented.
+    /// Join this node as another control plane.
     pub control_plane: bool,
+    /// Decrypts the certificates uploaded by `kubeadm init`.
+    pub certificate_key: String,
 }
 
 impl Default for RunOptions {
@@ -43,6 +45,7 @@ impl Default for RunOptions {
             token: String::new(),
             discovery_hash: String::new(),
             control_plane: false,
+            certificate_key: String::new(),
         }
     }
 }

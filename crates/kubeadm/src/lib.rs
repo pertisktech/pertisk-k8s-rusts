@@ -11,6 +11,7 @@ mod kubeconfig;
 mod layout;
 mod manifests;
 mod pki;
+mod sealed;
 
 use std::sync::Mutex;
 
@@ -361,7 +362,7 @@ mod tests {
     }
 
     #[test]
-    fn join_requires_a_token_and_control_plane_join_is_not_implemented() {
+    fn join_requires_a_token_and_a_certificate_key() {
         let mut options = dry("v1.38.0");
         options.dry_run = false;
         options.root = std::env::temp_dir().join(format!("k8s-kubeadm-join-{}", std::process::id()));
@@ -371,9 +372,7 @@ mod tests {
         options.discovery_hash = "sha256:0123".into();
         options.control_plane = true;
         let err = execute(Workflow::Join, options, &[], &[]).unwrap_err();
-        let message = err.to_string();
-        assert!(message.contains("control-plane-prepare/download-certs"), "{message}");
-        assert!(message.contains("not implemented"), "{message}");
+        assert!(err.to_string().contains("--certificate-key"), "{err}");
     }
 
     #[test]
@@ -456,6 +455,100 @@ mod tests {
         assert!(kubelet_conf.contains("system:node:worker"), "{kubelet_conf}");
         let nodes = k8s_api::get(&root.join("admin.conf"), "nodes", "default", None).unwrap();
         assert!(nodes.contains("worker\tReady\t<none>"), "{nodes}");
+        drop(server);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn control_plane_join_downloads_certs_and_marks_the_node() {
+        let root = std::env::temp_dir().join(format!(
+            "k8s-kubeadm-cp-join-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let port = {
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket.local_addr().unwrap().port()
+        };
+        let options = RunOptions {
+            dry_run: false,
+            root: root.clone(),
+            bind_port: port,
+            certificate_key: "control-plane-join-key".into(),
+            ..RunOptions::default()
+        };
+        let skip = [
+            "wait-control-plane",
+            "upload-config",
+            "upload-certs",
+            "mark-control-plane",
+            "addon",
+        ]
+        .map(str::to_string);
+        execute(Workflow::Init, options.clone(), &[], &skip).unwrap();
+        let server = k8s_api::spawn_background(
+            k8s_api::config_from_root(&root, format!("127.0.0.1:{port}").parse().unwrap()).unwrap(),
+        )
+        .unwrap();
+        execute(
+            Workflow::Init,
+            options.clone(),
+            &["upload-certs".into(), "bootstrap-token".into()],
+            &[],
+        )
+        .unwrap();
+        let token = std::fs::read_to_string(root.join("bootstrap-token")).unwrap();
+        let hash = crate::pki::ca_cert_hash(&options).unwrap();
+        let joined = root.join("control-plane-2");
+        let mut wrong = options.clone();
+        wrong.root = joined.join("wrong-key");
+        wrong.node_name = "control-plane-2".into();
+        wrong.token = token.trim().to_string();
+        wrong.discovery_hash = hash.clone();
+        wrong.control_plane = true;
+        wrong.certificate_key = "wrong-key".into();
+        let err = execute(Workflow::Join, wrong, &[], &[]).unwrap_err();
+        assert!(err.to_string().contains("does not match"), "{err}");
+
+        let mut join_options = options.clone();
+        join_options.root = joined.clone();
+        join_options.node_name = "control-plane-2".into();
+        join_options.token = token.trim().to_string();
+        join_options.discovery_hash = hash;
+        join_options.control_plane = true;
+        let ran = execute(Workflow::Join, join_options, &[], &[]).unwrap();
+        assert!(
+            ran.contains(&"control-plane-prepare/download-certs".to_string()),
+            "{ran:?}"
+        );
+        assert!(ran.contains(&"control-plane-prepare/certs".to_string()), "{ran:?}");
+        assert!(ran.contains(&"etcd-join".to_string()), "{ran:?}");
+        assert!(
+            ran.contains(&"control-plane-join/mark-control-plane".to_string()),
+            "{ran:?}"
+        );
+        assert!(ran.contains(&"wait-control-plane".to_string()), "{ran:?}");
+        let ca = std::fs::read(root.join("pki/ca.crt")).unwrap();
+        assert_eq!(std::fs::read(joined.join("pki/ca.crt")).unwrap(), ca);
+        assert!(joined.join("pki/ca.key").is_file());
+        assert!(joined.join("pki/apiserver.crt").is_file());
+        let etcd = std::fs::read_to_string(joined.join("manifests/etcd.yaml")).unwrap();
+        assert!(etcd.contains("initial-cluster-state=existing"), "{etcd}");
+        assert!(etcd.contains("--name=control-plane-2"), "{etcd}");
+        let kubelet_conf = std::fs::read_to_string(joined.join("kubelet.conf")).unwrap();
+        assert!(
+            kubelet_conf.contains("system:node:control-plane-2"),
+            "{kubelet_conf}"
+        );
+        let nodes = k8s_api::get(&root.join("admin.conf"), "nodes", "default", None).unwrap();
+        assert!(
+            nodes.contains("control-plane-2\tReady\tcontrol-plane"),
+            "{nodes}"
+        );
         drop(server);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -579,6 +672,93 @@ mod tests {
         let configmaps =
             k8s_api::get(&root.join("admin.conf"), "configmaps", "kube-system", None).unwrap();
         assert!(configmaps.contains("kubeadm-config"), "{configmaps}");
+        drop(server);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn upgrade_apply_moves_one_minor_and_node_follows() {
+        let root = std::env::temp_dir().join(format!(
+            "k8s-kubeadm-upgrade-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let port = {
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket.local_addr().unwrap().port()
+        };
+        let mut options = RunOptions {
+            dry_run: false,
+            root: root.clone(),
+            bind_port: port,
+            kubernetes_version: "v1.36.0".into(),
+            ..RunOptions::default()
+        };
+        let skip = [
+            "wait-control-plane",
+            "upload-config",
+            "upload-certs",
+            "mark-control-plane",
+            "addon",
+        ]
+        .map(str::to_string);
+        execute(Workflow::Init, options.clone(), &[], &skip).unwrap();
+        let manifest = root.join("manifests/kube-apiserver.yaml");
+        let before = std::fs::read_to_string(&manifest).unwrap();
+        assert!(before.contains("kube-apiserver:v1.36.0"), "{before}");
+
+        let server = k8s_api::spawn_background(
+            k8s_api::config_from_root(&root, format!("127.0.0.1:{port}").parse().unwrap()).unwrap(),
+        )
+        .unwrap();
+        execute(
+            Workflow::Init,
+            options.clone(),
+            &["upload-config".into()],
+            &[],
+        )
+        .unwrap();
+
+        options.kubernetes_version = "v1.38.0".into();
+        let err = execute(Workflow::UpgradeApply, options.clone(), &[], &[]).unwrap_err();
+        assert!(err.to_string().contains("cannot skip minor"), "{err}");
+        assert!(std::fs::read_to_string(&manifest)
+            .unwrap()
+            .contains("kube-apiserver:v1.36.0"));
+
+        options.kubernetes_version = "v1.37.0".into();
+        execute(Workflow::UpgradeApply, options.clone(), &[], &[]).unwrap();
+        assert!(std::fs::read_to_string(&manifest)
+            .unwrap()
+            .contains("kube-apiserver:v1.37.0"));
+
+        options.kubernetes_version = "v1.38.0".into();
+        let ran = execute(Workflow::UpgradeApply, options.clone(), &[], &[]).unwrap();
+        assert!(ran.contains(&"control-plane".to_string()), "{ran:?}");
+        assert!(ran.contains(&"post-upgrade".to_string()), "{ran:?}");
+        let manifest = std::fs::read_to_string(&manifest).unwrap();
+        assert!(manifest.contains("kube-apiserver:v1.38.0"), "{manifest}");
+        let recorded = std::fs::read_to_string(root.join("upgrade")).unwrap();
+        assert!(recorded.contains("upgraded to v1.38.0"), "{recorded}");
+        let client = k8s_api::Client::from_kubeconfig_file(&root.join("admin.conf")).unwrap();
+        let config = client
+            .get_json("/api/v1/namespaces/kube-system/configmaps/kubeadm-config")
+            .unwrap();
+        let body = config["data"]["ClusterConfiguration"].as_str().unwrap_or("");
+        assert!(body.contains("kubernetesVersion: v1.38.0"), "{body}");
+
+        options.kubernetes_version = "v1.37.0".into();
+        let err = execute(Workflow::UpgradeApply, options.clone(), &[], &[]).unwrap_err();
+        assert!(err.to_string().contains("cannot downgrade"), "{err}");
+
+        options.kubernetes_version = "v1.38.0".into();
+        execute(Workflow::UpgradeNode, options, &[], &[]).unwrap();
+        let kubelet = std::fs::read_to_string(root.join("kubelet.yaml")).unwrap();
+        assert!(kubelet.contains("rotateCertificates: true"), "{kubelet}");
         drop(server);
         let _ = std::fs::remove_dir_all(&root);
     }
