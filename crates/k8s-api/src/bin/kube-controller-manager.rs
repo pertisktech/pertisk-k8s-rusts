@@ -11,11 +11,21 @@ use clap::Parser;
 struct Cli {
     #[arg(long, default_value = "kubernetes/admin.conf")]
     kubeconfig: PathBuf,
+    /// Sync once from a list and exit. Without this flag, reconcile on HTTP/3 watches.
     #[arg(long)]
     once: bool,
+    /// Seconds to wait before reopening watches after the API disconnects.
     #[arg(long, default_value_t = 10)]
     sync_interval: u64,
 }
+
+const WATCHES: &[&str] = &[
+    "/apis/apps/v1/deployments",
+    "/apis/apps/v1/daemonsets",
+    "/api/v1/pods",
+    "/api/v1/services",
+    "/api/v1/nodes",
+];
 
 fn main() {
     if version_requested() {
@@ -26,18 +36,29 @@ fn main() {
         return;
     }
     let cli = Cli::parse();
-    loop {
+    if cli.once {
         match k8s_api::controller_sync_once(&cli.kubeconfig) {
             Ok(message) => println!("{message}"),
             Err(err) => {
                 eprintln!("kube-controller-manager: {err}");
-                if cli.once {
-                    std::process::exit(1);
-                }
+                std::process::exit(1);
             }
         }
-        if cli.once {
-            return;
+        return;
+    }
+    loop {
+        match k8s_api::Client::from_kubeconfig_file(&cli.kubeconfig) {
+            Ok(client) => {
+                eprintln!("kube-controller-manager watching the API");
+                if let Err(err) = client.follow(WATCHES, |client| {
+                    let message = k8s_api::sync_controllers(client)?;
+                    println!("{message}");
+                    Ok(())
+                }) {
+                    eprintln!("kube-controller-manager: {err}");
+                }
+            }
+            Err(err) => eprintln!("kube-controller-manager: {err}"),
         }
         std::thread::sleep(Duration::from_secs(cli.sync_interval));
     }

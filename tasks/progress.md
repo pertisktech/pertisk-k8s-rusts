@@ -25,27 +25,26 @@ Updated 2026-12-10. Status is against [plan.md](plan.md).
 
 | Area | Limit |
 | --- | --- |
-| Pod processes | The command runs on the host, in `pods/<namespace>/<name>/`. No container image, no network namespace. Host-network pods are not started |
+| Pod processes | The command runs in `pods/<namespace>/<name>/`, off the host network. Linux uses a new user and network namespace. macOS denies network access because it has no network namespace. No container image. Host-network pods are not started |
 | Exec | v5 framing on one HTTP/3 request. The command is a host process, not the pod's filesystem |
 | Logs | Pod process output plus exec stdout/stderr. No container log rotation |
 | Port-forward | Dials `127.0.0.1` on the kubelet machine |
 | kube-proxy | Rules file only. It does not change the host packet filter |
 | Datastore | Process memory. Nothing is stored in etcd |
-| Loops | `--once` runs a single sync. Without it, the process polls on an interval. There are no watches |
-| Join and upgrade | The phase lists exist. The actions return "native action is not implemented" |
+| Loops | Without `--once`, controller manager, scheduler, kubelet, and kube-proxy watch the API. `--once` still lists and reconciles a single time |
+| Join and upgrade | A worker join checks the CA hash, exchanges the bootstrap token for a kubelet certificate, and registers the node. Control-plane join and both upgrade workflows still return "native action is not implemented" |
 | This checkout | `kubernetes/` exists locally and is gitignored. Stopping the apiserver or kubelet process drops the API and the exec listener until they are started again |
 
 ## Not started
 
-- HTTP/3 watches
 - etcd gRPC datastore
-- Worker join and both upgrade workflows
-- Container images and a pod network namespace
+- Control-plane join and both upgrade workflows
+- Container images; a pod with only an image is still skipped
 - One QUIC stream per exec channel
 - Host packet forwarding for Services
 
 ## Next
 
-1. Add HTTP/3 watches, and drive the controller manager, scheduler, kubelet, and kube-proxy from them.
-2. Implement worker join.
-3. Give pod processes their own network namespace.
+1. Pull and run container images.
+2. Replace the in-memory store with etcd, then implement upgrade.
+3. Program host forwarding from the kube-proxy rules.

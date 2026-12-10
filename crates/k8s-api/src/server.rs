@@ -34,6 +34,8 @@ pub struct ServerConfig {
     pub role: ExecRole,
     /// Directory where kubelet writes pod process logs. The apiserver leaves this empty.
     pub pod_dir: Option<std::path::PathBuf>,
+    /// Cluster CA key. Present on kube-apiserver so a worker can bootstrap a kubelet certificate.
+    pub ca_key_pem: Option<String>,
 }
 
 struct Service {
@@ -41,6 +43,9 @@ struct Service {
     role: ExecRole,
     logs: Mutex<HashMap<(String, String), Vec<u8>>>,
     pod_dir: Option<std::path::PathBuf>,
+    ca_pem: String,
+    ca_key_pem: Option<String>,
+    shutdown: watch::Receiver<bool>,
 }
 
 pub struct ServerHandle {
@@ -76,6 +81,9 @@ pub fn spawn_background(config: ServerConfig) -> Result<ServerHandle, ApiError> 
         };
         let role = config.role.clone();
         let pod_dir = config.pod_dir.clone();
+        let ca_pem = config.client_ca_pem.clone();
+        let ca_key_pem = config.ca_key_pem.clone();
+        let shutdown_for_service = shutdown_rx.clone();
         let bound = runtime.block_on(bind(config));
         let endpoint = match bound {
             Ok(endpoint) => endpoint,
@@ -100,6 +108,9 @@ pub fn spawn_background(config: ServerConfig) -> Result<ServerHandle, ApiError> 
                 role,
                 logs: Mutex::new(HashMap::new()),
                 pod_dir,
+                ca_pem,
+                ca_key_pem,
+                shutdown: shutdown_for_service,
             }),
         ));
     });
@@ -121,6 +132,7 @@ fn bind(config: ServerConfig) -> impl std::future::Future<Output = Result<quinn:
             roots.add(cert).map_err(ApiError::message)?;
         }
         let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+            .allow_unauthenticated()
             .build()
             .map_err(ApiError::message)?;
         let mut tls = rustls::ServerConfig::builder()
@@ -152,29 +164,38 @@ async fn accept_loop(
                 let Some(incoming) = incoming else { break };
                 let service = service.clone();
                 tokio::spawn(async move {
-                    if let Ok(connection) = incoming.await {
-                        let _ = serve_connection(service, connection).await;
-                    }
+                if let Ok(connection) = incoming.await {
+                    let authenticated = connection.peer_identity().is_some();
+                    let _ = serve_connection(service, connection, authenticated).await;
+                }
                 });
             }
         }
     }
 }
 
-async fn serve_connection(service: Arc<Service>, connection: quinn::Connection) -> Result<(), ApiError> {
+async fn serve_connection(
+    service: Arc<Service>,
+    connection: quinn::Connection,
+    authenticated: bool,
+) -> Result<(), ApiError> {
     let mut h3_conn = h3::server::Connection::new(h3_quinn::Connection::new(connection))
         .await
         .map_err(ApiError::message)?;
     while let Ok(Some(resolver)) = h3_conn.accept().await {
         let service = service.clone();
         tokio::spawn(async move {
-            let _ = handle_resolver(service, resolver).await;
+            let _ = handle_resolver(service, resolver, authenticated).await;
         });
     }
     Ok(())
 }
 
-async fn handle_resolver<C>(service: Arc<Service>, resolver: RequestResolver<C, Bytes>) -> Result<(), ApiError>
+async fn handle_resolver<C>(
+    service: Arc<Service>,
+    resolver: RequestResolver<C, Bytes>,
+    authenticated: bool,
+) -> Result<(), ApiError>
 where
     C: h3::quic::Connection<Bytes>,
 {
@@ -191,6 +212,21 @@ where
     let path = request.uri().path().to_string();
     let method = request.method().as_str().to_string();
     let query = request.uri().query().unwrap_or("").to_string();
+    let authorization = request
+        .headers()
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    if !authenticated && !public_request(&method, &path) {
+        return send_bytes::<C>(&mut stream, 401, "text/plain", b"client certificate required\n").await;
+    }
+    if method == "POST" && path == "/api/v1/bootstrap/kubelet" {
+        let (status, payload) = bootstrap_kubelet(&service, authorization.as_deref(), &body);
+        return send_bytes::<C>(&mut stream, status, "application/json", &payload).await;
+    }
+    if method == "GET" && exec::pod_action(&path).is_none() && watch_requested(&query) {
+        return serve_watch::<C>(service, stream, &path).await;
+    }
     let protocol = request
         .headers()
         .get(PROTOCOL_HEADER)
@@ -218,6 +254,202 @@ where
         .await
         .map_err(ApiError::message)?;
     stream.finish().await.map_err(ApiError::message)?;
+    Ok(())
+}
+
+fn public_request(method: &str, path: &str) -> bool {
+    (method == "GET" && path == "/api/v1/namespaces/kube-public/configmaps/cluster-info")
+        || (method == "POST" && path == "/api/v1/bootstrap/kubelet")
+}
+
+fn bootstrap_kubelet(service: &Service, authorization: Option<&str>, body: &[u8]) -> (u16, Vec<u8>) {
+    let Some(token) = bearer(authorization) else {
+        return status_bytes(401, "bootstrap requires a bearer token");
+    };
+    let Some((id, secret)) = token.split_once('.') else {
+        return status_bytes(401, "bootstrap token is malformed");
+    };
+    if id.is_empty() || secret.is_empty() {
+        return status_bytes(401, "bootstrap token is malformed");
+    }
+    let request: serde_json::Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(err) => return status_bytes(400, &format!("invalid JSON: {err}")),
+    };
+    let Some(node_name) = request["nodeName"].as_str().filter(|name| !name.is_empty()) else {
+        return status_bytes(400, "nodeName is required");
+    };
+    let secret_path = format!("/api/v1/namespaces/kube-system/secrets/bootstrap-token-{id}");
+    let (status, stored) = service.store.handle("GET", &secret_path, b"");
+    if status != 200 {
+        return status_bytes(401, "bootstrap token was rejected");
+    }
+    let stored: serde_json::Value = match serde_json::from_slice(&stored) {
+        Ok(value) => value,
+        Err(err) => return status_bytes(500, &err.to_string()),
+    };
+    if !token_field_eq(&stored, "token-id", id)
+        || !token_field_eq(&stored, "token-secret", secret)
+        || !token_field_eq(&stored, "usage-bootstrap-authentication", "true")
+        || !token_field_eq(&stored, "usage-bootstrap-signing", "true")
+    {
+        return status_bytes(401, "bootstrap token was rejected");
+    }
+    let Some(ca_key) = service.ca_key_pem.as_deref() else {
+        return status_bytes(500, "apiserver has no CA key");
+    };
+    match issue_kubelet_client(&service.ca_pem, ca_key, node_name) {
+        Ok((cert, key)) => {
+            let body = serde_json::json!({"cert": cert, "key": key});
+            (
+                200,
+                serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec()),
+            )
+        }
+        Err(err) => status_bytes(500, &err.to_string()),
+    }
+}
+
+fn bearer(authorization: Option<&str>) -> Option<&str> {
+    let value = authorization?.trim();
+    value
+        .strip_prefix("Bearer ")
+        .or_else(|| value.strip_prefix("bearer "))
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+}
+
+fn token_field_eq(secret: &serde_json::Value, field: &str, expected: &str) -> bool {
+    let Some(encoded) = secret["data"][field].as_str() else {
+        return false;
+    };
+    let Ok(bytes) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded) else {
+        return false;
+    };
+    bytes == expected.as_bytes()
+}
+
+fn status_bytes(code: u16, message: &str) -> (u16, Vec<u8>) {
+    let body = serde_json::json!({
+        "kind": "Status",
+        "apiVersion": "v1",
+        "status": "Failure",
+        "message": message,
+        "code": code
+    });
+    (
+        code,
+        serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec()),
+    )
+}
+
+async fn send_bytes<C>(
+    stream: &mut h3::server::RequestStream<C::BidiStream, Bytes>,
+    status: u16,
+    content_type: &str,
+    payload: &[u8],
+) -> Result<(), ApiError>
+where
+    C: h3::quic::Connection<Bytes>,
+{
+    let response = http::Response::builder()
+        .status(status)
+        .header("content-type", content_type)
+        .body(())
+        .map_err(ApiError::message)?;
+    stream.send_response(response).await.map_err(ApiError::message)?;
+    stream
+        .send_data(Bytes::copy_from_slice(payload))
+        .await
+        .map_err(ApiError::message)?;
+    stream.finish().await.map_err(ApiError::message)?;
+    Ok(())
+}
+
+fn issue_kubelet_client(ca_pem: &str, ca_key_pem: &str, node_name: &str) -> Result<(String, String), ApiError> {
+    use rcgen::{CertificateParams, DnType, ExtendedKeyUsagePurpose, KeyPair};
+    let ca_key = KeyPair::from_pem(ca_key_pem).map_err(ApiError::message)?;
+    let ca_params = CertificateParams::from_ca_cert_pem(ca_pem).map_err(ApiError::message)?;
+    let ca = ca_params.self_signed(&ca_key).map_err(ApiError::message)?;
+    let key = KeyPair::generate().map_err(ApiError::message)?;
+    let mut params = CertificateParams::default();
+    params
+        .distinguished_name
+        .push(DnType::CommonName, format!("system:node:{node_name}"));
+    params
+        .distinguished_name
+        .push(DnType::OrganizationName, "system:nodes");
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    let cert = params.signed_by(&key, &ca, &ca_key).map_err(ApiError::message)?;
+    Ok((cert.pem(), key.serialize_pem()))
+}
+
+fn watch_requested(query: &str) -> bool {
+    query.split('&').any(|pair| {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        key == "watch" && matches!(value, "1" | "true" | "True" | "TRUE" | "")
+    })
+}
+
+async fn serve_watch<C>(
+    service: Arc<Service>,
+    mut stream: h3::server::RequestStream<C::BidiStream, Bytes>,
+    path: &str,
+) -> Result<(), ApiError>
+where
+    C: h3::quic::Connection<Bytes>,
+{
+    let mut shutdown = service.shutdown.clone();
+    let opened = service.store.open_watch(path);
+    let (items, mut events) = match opened {
+        Ok(opened) => opened,
+        Err((status, payload)) => {
+            let response = http::Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .body(())
+                .map_err(ApiError::message)?;
+            stream.send_response(response).await.map_err(ApiError::message)?;
+            stream.send_data(Bytes::from(payload)).await.map_err(ApiError::message)?;
+            stream.finish().await.map_err(ApiError::message)?;
+            return Ok(());
+        }
+    };
+    let response = http::Response::builder()
+        .status(200)
+        .header("content-type", "application/json")
+        .body(())
+        .map_err(ApiError::message)?;
+    stream.send_response(response).await.map_err(ApiError::message)?;
+    for object in items {
+        let line = crate::store::Change {
+            action: "ADDED",
+            object,
+        }
+        .line();
+        if stream.send_data(Bytes::from(line)).await.is_err() {
+            return Ok(());
+        }
+    }
+    loop {
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+            event = events.recv() => {
+                let Some(event) = event else { break };
+                if !event.matches(path) {
+                    continue;
+                }
+                if stream.send_data(Bytes::from(event.line())).await.is_err() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    let _ = stream.finish().await;
     Ok(())
 }
 
@@ -413,11 +645,12 @@ pub fn config_from_root(root: &std::path::Path, bind: SocketAddr) -> Result<Serv
         key_pem: read("pki/apiserver.key")?,
         client_ca_pem: ca.clone(),
         role: ExecRole::Proxy {
-            ca_pem: ca,
+            ca_pem: ca.clone(),
             client_cert_pem: read("pki/apiserver-kubelet-client.crt")?,
             client_key_pem: read("pki/apiserver-kubelet-client.key")?,
         },
         pod_dir: None,
+        ca_key_pem: Some(read("pki/ca.key")?),
     })
 }
 
@@ -436,6 +669,7 @@ pub fn kubelet_server_config(root: &std::path::Path, bind: SocketAddr) -> Result
         client_ca_pem: ca,
         role: ExecRole::Terminate,
         pod_dir: Some(root.join("pods")),
+        ca_key_pem: None,
     })
 }
 

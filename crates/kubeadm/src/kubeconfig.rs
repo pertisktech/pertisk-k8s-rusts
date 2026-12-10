@@ -85,6 +85,41 @@ fn write_client(
     write_text(&path, &yaml, true)
 }
 
+pub fn kubelet_material(
+    options: &RunOptions,
+    ca_pem: &str,
+    cert_pem: &str,
+    key_pem: &str,
+) -> Result<(), PhaseError> {
+    let path = options.root.join("kubelet.conf");
+    if path.is_file() {
+        return Ok(());
+    }
+    let user = format!("system:node:{}", options.node_name);
+    let server = format!("https://{}", options.api_server());
+    let yaml = document(&[
+        "apiVersion: v1".into(),
+        "kind: Config".into(),
+        "clusters:".into(),
+        "- cluster:".into(),
+        format!("    certificate-authority-data: {}", b64(ca_pem.as_bytes())),
+        format!("    server: {server}"),
+        "  name: kubernetes".into(),
+        "contexts:".into(),
+        "- context:".into(),
+        "    cluster: kubernetes".into(),
+        format!("    user: {user}"),
+        format!("  name: {user}@kubernetes"),
+        format!("current-context: {user}@kubernetes"),
+        "users:".into(),
+        format!("- name: {user}"),
+        "  user:".into(),
+        format!("    client-certificate-data: {}", b64(cert_pem.as_bytes())),
+        format!("    client-key-data: {}", b64(key_pem.as_bytes())),
+    ]);
+    write_text(&path, &yaml, true)
+}
+
 fn document(lines: &[String]) -> String {
     let mut yaml = lines.join("\n");
     yaml.push('\n');

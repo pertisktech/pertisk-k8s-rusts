@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use serde_json::{json, Value};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 static RESOURCE_VERSION: AtomicU64 = AtomicU64::new(1);
 
@@ -34,9 +35,41 @@ const RESOURCES: &[Resource] = &[
     Resource { plural: "daemonsets", kind: "DaemonSet", api_version: "apps/v1", namespaced: true },
 ];
 
+#[derive(Clone)]
+pub(crate) struct Change {
+    pub action: &'static str,
+    pub object: Value,
+}
+
+impl Change {
+    pub(crate) fn matches(&self, path: &str) -> bool {
+        let Some(Target::List(resource, namespace)) = route(path) else {
+            return false;
+        };
+        if self.object["kind"] != resource.kind || self.object["apiVersion"] != resource.api_version {
+            return false;
+        }
+        if !resource.namespaced || namespace.is_empty() {
+            return true;
+        }
+        self.object["metadata"]["namespace"].as_str() == Some(namespace.as_str())
+    }
+
+    pub(crate) fn line(&self) -> Vec<u8> {
+        let mut line = serde_json::to_vec(&json!({
+            "type": self.action,
+            "object": self.object
+        }))
+        .unwrap_or_default();
+        line.push(b'\n');
+        line
+    }
+}
+
 #[derive(Default)]
 pub struct Store {
     items: Mutex<BTreeMap<Key, Value>>,
+    watchers: Mutex<Vec<UnboundedSender<Change>>>,
 }
 
 enum Target {
@@ -132,10 +165,6 @@ impl Store {
             if resource.namespaced {
                 meta.insert("namespace".into(), json!(namespace));
             }
-            meta.insert(
-                "resourceVersion".into(),
-                json!(RESOURCE_VERSION.fetch_add(1, Ordering::Relaxed).to_string()),
-            );
         }
         object["apiVersion"] = json!(resource.api_version);
         object["kind"] = json!(resource.kind);
@@ -150,14 +179,60 @@ impl Store {
         if create_only && existed {
             return status(409, format!("{} {name} already exists", resource.kind));
         }
-        if resource.namespaced {
-            self.ensure_namespace_locked(&mut items, &namespace);
+        if let Some(existing) = items.get(&key) {
+            if without_version(existing) == without_version(&object) {
+                return json_response(200, existing);
+            }
         }
+        let mut created_namespace = None;
+        if resource.namespaced {
+            created_namespace = self.ensure_namespace_locked(&mut items, &namespace);
+        }
+        let action = if existed { "MODIFIED" } else { "ADDED" };
+        object["metadata"]["resourceVersion"] =
+            json!(RESOURCE_VERSION.fetch_add(1, Ordering::Relaxed).to_string());
         items.insert(key, object.clone());
+        drop(items);
+        if let Some(namespace) = created_namespace {
+            self.publish("ADDED", &namespace);
+        }
+        self.publish(action, &object);
         json_response(if existed { 200 } else { 201 }, &object)
     }
 
-    fn ensure_namespace_locked(&self, items: &mut BTreeMap<Key, Value>, namespace: &str) {
+    /// Subscribe before copying the collection so a write cannot land between
+    /// the snapshot and the live stream without being queued.
+    pub(crate) fn open_watch(
+        &self,
+        path: &str,
+    ) -> Result<(Vec<Value>, UnboundedReceiver<Change>), (u16, Vec<u8>)> {
+        let (resource, namespace) = match route(path) {
+            Some(Target::List(resource, namespace)) => (resource, namespace),
+            Some(_) => return Err(status(400, "watch requires a collection".into())),
+            None => return Err(status(404, format!("unknown path {path}"))),
+        };
+        let events = self.subscribe();
+        let list = self.list(resource, &namespace);
+        let items = list["items"].as_array().cloned().unwrap_or_default();
+        Ok((items, events))
+    }
+
+    fn subscribe(&self) -> UnboundedReceiver<Change> {
+        let (tx, rx) = unbounded_channel();
+        self.watchers.lock().expect("watchers").push(tx);
+        rx
+    }
+
+    fn publish(&self, action: &'static str, object: &Value) {
+        let change = Change {
+            action,
+            object: object.clone(),
+        };
+        let mut watchers = self.watchers.lock().expect("watchers");
+        watchers.retain(|tx| tx.send(change.clone()).is_ok());
+    }
+
+    fn ensure_namespace_locked(&self, items: &mut BTreeMap<Key, Value>, namespace: &str) -> Option<Value> {
         let key = Key {
             api_version: "v1".into(),
             namespace: String::new(),
@@ -165,16 +240,18 @@ impl Store {
             name: namespace.to_string(),
         };
         if items.contains_key(&key) {
-            return;
+            return None;
         }
-        items.insert(
-            key,
-            json!({
-                "apiVersion": "v1",
-                "kind": "Namespace",
-                "metadata": {"name": namespace}
-            }),
-        );
+        let object = json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": {
+                "name": namespace,
+                "resourceVersion": RESOURCE_VERSION.fetch_add(1, Ordering::Relaxed).to_string()
+            }
+        });
+        items.insert(key, object.clone());
+        Some(object)
     }
 
     fn get(&self, resource: Resource, namespace: &str, name: &str) -> Option<Value> {
@@ -189,14 +266,20 @@ impl Store {
 
     fn delete(&self, resource: Resource, namespace: &str, name: &str) -> (u16, Vec<u8>) {
         let namespace = if resource.namespaced { namespace } else { "" };
-        let removed = self.items.lock().expect("store").remove(&Key {
-            api_version: resource.api_version.into(),
-            namespace: namespace.into(),
-            kind: resource.kind.into(),
-            name: name.into(),
-        });
+        let removed = {
+            let mut items = self.items.lock().expect("store");
+            items.remove(&Key {
+                api_version: resource.api_version.into(),
+                namespace: namespace.into(),
+                kind: resource.kind.into(),
+                name: name.into(),
+            })
+        };
         match removed {
-            Some(object) => json_response(200, &object),
+            Some(object) => {
+                self.publish("DELETED", &object);
+                json_response(200, &object)
+            }
             None => status(404, format!("{} {name} not found", resource.kind)),
         }
     }
@@ -299,6 +382,14 @@ fn version_body() -> Value {
     })
 }
 
+fn without_version(value: &Value) -> Value {
+    let mut copy = value.clone();
+    if let Some(meta) = copy.get_mut("metadata").and_then(|meta| meta.as_object_mut()) {
+        meta.remove("resourceVersion");
+    }
+    copy
+}
+
 fn json_response(code: u16, value: &Value) -> (u16, Vec<u8>) {
     (code, serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec()))
 }
@@ -374,5 +465,37 @@ mod tests {
         assert_eq!(code, 200);
         let namespaces: Value = serde_json::from_slice(&namespaces).unwrap();
         assert_eq!(namespaces["items"][0]["metadata"]["name"], "kube-system");
+    }
+
+    #[test]
+    fn identical_put_does_not_bump_resource_version_or_notify() {
+        let store = Store::default();
+        let (_snapshot, mut events) = store.open_watch("/api/v1/configmaps").unwrap();
+        let body = br#"{"metadata":{"name":"kubeadm-config","namespace":"kube-system"}}"#;
+        let (code, created) = store.handle(
+            "PUT",
+            "/api/v1/namespaces/kube-system/configmaps/kubeadm-config",
+            body,
+        );
+        assert_eq!(code, 201);
+        let created: Value = serde_json::from_slice(&created).unwrap();
+        let version = created["metadata"]["resourceVersion"].clone();
+        let mut saw_configmap = false;
+        while let Ok(change) = events.try_recv() {
+            if change.object["kind"] == "ConfigMap" {
+                assert_eq!(change.action, "ADDED");
+                saw_configmap = true;
+            }
+        }
+        assert!(saw_configmap);
+        let (code, again) = store.handle(
+            "PUT",
+            "/api/v1/namespaces/kube-system/configmaps/kubeadm-config",
+            body,
+        );
+        assert_eq!(code, 200);
+        let again: Value = serde_json::from_slice(&again).unwrap();
+        assert_eq!(again["metadata"]["resourceVersion"], version);
+        assert!(events.try_recv().is_err());
     }
 }

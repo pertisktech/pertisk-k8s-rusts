@@ -137,9 +137,27 @@ fn bind_plan(phases: &mut [Phase], prefix: &str, plan: std::sync::Arc<Plan>) {
                     .push(path_for_run.clone());
                 actions::run(plan, &path_for_run)
             }));
+            if plan.workflow == Workflow::Join && worker_phase_skipped(&path) {
+                let plan_for_if = plan.clone();
+                phase.run_if = Some(std::sync::Arc::new(move |_data: &RunData| {
+                    Ok(plan_for_if.options.control_plane)
+                }));
+            }
         }
         bind_plan(&mut phase.phases, &path, plan.clone());
     }
+}
+
+fn worker_phase_skipped(path: &str) -> bool {
+    matches!(
+        path,
+        "control-plane-prepare"
+            | "check-etcd"
+            | "etcd-join"
+            | "control-plane-join"
+            | "wait-control-plane"
+    ) || path.starts_with("control-plane-prepare/")
+        || path.starts_with("control-plane-join/")
 }
 
 fn group(name: &str, short: &str, children: Vec<Phase>) -> Phase {
@@ -343,17 +361,103 @@ mod tests {
     }
 
     #[test]
-    fn join_stops_on_the_first_unimplemented_phase() {
+    fn join_requires_a_token_and_control_plane_join_is_not_implemented() {
         let mut options = dry("v1.38.0");
         options.dry_run = false;
-        options.root = std::env::temp_dir().join(format!(
-            "k8s-kubeadm-join-{}",
-            std::process::id()
-        ));
+        options.root = std::env::temp_dir().join(format!("k8s-kubeadm-join-{}", std::process::id()));
+        let err = execute(Workflow::Join, options.clone(), &[], &[]).unwrap_err();
+        assert!(err.to_string().contains("--token"), "{err}");
+        options.token = "abcdef.0123456789abcdef".into();
+        options.discovery_hash = "sha256:0123".into();
+        options.control_plane = true;
         let err = execute(Workflow::Join, options, &[], &[]).unwrap_err();
         let message = err.to_string();
         assert!(message.contains("control-plane-prepare/download-certs"), "{message}");
         assert!(message.contains("not implemented"), "{message}");
+    }
+
+    #[test]
+    fn worker_join_uses_the_token_and_registers_the_node() {
+        let root = std::env::temp_dir().join(format!(
+            "k8s-kubeadm-join-api-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let port = {
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket.local_addr().unwrap().port()
+        };
+        let options = RunOptions {
+            dry_run: false,
+            root: root.clone(),
+            bind_port: port,
+            ..RunOptions::default()
+        };
+        let skip = [
+            "wait-control-plane",
+            "upload-config",
+            "upload-certs",
+            "mark-control-plane",
+            "addon",
+        ]
+        .map(str::to_string);
+        execute(Workflow::Init, options.clone(), &[], &skip).unwrap();
+        let server = k8s_api::spawn_background(
+            k8s_api::config_from_root(&root, format!("127.0.0.1:{port}").parse().unwrap()).unwrap(),
+        )
+        .unwrap();
+        execute(
+            Workflow::Init,
+            options.clone(),
+            &[
+                "wait-control-plane".into(),
+                "upload-config".into(),
+                "upload-certs".into(),
+                "mark-control-plane".into(),
+                "bootstrap-token".into(),
+                "addon".into(),
+            ],
+            &[],
+        )
+        .unwrap();
+        let token = std::fs::read_to_string(root.join("bootstrap-token")).unwrap();
+        let hash = crate::pki::ca_cert_hash(&options).unwrap();
+        let worker = root.join("worker");
+        let mut mismatch = options.clone();
+        mismatch.root = worker.join("bad-hash");
+        mismatch.node_name = "worker".into();
+        mismatch.token = token.trim().to_string();
+        mismatch.discovery_hash = "sha256:0000".into();
+        let err = execute(Workflow::Join, mismatch, &[], &[]).unwrap_err();
+        assert!(err.to_string().contains("does not match"), "{err}");
+
+        let mut join_options = options.clone();
+        join_options.root = worker.clone();
+        join_options.node_name = "worker".into();
+        join_options.token = token.trim().to_string();
+        join_options.discovery_hash = hash;
+        let ran = execute(Workflow::Join, join_options, &[], &[]).unwrap();
+        assert!(ran.contains(&"kubelet-start".to_string()), "{ran:?}");
+        assert!(ran.contains(&"kubelet-wait-bootstrap".to_string()), "{ran:?}");
+        assert!(
+            ran.iter().all(|phase| {
+                !phase.starts_with("control-plane")
+                    && phase != "check-etcd"
+                    && phase != "etcd-join"
+                    && phase != "wait-control-plane"
+            }),
+            "{ran:?}"
+        );
+        let kubelet_conf = std::fs::read_to_string(worker.join("kubelet.conf")).unwrap();
+        assert!(kubelet_conf.contains("system:node:worker"), "{kubelet_conf}");
+        let nodes = k8s_api::get(&root.join("admin.conf"), "nodes", "default", None).unwrap();
+        assert!(nodes.contains("worker\tReady\t<none>"), "{nodes}");
+        drop(server);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

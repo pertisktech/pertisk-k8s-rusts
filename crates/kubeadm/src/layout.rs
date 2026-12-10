@@ -21,6 +21,12 @@ pub struct RunOptions {
     pub bind_port: u16,
     pub service_cidr: String,
     pub image_repository: String,
+    /// Bootstrap token `kubeadm join` presents to the apiserver.
+    pub token: String,
+    /// `sha256:` discovery hash of the cluster CA public key.
+    pub discovery_hash: String,
+    /// Join this node as another control plane. That path is not implemented.
+    pub control_plane: bool,
 }
 
 impl Default for RunOptions {
@@ -34,6 +40,9 @@ impl Default for RunOptions {
             bind_port: DEFAULT_BIND_PORT,
             service_cidr: DEFAULT_SERVICE_CIDR.to_string(),
             image_repository: DEFAULT_IMAGE_REPOSITORY.to_string(),
+            token: String::new(),
+            discovery_hash: String::new(),
+            control_plane: false,
         }
     }
 }

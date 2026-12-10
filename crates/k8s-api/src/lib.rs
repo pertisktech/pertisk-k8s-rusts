@@ -13,6 +13,7 @@ mod reconcile;
 mod runtime;
 mod server;
 mod store;
+mod watch;
 
 pub use client::Client;
 pub use kubeconfig::Kubeconfig;

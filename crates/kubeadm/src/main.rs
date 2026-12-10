@@ -17,7 +17,12 @@ enum Command {
     /// Bootstrap a control-plane node.
     Init(WorkflowArgs),
     /// Join a node to the cluster.
-    Join(WorkflowArgs),
+    Join {
+        /// API server `host:port`. Defaults to the advertise address and bind port.
+        endpoint: Option<String>,
+        #[command(flatten)]
+        args: WorkflowArgs,
+    },
     /// Revert kubeadm changes on this host.
     Reset(WorkflowArgs),
     /// Upgrade a control plane or node.
@@ -68,6 +73,15 @@ struct WorkflowArgs {
     /// Image repository for control-plane static pods.
     #[arg(long, default_value = "registry.k8s.io")]
     image_repository: String,
+    /// Join this node as another control plane. That path is not implemented.
+    #[arg(long)]
+    control_plane: bool,
+    /// Bootstrap token from `kubeadm init`.
+    #[arg(long)]
+    token: Option<String>,
+    /// CA public-key hash printed by `kubeadm init`, including the `sha256:` prefix.
+    #[arg(long)]
+    discovery_token_ca_cert_hash: Option<String>,
 }
 
 fn main() {
@@ -81,7 +95,15 @@ fn main() {
             0
         }
         Command::Init(args) => workflow(Workflow::Init, args),
-        Command::Join(args) => workflow(Workflow::Join, args),
+        Command::Join { endpoint, mut args } => {
+            if let Some(endpoint) = endpoint {
+                if let Err(err) = apply_endpoint(&mut args, &endpoint) {
+                    eprintln!("kubeadm join: {err}");
+                    std::process::exit(1);
+                }
+            }
+            workflow(Workflow::Join, args)
+        }
         Command::Reset(args) => workflow(Workflow::Reset, args),
         Command::Upgrade { target } => match target {
             UpgradeTarget::Apply(args) => workflow(Workflow::UpgradeApply, args),
@@ -89,6 +111,31 @@ fn main() {
         },
     };
     std::process::exit(code);
+}
+
+fn apply_endpoint(args: &mut WorkflowArgs, endpoint: &str) -> Result<(), String> {
+    if let Some(rest) = endpoint.strip_prefix('[') {
+        let (host, port) = rest
+            .split_once("]:")
+            .ok_or_else(|| format!("invalid API server address {endpoint}"))?;
+        args.apiserver_advertise_address = host.to_string();
+        args.apiserver_bind_port = port
+            .parse()
+            .map_err(|_| format!("invalid API server port in {endpoint}"))?;
+        return Ok(());
+    }
+    let Some((host, port)) = endpoint.rsplit_once(':') else {
+        args.apiserver_advertise_address = endpoint.to_string();
+        return Ok(());
+    };
+    if host.is_empty() {
+        return Err(format!("invalid API server address {endpoint}"));
+    }
+    args.apiserver_advertise_address = host.to_string();
+    args.apiserver_bind_port = port
+        .parse()
+        .map_err(|_| format!("invalid API server port in {endpoint}"))?;
+    Ok(())
 }
 
 fn workflow(workflow: Workflow, args: WorkflowArgs) -> i32 {
@@ -108,6 +155,9 @@ fn workflow(workflow: Workflow, args: WorkflowArgs) -> i32 {
         bind_port: args.apiserver_bind_port,
         service_cidr: args.service_cidr,
         image_repository: args.image_repository,
+        token: args.token.unwrap_or_default(),
+        discovery_hash: args.discovery_token_ca_cert_hash.unwrap_or_default(),
+        control_plane: args.control_plane,
     };
     match execute(workflow, options, &args.filter, &args.skip_phases) {
         Ok(ran) => {

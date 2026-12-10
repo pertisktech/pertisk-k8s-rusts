@@ -105,7 +105,71 @@ pub fn upload_bootstrap_token(options: &RunOptions) -> Result<(), PhaseError> {
         &format!("bootstrap-token-{id}"),
         "bootstrap.kubernetes.io/token",
         data,
+    )?;
+    upload_cluster_info(options)
+}
+
+pub fn upload_cluster_info(options: &RunOptions) -> Result<(), PhaseError> {
+    let ca = std::fs::read(options.pki("ca.crt")).map_err(|err| {
+        PhaseError::new(format!("read {}: {err}", options.pki("ca.crt").display()))
+    })?;
+    let server = format!("https://{}", options.api_server());
+    let kubeconfig = format!(
+        "apiVersion: v1\nkind: Config\nclusters:\n- cluster:\n    certificate-authority-data: {}\n    server: {server}\n  name: \"\"\ncontexts: []\ncurrent-context: \"\"\npreferences: {{}}\n",
+        base64::engine::general_purpose::STANDARD.encode(ca)
+    );
+    let object = json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {"name": "cluster-info", "namespace": "kube-public"},
+        "data": {"kubeconfig": kubeconfig}
+    });
+    admin_client(options)?
+        .put_json(
+            "/api/v1/namespaces/kube-public/configmaps/cluster-info",
+            &object,
+        )
+        .map_err(phase)?;
+    Ok(())
+}
+
+pub fn bootstrap_worker(options: &RunOptions) -> Result<(), PhaseError> {
+    let kubeconfig_path = options.root.join("kubelet.conf");
+    if kubeconfig_path.is_file() {
+        return Ok(());
+    }
+    let token = options.token.trim();
+    if token.is_empty() || options.discovery_hash.trim().is_empty() {
+        return Err(PhaseError::new(
+            "join: pass --token and --discovery-token-ca-cert-hash",
+        ));
+    }
+    let addr: std::net::SocketAddr = options.api_server().parse().map_err(|err| {
+        PhaseError::new(format!("join: API server address {}: {err}", options.api_server()))
+    })?;
+    let ca = k8s_api::Client::discover_cluster_ca(addr).map_err(phase)?;
+    let got = crate::pki::certificate_hash(&ca)?;
+    if !got.eq_ignore_ascii_case(options.discovery_hash.trim()) {
+        return Err(PhaseError::new(format!(
+            "join: discovery token CA certificate hash {got} does not match {}",
+            options.discovery_hash.trim()
+        )));
+    }
+    let server_name = if options.advertise_address.parse::<std::net::IpAddr>().is_ok() {
+        "localhost".to_string()
+    } else {
+        options.advertise_address.clone()
+    };
+    let (cert, key) = k8s_api::Client::bootstrap_kubelet_cert(
+        addr,
+        &server_name,
+        &ca,
+        token,
+        &options.node_name,
     )
+    .map_err(phase)?;
+    crate::layout::write_text(&options.pki("ca.crt"), &ca, false)?;
+    crate::kubeconfig::kubelet_material(options, &ca, &cert, &key)
 }
 
 pub fn mark_control_plane(options: &RunOptions) -> Result<(), PhaseError> {

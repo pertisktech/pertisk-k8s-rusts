@@ -53,7 +53,13 @@ pub fn run(plan: &Plan, path: &str) -> Result<(), PhaseError> {
         "control-plane/apiserver" => manifests::apiserver(options),
         "control-plane/controller-manager" => manifests::controller_manager(options),
         "control-plane/scheduler" => manifests::scheduler(options),
-        "kubelet-start" => manifests::kubelet_config(options, false),
+        "kubelet-start" => {
+            manifests::kubelet_config(options, false)?;
+            if plan.workflow == crate::Workflow::Join {
+                crate::cluster::bootstrap_worker(options)?;
+            }
+            Ok(())
+        }
         "wait-control-plane" => crate::cluster::wait_for_api(options),
         "upload-config/kubeadm" => {
             manifests::cluster_configuration(options)?;
@@ -76,6 +82,10 @@ pub fn run(plan: &Plan, path: &str) -> Result<(), PhaseError> {
             crate::cluster::apply_addon(options, "kube-proxy.yaml")
         }
         "show-join-command" => show_join(options),
+        "kubelet-wait-bootstrap" => {
+            k8s_api::kubelet_sync_once(&options.root).map_err(|err| PhaseError::new(err.to_string()))?;
+            Ok(())
+        }
         "remove-etcd-member" => remove_tree(&options.root.join("etcd-data")),
         "cleanup-node" => cleanup(options),
         other => Err(PhaseError::new(format!(
@@ -92,7 +102,17 @@ fn preflight(plan: &Plan) -> Result<(), PhaseError> {
         return Ok(());
     }
     ensure_safe_root(&plan.options.root)?;
-    if plan.workflow == crate::Workflow::Init {
+    if plan.workflow == crate::Workflow::Join
+        && (plan.options.token.trim().is_empty() || plan.options.discovery_hash.trim().is_empty())
+    {
+        return Err(PhaseError::new(
+            "preflight: pass --token and --discovery-token-ca-cert-hash",
+        ));
+    }
+    if plan.workflow == crate::Workflow::Join && plan.options.node_name.trim().is_empty() {
+        return Err(PhaseError::new("preflight: pass --node-name for the worker"));
+    }
+    if matches!(plan.workflow, crate::Workflow::Init | crate::Workflow::Join) {
         std::fs::create_dir_all(&plan.options.root).map_err(|err| {
             PhaseError::new(format!(
                 "create {}: {err}",

@@ -180,9 +180,13 @@ pub fn client_pem(
 
 pub fn ca_cert_hash(options: &RunOptions) -> Result<String, PhaseError> {
     let pem = read_to_string(&options.pki("ca.crt"))?;
-    let der = pem_to_der(&pem)?;
+    certificate_hash(&pem)
+}
+
+pub fn certificate_hash(pem: &str) -> Result<String, PhaseError> {
+    let der = pem_to_der(pem)?;
     let (_, cert) = x509_parser::parse_x509_certificate(&der)
-        .map_err(|err| PhaseError::new(format!("parse ca.crt: {err}")))?;
+        .map_err(|err| PhaseError::new(format!("parse certificate: {err}")))?;
     let digest = Sha256::digest(cert.tbs_certificate.subject_pki.raw);
     Ok(format!("sha256:{}", hex(&digest)))
 }

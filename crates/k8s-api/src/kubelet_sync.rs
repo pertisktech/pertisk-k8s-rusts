@@ -103,6 +103,14 @@ fn publish_static_pods(client: &Client, root: &Path, node_name: &str) -> Result<
             .unwrap_or("static-pod")
             .to_string();
         let api_path = object_path(&object).map_err(ApiError::message)?;
+        match client.get_json(&api_path) {
+            Ok(existing) if existing["spec"] == object["spec"] => {
+                names.push(name);
+                continue;
+            }
+            Ok(_) | Err(ApiError::Status { code: 404, .. }) => {}
+            Err(err) => return Err(err),
+        }
         client.put_json(&api_path, &object)?;
         names.push(name);
     }

@@ -17,6 +17,7 @@ fn healthz_and_node_over_http3() {
         client_ca_pem: material.ca_cert.clone(),
         role: ExecRole::Terminate,
         pod_dir: None,
+        ca_key_pem: None,
     })
     .unwrap();
     let client = Client {
@@ -53,6 +54,7 @@ fn deployment_is_scheduled_and_proxied() {
         client_ca_pem: material.ca_cert.clone(),
         role: ExecRole::Terminate,
         pod_dir: None,
+        ca_key_pem: None,
     })
     .unwrap();
     let client = Client {
@@ -127,6 +129,7 @@ fn exec_is_proxied_to_kubelet_over_v5() {
         client_ca_pem: material.ca_cert.clone(),
         role: ExecRole::Terminate,
         pod_dir: None,
+        ca_key_pem: None,
     })
     .unwrap();
     let api = k8s_api::spawn_background(ServerConfig {
@@ -140,6 +143,7 @@ fn exec_is_proxied_to_kubelet_over_v5() {
             client_key_pem: material.client_key.clone(),
         },
         pod_dir: None,
+        ca_key_pem: None,
     })
     .unwrap();
     let client = Client {
@@ -229,6 +233,7 @@ fn kubelet_runs_a_pod_command_and_logs_it() {
         client_ca_pem: material.ca_cert.clone(),
         role: ExecRole::Terminate,
         pod_dir: Some(pod_dir.clone()),
+        ca_key_pem: None,
     })
     .unwrap();
     let api = k8s_api::spawn_background(ServerConfig {
@@ -242,6 +247,7 @@ fn kubelet_runs_a_pod_command_and_logs_it() {
             client_key_pem: material.client_key.clone(),
         },
         pod_dir: None,
+        ca_key_pem: None,
     })
     .unwrap();
     let client = Client {
@@ -298,6 +304,132 @@ fn kubelet_runs_a_pod_command_and_logs_it() {
     std::thread::sleep(std::time::Duration::from_millis(50));
     assert_eq!(client.pod_logs("default", "echo").unwrap(), b"from-pod\n");
     let _ = std::fs::remove_dir_all(&pod_dir);
+}
+
+#[test]
+fn watch_is_a_long_lived_http3_stream() {
+    let material = certs();
+    let server = k8s_api::spawn_background(ServerConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        cert_pem: material.server_cert,
+        key_pem: material.server_key,
+        client_ca_pem: material.ca_cert.clone(),
+        role: ExecRole::Terminate,
+        pod_dir: None,
+        ca_key_pem: None,
+    })
+    .unwrap();
+    let client = Client {
+        addr: server.addr,
+        server_name: "localhost".into(),
+        ca_pem: material.ca_cert,
+        cert_pem: material.client_cert,
+        key_pem: material.client_key,
+    };
+    let watch = client.open_watch("/api/v1/pods").unwrap();
+    let pod = serde_json::json!({
+        "metadata": {"name": "echo", "namespace": "default"}
+    });
+    client
+        .put_json("/api/v1/namespaces/default/pods/echo", &pod)
+        .unwrap();
+    let added = watch.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(added["type"], "ADDED");
+    assert_eq!(added["object"]["metadata"]["name"], "echo");
+    let (code, _) = client
+        .put_json("/api/v1/namespaces/default/pods/echo", &pod)
+        .unwrap();
+    assert_eq!(code, 200);
+    assert!(watch.recv_timeout(Duration::from_millis(400)).is_err());
+    client
+        .put_json(
+            "/api/v1/namespaces/default/pods/echo",
+            &serde_json::json!({
+                "metadata": {"name": "echo", "namespace": "default", "labels": {"app": "echo"}}
+            }),
+        )
+        .unwrap();
+    let modified = watch.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(modified["type"], "MODIFIED");
+    let (code, _) = client
+        .request(
+            "DELETE",
+            "/api/v1/namespaces/default/pods/echo",
+            b"",
+            Duration::from_secs(2),
+        )
+        .unwrap();
+    assert_eq!(code, 200);
+    let deleted = watch.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(deleted["type"], "DELETED");
+    assert_eq!(deleted["object"]["metadata"]["name"], "echo");
+}
+
+#[test]
+fn scheduler_binds_a_pod_when_its_watch_fires() {
+    let material = certs();
+    let server = k8s_api::spawn_background(ServerConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        cert_pem: material.server_cert,
+        key_pem: material.server_key,
+        client_ca_pem: material.ca_cert.clone(),
+        role: ExecRole::Terminate,
+        pod_dir: None,
+        ca_key_pem: None,
+    })
+    .unwrap();
+    let client = Client {
+        addr: server.addr,
+        server_name: "localhost".into(),
+        ca_pem: material.ca_cert,
+        cert_pem: material.client_cert,
+        key_pem: material.client_key,
+    };
+    client
+        .put_json(
+            "/api/v1/nodes/control-plane",
+            &serde_json::json!({
+                "metadata": {"name": "control-plane"},
+                "status": {"conditions": [{"type": "Ready", "status": "True"}]}
+            }),
+        )
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let watcher = client.clone();
+    let thread = std::thread::spawn(move || {
+        watcher.follow(&["/api/v1/pods", "/api/v1/nodes"], |client| {
+            let message = k8s_api::sync_scheduler(client)?;
+            let _ = tx.send(message);
+            Ok(())
+        })
+    });
+    rx.recv_timeout(Duration::from_secs(5))
+        .expect("scheduler did not reconcile from the watch");
+    client
+        .put_json(
+            "/api/v1/namespaces/default/pods/echo",
+            &serde_json::json!({
+                "metadata": {"name": "echo", "namespace": "default"},
+                "spec": {"containers": [{"name": "echo", "image": "local"}]},
+                "status": {"phase": "Pending"}
+            }),
+        )
+        .unwrap();
+    let mut node_name = String::new();
+    for _ in 0..40 {
+        if let Ok(pod) = client.get_json("/api/v1/namespaces/default/pods/echo") {
+            if let Some(name) = pod["spec"]["nodeName"].as_str() {
+                if !name.is_empty() {
+                    node_name = name.to_string();
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(node_name, "control-plane");
+    drop(server);
+    let _ = thread.join();
 }
 
 struct Material {

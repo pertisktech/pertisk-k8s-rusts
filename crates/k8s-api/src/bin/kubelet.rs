@@ -9,13 +9,15 @@ struct Cli {
     /// Directory written by kubeadm init.
     #[arg(long, default_value = "kubernetes")]
     root_dir: PathBuf,
-    /// Sync once and exit. Without this flag, kubelet repeats the sync until interrupted.
+    /// Sync once and exit. Without this flag, kubelet watches pods and nodes.
     #[arg(long)]
     once: bool,
-    /// Seconds between syncs when --once is not set.
+    /// Seconds to wait before reopening watches after the API disconnects.
     #[arg(long, default_value_t = 10)]
     sync_interval: u64,
 }
+
+const WATCHES: &[&str] = &["/api/v1/nodes", "/api/v1/pods"];
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -50,23 +52,44 @@ fn run(cli: Cli) -> Result<(), i32> {
         }
     };
     let port = exec_server.as_ref().map(|server| server.addr.port());
+    if cli.once {
+        return report(sync(&cli.root_dir, port));
+    }
+    let kubeconfig = cli.root_dir.join("kubelet.conf");
     loop {
-        let synced = match port {
-            Some(port) => k8s_api::kubelet_sync_serving(&cli.root_dir, port),
-            None => k8s_api::kubelet_sync_once(&cli.root_dir),
-        };
-        match synced {
-            Ok(message) => println!("{message}"),
-            Err(err) => {
-                eprintln!("kubelet: {err}");
-                if cli.once {
-                    return Err(1);
+        match k8s_api::Client::from_kubeconfig_file(&kubeconfig) {
+            Ok(client) => {
+                eprintln!("kubelet watching the API");
+                if let Err(err) = client.follow(WATCHES, |_client| {
+                    let message = sync(&cli.root_dir, port)?;
+                    println!("{message}");
+                    Ok(())
+                }) {
+                    eprintln!("kubelet: {err}");
                 }
             }
-        }
-        if cli.once {
-            return Ok(());
+            Err(err) => eprintln!("kubelet: {err}"),
         }
         std::thread::sleep(Duration::from_secs(cli.sync_interval));
+    }
+}
+
+fn sync(root: &std::path::Path, port: Option<u16>) -> Result<String, k8s_api::ApiError> {
+    match port {
+        Some(port) => k8s_api::kubelet_sync_serving(root, port),
+        None => k8s_api::kubelet_sync_once(root),
+    }
+}
+
+fn report(result: Result<String, k8s_api::ApiError>) -> Result<(), i32> {
+    match result {
+        Ok(message) => {
+            println!("{message}");
+            Ok(())
+        }
+        Err(err) => {
+            eprintln!("kubelet: {err}");
+            Err(1)
+        }
     }
 }
