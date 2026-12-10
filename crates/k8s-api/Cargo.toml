@@ -1,0 +1,51 @@
+[package]
+name = "k8s-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "HTTP/3 Kubernetes API used by kube-apiserver, kubelet, and kubectl"
+
+[dependencies]
+base64 = "0.22"
+bytes = "1"
+clap = { version = "4.5", features = ["derive"] }
+futures = "0.3"
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
+http = "1"
+k8s-component = { path = "../k8s-component" }
+k8s-release = { path = "../k8s-release" }
+k8s-transport = { path = "../k8s-transport" }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+rcgen = { version = "0.13", features = ["pem", "x509-parser"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
+rustls-pemfile = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "sync", "signal", "io-util"] }
+
+[[bin]]
+name = "kube-apiserver"
+path = "src/bin/kube-apiserver.rs"
+
+[[bin]]
+name = "kubelet"
+path = "src/bin/kubelet.rs"
+
+[[bin]]
+name = "kubectl"
+path = "src/bin/kubectl.rs"
+
+[[bin]]
+name = "kube-controller-manager"
+path = "src/bin/kube-controller-manager.rs"
+
+[[bin]]
+name = "kube-scheduler"
+path = "src/bin/kube-scheduler.rs"
+
+[[bin]]
+name = "kube-proxy"
+path = "src/bin/kube-proxy.rs"

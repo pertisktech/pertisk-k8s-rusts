@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/k8s-release",
+    "crates/k8s-phase",
+    "crates/k8s-transport",
+    "crates/k8s-component",
+    "crates/k8s-api",
+    "crates/kubeadm",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false

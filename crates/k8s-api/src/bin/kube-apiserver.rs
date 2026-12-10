@@ -1,0 +1,59 @@
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use clap::Parser;
+use k8s_api::{config_from_root, ServerConfig};
+
+#[derive(Parser)]
+#[command(name = "kube-apiserver", about = "Native Kubernetes API on HTTP/3")]
+struct Cli {
+    /// Directory written by kubeadm init. Certificates are read from pki/.
+    #[arg(long, default_value = "kubernetes")]
+    root_dir: PathBuf,
+    /// UDP address for the HTTP/3 listener.
+    #[arg(long, default_value = "127.0.0.1:6443")]
+    bind: SocketAddr,
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--version" || arg == "-V" || arg == "version") {
+        println!(
+            "{}",
+            k8s_component::version_text(k8s_component::Component::KubeApiserver)
+        );
+        return;
+    }
+    let cli = Cli::parse();
+    let config = match config_from_root(&cli.root_dir, cli.bind) {
+        Ok(config) => config,
+        Err(err) => {
+            eprintln!("kube-apiserver: {err}");
+            eprintln!("run kubeadm init --root-dir {} first", cli.root_dir.display());
+            std::process::exit(1);
+        }
+    };
+    if let Err(err) = serve(config) {
+        eprintln!("kube-apiserver: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn serve(config: ServerConfig) -> Result<(), k8s_api::ApiError> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(k8s_api::ApiError::message)?;
+    runtime.block_on(async move {
+        let bind = config.bind;
+        let handle = k8s_api::spawn_background(config)?;
+        eprintln!("kube-apiserver listening on {} (HTTP/3)", handle.addr);
+        if handle.addr != bind && bind.port() != 0 {
+            eprintln!("kube-apiserver: bound {} instead of {bind}", handle.addr);
+        }
+        tokio::signal::ctrl_c().await.map_err(k8s_api::ApiError::message)?;
+        eprintln!("kube-apiserver shutting down");
+        drop(handle);
+        Ok(())
+    })
+}

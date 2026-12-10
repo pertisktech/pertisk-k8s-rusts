@@ -1,0 +1,10 @@
+[package]
+name = "k8s-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Native HTTP/3 API and WebTransport streaming for Kubernetes"
+
+[dependencies]
+k8s-release = { path = "../k8s-release" }

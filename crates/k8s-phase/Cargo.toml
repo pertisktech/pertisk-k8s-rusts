@@ -1,0 +1,9 @@
+[package]
+name = "k8s-phase"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Ordered, nested workflow phases for native kubeadm"
+
+[dependencies]

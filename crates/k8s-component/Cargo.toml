@@ -1,0 +1,11 @@
+[package]
+name = "k8s-component"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Native Kubernetes component identity"
+
+[dependencies]
+k8s-release = { path = "../k8s-release" }
+k8s-transport = { path = "../k8s-transport" }

@@ -1,0 +1,177 @@
+use std::io::Read;
+use std::path::Path;
+
+use k8s_phase::PhaseError;
+
+use crate::kubeconfig;
+use crate::layout::{self, ensure_safe_root, write_text, RunOptions};
+use crate::manifests;
+use crate::pki;
+use crate::Plan;
+
+const GROUPS: &[&str] = &[
+    "certs",
+    "kubeconfig",
+    "etcd",
+    "control-plane",
+    "upload-config",
+    "kubelet-finalize",
+    "addon",
+    "control-plane-prepare",
+    "control-plane-join",
+];
+
+pub fn run(plan: &Plan, path: &str) -> Result<(), PhaseError> {
+    if path == "preflight" {
+        return preflight(plan);
+    }
+    if plan.options.dry_run {
+        return Ok(());
+    }
+    if GROUPS.contains(&path) {
+        return Ok(());
+    }
+    let options = &plan.options;
+    match path {
+        "certs/ca" => pki::kubernetes_ca(options),
+        "certs/apiserver" => pki::apiserver(options),
+        "certs/apiserver-kubelet-client" => pki::apiserver_kubelet_client(options),
+        "certs/front-proxy-ca" => pki::front_proxy_ca(options),
+        "certs/front-proxy-client" => pki::front_proxy_client(options),
+        "certs/etcd-ca" => pki::etcd_ca(options),
+        "certs/etcd-server" => pki::etcd_server(options),
+        "certs/etcd-peer" => pki::etcd_peer(options),
+        "certs/etcd-healthcheck-client" => pki::etcd_healthcheck_client(options),
+        "certs/apiserver-etcd-client" => pki::apiserver_etcd_client(options),
+        "certs/sa" => pki::service_account(options),
+        "kubeconfig/admin" => kubeconfig::admin(options),
+        "kubeconfig/super-admin" => kubeconfig::super_admin(options),
+        "kubeconfig/kubelet" => kubeconfig::kubelet(options),
+        "kubeconfig/controller-manager" => kubeconfig::controller_manager(options),
+        "kubeconfig/scheduler" => kubeconfig::scheduler(options),
+        "etcd/local" => manifests::etcd(options),
+        "control-plane/apiserver" => manifests::apiserver(options),
+        "control-plane/controller-manager" => manifests::controller_manager(options),
+        "control-plane/scheduler" => manifests::scheduler(options),
+        "kubelet-start" => manifests::kubelet_config(options, false),
+        "wait-control-plane" => crate::cluster::wait_for_api(options),
+        "upload-config/kubeadm" => {
+            manifests::cluster_configuration(options)?;
+            crate::cluster::upload_kubeadm_config(options)
+        }
+        "upload-config/kubelet" => crate::cluster::upload_kubelet_config(options),
+        "upload-certs" => crate::cluster::upload_certs(options),
+        "mark-control-plane" => crate::cluster::mark_control_plane(options),
+        "bootstrap-token" => {
+            write_token(options)?;
+            crate::cluster::upload_bootstrap_token_best_effort(options)
+        }
+        "kubelet-finalize/enable-client-cert-rotation" => manifests::kubelet_config(options, true),
+        "addon/coredns" => {
+            manifests::coredns(options)?;
+            crate::cluster::apply_addon(options, "coredns.yaml")
+        }
+        "addon/kube-proxy" => {
+            manifests::kube_proxy(options)?;
+            crate::cluster::apply_addon(options, "kube-proxy.yaml")
+        }
+        "show-join-command" => show_join(options),
+        "remove-etcd-member" => remove_tree(&options.root.join("etcd-data")),
+        "cleanup-node" => cleanup(options),
+        other => Err(PhaseError::new(format!(
+            "{other}: native action is not implemented"
+        ))),
+    }
+}
+
+fn preflight(plan: &Plan) -> Result<(), PhaseError> {
+    if plan.requested.major() != 1 {
+        return Err(PhaseError::new("preflight: kubernetes major must be 1"));
+    }
+    if plan.options.dry_run {
+        return Ok(());
+    }
+    ensure_safe_root(&plan.options.root)?;
+    if plan.workflow == crate::Workflow::Init {
+        std::fs::create_dir_all(&plan.options.root).map_err(|err| {
+            PhaseError::new(format!(
+                "create {}: {err}",
+                plan.options.root.display()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+fn write_token(options: &RunOptions) -> Result<(), PhaseError> {
+    let path = options.root.join("bootstrap-token");
+    if path.is_file() {
+        return Ok(());
+    }
+    let token = format!("{}.{}", token_part(6), token_part(16));
+    write_text(&path, &token, true)
+}
+
+fn show_join(options: &RunOptions) -> Result<(), PhaseError> {
+    let token = layout::read_to_string(&options.root.join("bootstrap-token"))?;
+    let hash = pki::ca_cert_hash(options)?;
+    let command = format!(
+        "kubeadm join {} --token {} --discovery-token-ca-cert-hash {}",
+        options.api_server(),
+        token.trim(),
+        hash
+    );
+    write_text(&options.root.join("join"), &format!("{command}\n"), false)?;
+    println!("{command}");
+    Ok(())
+}
+
+fn token_part(len: usize) -> String {
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let bytes = random_bytes(len);
+    bytes
+        .into_iter()
+        .map(|byte| ALPHABET[(byte as usize) % ALPHABET.len()] as char)
+        .collect()
+}
+
+fn random_bytes(len: usize) -> Vec<u8> {
+    let mut bytes = vec![0u8; len];
+    let mut file = std::fs::File::open("/dev/urandom").expect("urandom");
+    file.read_exact(&mut bytes).expect("urandom");
+    bytes
+}
+
+fn cleanup(options: &RunOptions) -> Result<(), PhaseError> {
+    ensure_safe_root(&options.root)?;
+    for relative in [
+        "pki",
+        "manifests",
+        "addons",
+        "etcd-data",
+        "admin.conf",
+        "super-admin.conf",
+        "kubelet.conf",
+        "controller-manager.conf",
+        "scheduler.conf",
+        "kubelet.yaml",
+        "kubeadm-config.yaml",
+        "bootstrap-token",
+        "join",
+    ] {
+        remove_tree(&options.root.join(relative))?;
+    }
+    Ok(())
+}
+
+fn remove_tree(path: &Path) -> Result<(), PhaseError> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let result = if path.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+    result.map_err(|err| PhaseError::new(format!("remove {}: {err}", path.display())))
+}

@@ -1,0 +1,126 @@
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
+use kubeadm::{execute, RunOptions, Workflow, DEFAULT_KUBERNETES_VERSION};
+
+#[derive(Parser)]
+#[command(name = "kubeadm", about = "Native Kubernetes cluster bootstrap")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Print the kubeadm and Kubernetes release versions.
+    Version,
+    /// Bootstrap a control-plane node.
+    Init(WorkflowArgs),
+    /// Join a node to the cluster.
+    Join(WorkflowArgs),
+    /// Revert kubeadm changes on this host.
+    Reset(WorkflowArgs),
+    /// Upgrade a control plane or node.
+    Upgrade {
+        #[command(subcommand)]
+        target: UpgradeTarget,
+    },
+}
+
+#[derive(Subcommand)]
+enum UpgradeTarget {
+    Apply(WorkflowArgs),
+    Node(WorkflowArgs),
+}
+
+#[derive(Parser, Debug)]
+struct WorkflowArgs {
+    /// Walk every selected phase and do not mutate the host.
+    #[arg(long)]
+    dry_run: bool,
+    /// Print the phase list and exit.
+    #[arg(long)]
+    phases: bool,
+    /// Kubernetes release to bootstrap. Must be v1.x and not newer than this kubeadm.
+    #[arg(long, default_value = DEFAULT_KUBERNETES_VERSION)]
+    kubernetes_version: String,
+    /// Phase paths to run, comma-separated. `certs/all` runs the certs group.
+    #[arg(long, value_delimiter = ',', num_args = 1..)]
+    filter: Vec<String>,
+    /// Phase paths to skip, comma-separated. Skip wins over filter.
+    #[arg(long, value_delimiter = ',', num_args = 1..)]
+    skip_phases: Vec<String>,
+    /// Directory that receives pki/, manifests/, and kubeconfigs. Layout matches /etc/kubernetes.
+    #[arg(long, default_value = "kubernetes")]
+    root_dir: PathBuf,
+    /// Node name used in kubelet and etcd certificates.
+    #[arg(long, default_value = "control-plane")]
+    node_name: String,
+    /// Address advertised by kube-apiserver.
+    #[arg(long, default_value = "127.0.0.1")]
+    apiserver_advertise_address: String,
+    /// Secure port of kube-apiserver.
+    #[arg(long, default_value_t = 6443)]
+    apiserver_bind_port: u16,
+    /// Service CIDR. The Kubernetes service address is the first address in the range.
+    #[arg(long, default_value = "10.96.0.0/12")]
+    service_cidr: String,
+    /// Image repository for control-plane static pods.
+    #[arg(long, default_value = "registry.k8s.io")]
+    image_repository: String,
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let code = match cli.command {
+        Command::Version => {
+            println!(
+                "{}",
+                k8s_component::version_text(k8s_component::Component::Kubeadm)
+            );
+            0
+        }
+        Command::Init(args) => workflow(Workflow::Init, args),
+        Command::Join(args) => workflow(Workflow::Join, args),
+        Command::Reset(args) => workflow(Workflow::Reset, args),
+        Command::Upgrade { target } => match target {
+            UpgradeTarget::Apply(args) => workflow(Workflow::UpgradeApply, args),
+            UpgradeTarget::Node(args) => workflow(Workflow::UpgradeNode, args),
+        },
+    };
+    std::process::exit(code);
+}
+
+fn workflow(workflow: Workflow, args: WorkflowArgs) -> i32 {
+    if args.phases {
+        println!("{}", workflow.runner().help(workflow.name()));
+        return 0;
+    }
+    if !args.dry_run {
+        println!("root: {}", args.root_dir.display());
+    }
+    let options = RunOptions {
+        dry_run: args.dry_run,
+        kubernetes_version: args.kubernetes_version.clone(),
+        root: args.root_dir,
+        node_name: args.node_name,
+        advertise_address: args.apiserver_advertise_address,
+        bind_port: args.apiserver_bind_port,
+        service_cidr: args.service_cidr,
+        image_repository: args.image_repository,
+    };
+    match execute(workflow, options, &args.filter, &args.skip_phases) {
+        Ok(ran) => {
+            let mode = if args.dry_run { "dry-run" } else { "ran" };
+            println!("{mode} {} ({})", workflow.name(), args.kubernetes_version);
+            for phase in ran {
+                println!("  {phase}");
+            }
+            0
+        }
+        Err(err) => {
+            eprintln!("kubeadm {}: {err}", workflow.name());
+            1
+        }
+    }
+}

@@ -1,0 +1,55 @@
+//! A small Kubernetes API served over HTTP/3.
+//!
+//! `kube-apiserver` stores objects in memory. `kubelet` registers a node and
+//! the static pods kubeadm wrote. `kubectl` reads and applies those objects.
+//! This is the native API surface, not a proxy in front of the Go apiserver.
+
+mod client;
+mod exec;
+mod kubeconfig;
+mod kubelet_sync;
+mod kubectl;
+mod reconcile;
+mod server;
+mod store;
+
+pub use client::Client;
+pub use kubeconfig::Kubeconfig;
+pub use exec::{native_protocol as native_exec_protocol, ExecOutput};
+pub use kubelet_sync::sync_once as kubelet_sync_once;
+pub use kubelet_sync::sync_once_serving as kubelet_sync_serving;
+pub use reconcile::{
+    controller_sync_once, mark_pods_running, proxy_sync_once, scheduler_sync_once, sync_controllers,
+    sync_proxy, sync_scheduler,
+};
+pub use kubectl::{apply_file, get, health};
+pub use server::{
+    config_from_root, kubelet_server_config, spawn_background, ExecRole, ServerConfig, ServerHandle,
+};
+pub use store::object_path;
+
+use std::fmt;
+
+#[derive(Debug)]
+pub enum ApiError {
+    Message(String),
+    Unreachable(String),
+    Status { code: u16, body: String },
+}
+
+impl ApiError {
+    pub fn message(err: impl fmt::Display) -> Self {
+        Self::Message(err.to_string())
+    }
+}
+
+impl fmt::Display for ApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Message(message) | Self::Unreachable(message) => f.write_str(message),
+            Self::Status { code, body } => write!(f, "HTTP {code}: {body}"),
+        }
+    }
+}
+
+impl std::error::Error for ApiError {}
