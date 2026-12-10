@@ -16,6 +16,7 @@ fn healthz_and_node_over_http3() {
         key_pem: material.server_key,
         client_ca_pem: material.ca_cert.clone(),
         role: ExecRole::Terminate,
+        pod_dir: None,
     })
     .unwrap();
     let client = Client {
@@ -51,6 +52,7 @@ fn deployment_is_scheduled_and_proxied() {
         key_pem: material.server_key,
         client_ca_pem: material.ca_cert.clone(),
         role: ExecRole::Terminate,
+        pod_dir: None,
     })
     .unwrap();
     let client = Client {
@@ -124,6 +126,7 @@ fn exec_is_proxied_to_kubelet_over_v5() {
         key_pem: material.server_key.clone(),
         client_ca_pem: material.ca_cert.clone(),
         role: ExecRole::Terminate,
+        pod_dir: None,
     })
     .unwrap();
     let api = k8s_api::spawn_background(ServerConfig {
@@ -136,6 +139,7 @@ fn exec_is_proxied_to_kubelet_over_v5() {
             client_cert_pem: material.client_cert.clone(),
             client_key_pem: material.client_key.clone(),
         },
+        pod_dir: None,
     })
     .unwrap();
     let client = Client {
@@ -205,6 +209,95 @@ fn exec_is_proxied_to_kubelet_over_v5() {
         .port_forward("default", "netshoot", port, b"ping\n")
         .unwrap();
     assert_eq!(forwarded, b"pong\n");
+}
+
+#[test]
+fn kubelet_runs_a_pod_command_and_logs_it() {
+    let material = certs();
+    let pod_dir = std::env::temp_dir().join(format!(
+        "k8s-pods-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let kubelet = k8s_api::spawn_background(ServerConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        cert_pem: material.server_cert.clone(),
+        key_pem: material.server_key.clone(),
+        client_ca_pem: material.ca_cert.clone(),
+        role: ExecRole::Terminate,
+        pod_dir: Some(pod_dir.clone()),
+    })
+    .unwrap();
+    let api = k8s_api::spawn_background(ServerConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        cert_pem: material.server_cert,
+        key_pem: material.server_key,
+        client_ca_pem: material.ca_cert.clone(),
+        role: ExecRole::Proxy {
+            ca_pem: material.ca_cert.clone(),
+            client_cert_pem: material.client_cert.clone(),
+            client_key_pem: material.client_key.clone(),
+        },
+        pod_dir: None,
+    })
+    .unwrap();
+    let client = Client {
+        addr: api.addr,
+        server_name: "localhost".into(),
+        ca_pem: material.ca_cert,
+        cert_pem: material.client_cert,
+        key_pem: material.client_key,
+    };
+    client
+        .put_json(
+            "/api/v1/nodes/control-plane",
+            &serde_json::json!({
+                "metadata": {"name": "control-plane"},
+                "status": {
+                    "conditions": [{"type": "Ready", "status": "True"}],
+                    "addresses": [{"type": "InternalIP", "address": "127.0.0.1"}],
+                    "daemonEndpoints": {"kubeletEndpoint": {"Port": kubelet.addr.port()}}
+                }
+            }),
+        )
+        .unwrap();
+    client
+        .put_json(
+            "/api/v1/namespaces/default/pods/echo",
+            &serde_json::json!({
+                "metadata": {"name": "echo", "namespace": "default"},
+                "spec": {
+                    "nodeName": "control-plane",
+                    "restartPolicy": "Never",
+                    "containers": [{
+                        "name": "echo",
+                        "image": "local",
+                        "command": ["echo", "from-pod"]
+                    }]
+                },
+                "status": {"phase": "Running"}
+            }),
+        )
+        .unwrap();
+    let started = k8s_api::supervise_pods(&pod_dir, "control-plane", &client).unwrap();
+    assert_eq!(started, vec!["default/echo".to_string()]);
+    let mut logs = Vec::new();
+    for _ in 0..20 {
+        logs = client.pod_logs("default", "echo").unwrap();
+        if logs == b"from-pod\n" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(logs, b"from-pod\n");
+    let again = k8s_api::supervise_pods(&pod_dir, "control-plane", &client).unwrap();
+    assert!(again.is_empty(), "{again:?}");
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(client.pod_logs("default", "echo").unwrap(), b"from-pod\n");
+    let _ = std::fs::remove_dir_all(&pod_dir);
 }
 
 struct Material {

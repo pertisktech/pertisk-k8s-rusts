@@ -32,12 +32,15 @@ pub struct ServerConfig {
     pub key_pem: String,
     pub client_ca_pem: String,
     pub role: ExecRole,
+    /// Directory where kubelet writes pod process logs. The apiserver leaves this empty.
+    pub pod_dir: Option<std::path::PathBuf>,
 }
 
 struct Service {
     store: Store,
     role: ExecRole,
     logs: Mutex<HashMap<(String, String), Vec<u8>>>,
+    pod_dir: Option<std::path::PathBuf>,
 }
 
 pub struct ServerHandle {
@@ -72,6 +75,7 @@ pub fn spawn_background(config: ServerConfig) -> Result<ServerHandle, ApiError> 
             }
         };
         let role = config.role.clone();
+        let pod_dir = config.pod_dir.clone();
         let bound = runtime.block_on(bind(config));
         let endpoint = match bound {
             Ok(endpoint) => endpoint,
@@ -95,6 +99,7 @@ pub fn spawn_background(config: ServerConfig) -> Result<ServerHandle, ApiError> 
                 store: Store::default(),
                 role,
                 logs: Mutex::new(HashMap::new()),
+                pod_dir,
             }),
         ));
     });
@@ -328,8 +333,16 @@ async fn terminate_pod(
             if method != "GET" {
                 return (405, "text/plain", b"logs require GET\n".to_vec());
             }
+            let mut body = Vec::new();
+            if let Some(dir) = &service.pod_dir {
+                if let Ok(file) = std::fs::read(dir.join(namespace).join(name).join("log")) {
+                    body.extend(file);
+                }
+            }
             let logs = service.logs.lock().unwrap_or_else(|err| err.into_inner());
-            let body = logs.get(&(namespace.to_string(), name.to_string())).cloned().unwrap_or_default();
+            if let Some(extra) = logs.get(&(namespace.to_string(), name.to_string())) {
+                body.extend(extra);
+            }
             (200, "text/plain", body)
         }
         exec::PodAction::PortForward => {
@@ -404,6 +417,7 @@ pub fn config_from_root(root: &std::path::Path, bind: SocketAddr) -> Result<Serv
             client_cert_pem: read("pki/apiserver-kubelet-client.crt")?,
             client_key_pem: read("pki/apiserver-kubelet-client.key")?,
         },
+        pod_dir: None,
     })
 }
 
@@ -421,6 +435,7 @@ pub fn kubelet_server_config(root: &std::path::Path, bind: SocketAddr) -> Result
         key_pem,
         client_ca_pem: ca,
         role: ExecRole::Terminate,
+        pod_dir: Some(root.join("pods")),
     })
 }
 

@@ -27,9 +27,11 @@ fn sync_inner(root: &Path, kubelet_port: Option<u16>) -> Result<String, ApiError
     let node = upsert_node(&client, &node_name, kubelet_port)?;
     let pods = publish_static_pods(&client, root, &node_name)?;
     let running = crate::reconcile::mark_pods_running(&client, &node_name)?;
+    let processes = crate::runtime::supervise(&root.join("pods"), &node_name, &client)?;
     Ok(format!(
-        "node {node} registered; static pods: {}; {running} pods reported Running",
-        if pods.is_empty() { "none".into() } else { pods.join(", ") }
+        "node {node} registered; static pods: {}; {running} pods reported Running; processes: {}",
+        if pods.is_empty() { "none".into() } else { pods.join(", ") },
+        if processes.is_empty() { "none".into() } else { processes.join(", ") }
     ))
 }
 

@@ -10,6 +10,7 @@ mod kubeconfig;
 mod kubelet_sync;
 mod kubectl;
 mod reconcile;
+mod runtime;
 mod server;
 mod store;
 
@@ -18,6 +19,7 @@ pub use kubeconfig::Kubeconfig;
 pub use exec::{native_protocol as native_exec_protocol, ExecOutput};
 pub use kubelet_sync::sync_once as kubelet_sync_once;
 pub use kubelet_sync::sync_once_serving as kubelet_sync_serving;
+pub use runtime::supervise as supervise_pods;
 pub use reconcile::{
     controller_sync_once, mark_pods_running, proxy_sync_once, scheduler_sync_once, sync_controllers,
     sync_proxy, sync_scheduler,
