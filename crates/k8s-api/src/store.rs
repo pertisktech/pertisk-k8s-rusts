@@ -1167,6 +1167,9 @@ fn stamp(mut object: Value, revision: u64) -> Value {
             object["metadata"]["creationTimestamp"] = json!(now_rfc3339());
         }
     }
+    if object["kind"] == "Service" {
+        ensure_service_dual_stack(&mut object);
+    }
     let meta = object
         .as_object_mut()
         .expect("object")
@@ -1179,6 +1182,57 @@ fn stamp(mut object: Value, revision: u64) -> Value {
         .expect("metadata")
         .insert("resourceVersion".into(), json!(revision.to_string()));
     object
+}
+
+fn ensure_service_dual_stack(object: &mut Value) {
+    if !object["spec"].is_object() {
+        object["spec"] = json!({});
+    }
+    let existing_ip = object["spec"]["clusterIP"].as_str().unwrap_or("").to_string();
+    if existing_ip == "None" {
+        return;
+    }
+    let ns = object["metadata"]["namespace"].as_str().unwrap_or("default");
+    let name = object["metadata"]["name"].as_str().unwrap_or("service");
+    let mut hash = 0u32;
+    for byte in format!("{ns}/{name}").bytes() {
+        hash = hash.wrapping_mul(31).wrapping_add(u32::from(byte));
+    }
+    let v4 = if !existing_ip.is_empty() {
+        existing_ip
+    } else if ns == "default" && name == "kubernetes" {
+        "10.96.0.1".to_string()
+    } else {
+        let b2 = ((hash >> 8) % 250) + 1;
+        let b3 = (hash % 250) + 2;
+        format!("10.96.{b2}.{b3}")
+    };
+    let v6 = if ns == "default" && name == "kubernetes" {
+        "fd00:10:96::1".to_string()
+    } else {
+        format!("fd00:10:96::{:x}", (hash % 0xfe00) + 2)
+    };
+    let policy = object["spec"]["ipFamilyPolicy"]
+        .as_str()
+        .unwrap_or("PreferDualStack")
+        .to_string();
+    object["spec"]["clusterIP"] = json!(v4);
+    object["spec"]["ipFamilyPolicy"] = json!(policy);
+    if policy == "SingleStack" {
+        if object["spec"]["clusterIPs"].as_array().map(|a| a.is_empty()).unwrap_or(true) {
+            object["spec"]["clusterIPs"] = json!([v4]);
+        }
+        if object["spec"]["ipFamilies"].as_array().map(|a| a.is_empty()).unwrap_or(true) {
+            object["spec"]["ipFamilies"] = json!(["IPv4"]);
+        }
+    } else {
+        if object["spec"]["clusterIPs"].as_array().map(|a| a.len()).unwrap_or(0) < 2 {
+            object["spec"]["clusterIPs"] = json!([v4, v6]);
+        }
+        if object["spec"]["ipFamilies"].as_array().map(|a| a.len()).unwrap_or(0) < 2 {
+            object["spec"]["ipFamilies"] = json!(["IPv4", "IPv6"]);
+        }
+    }
 }
 
 fn etcd_status(err: String) -> (u16, Vec<u8>) {

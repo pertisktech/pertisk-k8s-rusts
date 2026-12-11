@@ -162,6 +162,7 @@ pub fn sync_proxy(client: &Client) -> Result<String, ApiError> {
 pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiError> {
     let pods = list_items(client, "/api/v1/pods")?;
     let host_ip = detect_host_ip(client.addr);
+    let host_ipv6 = crate::kubelet_sync::detect_node_ipv6();
     let mut running = 0usize;
     for mut pod in pods {
         if pod["spec"]["nodeName"].as_str() != Some(node_name) {
@@ -172,6 +173,7 @@ pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiE
             && pod["status"]["podIP"].as_str().is_some()
             && pod["status"]["containerStatuses"].is_array();
         let ip = pod_ip(&name);
+        let ipv6 = pod_ipv6(&name);
         let started_at = pod["status"]["startTime"]
             .as_str()
             .or_else(|| pod["metadata"]["creationTimestamp"].as_str())
@@ -201,8 +203,13 @@ pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiE
             .collect();
         pod["status"]["phase"] = json!("Running");
         pod["status"]["podIP"] = json!(ip);
-        pod["status"]["podIPs"] = json!([{"ip": ip}]);
+        pod["status"]["podIPs"] = json!([{"ip": ip}, {"ip": ipv6}]);
         pod["status"]["hostIP"] = json!(host_ip);
+        let mut host_ips = vec![json!({"ip": host_ip})];
+        if let Some(ref v6) = host_ipv6 {
+            host_ips.push(json!({"ip": v6}));
+        }
+        pod["status"]["hostIPs"] = json!(host_ips);
         pod["status"]["startTime"] = json!(started_at);
         pod["status"]["qosClass"] = json!("BestEffort");
         pod["status"]["conditions"] = json!([
@@ -708,4 +715,12 @@ fn pod_ip(name: &str) -> String {
         hash = hash.wrapping_mul(31).wrapping_add(u32::from(byte));
     }
     format!("10.244.0.{}", (hash % 200) + 2)
+}
+
+fn pod_ipv6(name: &str) -> String {
+    let mut hash = 0u32;
+    for byte in name.bytes() {
+        hash = hash.wrapping_mul(31).wrapping_add(u32::from(byte));
+    }
+    format!("fd00:10:244::{:x}", (hash % 0xfe00) + 2)
 }

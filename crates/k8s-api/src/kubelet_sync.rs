@@ -80,10 +80,20 @@ fn upsert_node(client: &Client, name: &str, kubelet_port: Option<u16>) -> Result
         }]
     });
     let internal_ip = detect_node_ip(client.addr);
-    status["addresses"] = json!([
-        {"type": "InternalIP", "address": internal_ip},
-        {"type": "Hostname", "address": name}
-    ]);
+    let mut addresses = vec![json!({"type": "InternalIP", "address": internal_ip})];
+    if let Some(ipv6) = detect_node_ipv6() {
+        addresses.push(json!({"type": "InternalIP", "address": ipv6}));
+    }
+    addresses.push(json!({"type": "Hostname", "address": name}));
+    status["addresses"] = json!(addresses);
+    if !node["spec"].is_object() {
+        node["spec"] = json!({});
+    }
+    if node["spec"]["podCIDRs"].as_array().map(|a| a.len()).unwrap_or(0) < 2 {
+        let (v4_cidr, v6_cidr) = node_pod_cidrs(name);
+        node["spec"]["podCIDR"] = json!(v4_cidr);
+        node["spec"]["podCIDRs"] = json!([v4_cidr, v6_cidr]);
+    }
     let capacity = detect_capacity();
     status["capacity"] = capacity.clone();
     status["allocatable"] = capacity;
@@ -154,6 +164,61 @@ fn detect_node_ip(apiserver: std::net::SocketAddr) -> String {
         }
     }
     "127.0.0.1".to_string()
+}
+
+pub(crate) fn detect_node_ipv6() -> Option<String> {
+    if let Ok(text) = std::fs::read_to_string("/proc/net/if_inet6") {
+        for line in text.lines() {
+            let mut parts = line.split_whitespace();
+            let hex = match parts.next() {
+                Some(h) if h.len() == 32 => h,
+                _ => continue,
+            };
+            let _idx = parts.next();
+            let _prefix = parts.next();
+            let scope = parts.next().unwrap_or("");
+            // scope 00 = global unicast
+            if scope != "00" {
+                continue;
+            }
+            let mut bytes = [0u8; 16];
+            let mut ok = true;
+            for i in 0..16 {
+                if let Ok(b) = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16) {
+                    bytes[i] = b;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let addr = std::net::Ipv6Addr::from(bytes);
+                if !addr.is_loopback() && !addr.is_unspecified() {
+                    return Some(addr.to_string());
+                }
+            }
+        }
+    }
+    if let Ok(socket) = std::net::UdpSocket::bind("[::]:0") {
+        if socket.connect("[2001:4860:4860::8888]:80").is_ok() {
+            if let Ok(local) = socket.local_addr() {
+                let ip = local.ip();
+                if ip.is_ipv6() && !ip.is_loopback() {
+                    return Some(ip.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn node_pod_cidrs(name: &str) -> (String, String) {
+    let mut hash = 0u32;
+    for byte in name.bytes() {
+        hash = hash.wrapping_mul(31).wrapping_add(u32::from(byte));
+    }
+    let idx = (hash % 250) + 1;
+    (format!("10.244.{idx}.0/24"), format!("fd00:10:244:{idx:x}::/64"))
 }
 
 fn publish_static_pods(client: &Client, root: &Path, node_name: &str) -> Result<Vec<String>, ApiError> {
