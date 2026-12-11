@@ -556,7 +556,7 @@ pub fn container_config_with_mounts(cname: &str, image: &str, pod: &Value, mount
             .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| json!(s))).collect())
             .unwrap_or_default()
     };
-    let envs: Vec<Value> = first
+    let mut envs: Vec<Value> = first
         .and_then(|c| c["env"].as_array())
         .map(|a| {
             a.iter()
@@ -568,6 +568,17 @@ pub fn container_config_with_mounts(cname: &str, image: &str, pod: &Value, mount
                 .collect()
         })
         .unwrap_or_default();
+    if let Some((host, port)) = detect_apiserver_endpoint() {
+        for (k, v) in [
+            ("KUBERNETES_SERVICE_HOST", host.as_str()),
+            ("KUBERNETES_SERVICE_PORT", port.as_str()),
+            ("KUBERNETES_SERVICE_PORT_HTTPS", port.as_str()),
+        ] {
+            if !envs.iter().any(|e| e["key"].as_str() == Some(k)) {
+                envs.push(json!({"key": k, "value": v}));
+            }
+        }
+    }
     let linux = build_linux_resources(first);
     json!({
         "metadata": {"name": cname, "attempt": 1},
@@ -579,6 +590,28 @@ pub fn container_config_with_mounts(cname: &str, image: &str, pod: &Value, mount
         "log_path": "0.log",
         "linux": linux
     })
+}
+
+fn detect_apiserver_endpoint() -> Option<(String, String)> {
+    let text = fs::read_to_string("/etc/kubernetes/kubelet.conf").ok()?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("server:") {
+            let url = rest
+                .trim()
+                .trim_matches('"')
+                .trim_start_matches("https://")
+                .trim_start_matches("http://");
+            if let Some((h, p)) = url.rsplit_once(':') {
+                let host = h.trim_matches(|c| c == '[' || c == ']').to_string();
+                let port = p.trim_end_matches('/').to_string();
+                if !host.is_empty() && !port.is_empty() {
+                    return Some((host, port));
+                }
+            }
+        }
+    }
+    None
 }
 
 fn build_linux_resources(container: Option<&Value>) -> Value {
