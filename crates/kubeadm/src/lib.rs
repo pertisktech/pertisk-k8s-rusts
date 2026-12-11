@@ -454,7 +454,10 @@ mod tests {
         let kubelet_conf = std::fs::read_to_string(worker.join("kubelet.conf")).unwrap();
         assert!(kubelet_conf.contains("system:node:worker"), "{kubelet_conf}");
         let nodes = k8s_api::get(&root.join("admin.conf"), "nodes", "default", None).unwrap();
-        assert!(nodes.contains("worker\tReady\t<none>"), "{nodes}");
+        assert!(
+            nodes.lines().any(|l| l.split_whitespace().collect::<Vec<_>>() == ["worker", "Ready", "<none>"]),
+            "{nodes}"
+        );
         drop(server);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -546,7 +549,7 @@ mod tests {
         );
         let nodes = k8s_api::get(&root.join("admin.conf"), "nodes", "default", None).unwrap();
         assert!(
-            nodes.contains("control-plane-2\tReady\tcontrol-plane"),
+            nodes.lines().any(|l| l.split_whitespace().collect::<Vec<_>>() == ["control-plane-2", "Ready", "control-plane"]),
             "{nodes}"
         );
         drop(server);
@@ -666,7 +669,10 @@ mod tests {
         let synced = k8s_api::kubelet_sync_once(&root).unwrap();
         assert!(synced.contains("control-plane"), "{synced}");
         let nodes = k8s_api::get(&root.join("admin.conf"), "nodes", "default", None).unwrap();
-        assert!(nodes.contains("control-plane\tReady\tcontrol-plane"), "{nodes}");
+        assert!(
+            nodes.lines().any(|l| l.split_whitespace().collect::<Vec<_>>() == ["control-plane", "Ready", "control-plane"]),
+            "{nodes}"
+        );
         let pods = k8s_api::get(&root.join("admin.conf"), "pods", "kube-system", None).unwrap();
         assert!(pods.contains("kube-apiserver"), "{pods}");
         let configmaps =

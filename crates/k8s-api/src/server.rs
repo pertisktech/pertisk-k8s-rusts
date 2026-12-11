@@ -398,6 +398,127 @@ async fn dispatch(
             body: self_subject_review(&user),
         };
     }
+    if method == "POST" && path == "/apis/authentication.k8s.io/v1/tokenreviews" {
+        let username = user.as_ref().map(|u| u.username.as_str()).unwrap_or("system:anonymous");
+        let groups: Vec<&str> = user
+            .as_ref()
+            .map(|u| u.groups.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        let review = serde_json::json!({
+            "apiVersion": "authentication.k8s.io/v1",
+            "kind": "TokenReview",
+            "status": {
+                "authenticated": user.is_some(),
+                "user": { "username": username, "groups": groups }
+            }
+        });
+        return Dispatch::Bytes {
+            status: 201,
+            content_type: "application/json",
+            body: serde_json::to_vec(&review).unwrap_or_default(),
+        };
+    }
+    if method == "POST"
+        && (path == "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews"
+            || path == "/apis/authorization.k8s.io/v1/subjectaccessreviews"
+            || (path.starts_with("/apis/authorization.k8s.io/v1/namespaces/")
+                && path.ends_with("/localsubjectaccessreviews")))
+    {
+        let mut req: serde_json::Value =
+            serde_json::from_slice(body).unwrap_or_else(|_| serde_json::json!({}));
+        let check_user = req
+            .pointer("/spec/user")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .or_else(|| user.as_ref().map(|u| u.username.clone()))
+            .unwrap_or_else(|| "system:anonymous".into());
+        let check_groups: Vec<String> = req
+            .pointer("/spec/groups")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+            .or_else(|| user.as_ref().map(|u| u.groups.clone()))
+            .unwrap_or_default();
+        let verb = req
+            .pointer("/spec/resourceAttributes/verb")
+            .and_then(|v| v.as_str())
+            .unwrap_or("get");
+        let group = req
+            .pointer("/spec/resourceAttributes/group")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let resource = req
+            .pointer("/spec/resourceAttributes/resource")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let ns = req
+            .pointer("/spec/resourceAttributes/namespace")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let test_method = match verb {
+            "create" => "POST",
+            "update" => "PUT",
+            "patch" => "PATCH",
+            "delete" => "DELETE",
+            _ => "GET",
+        };
+        let test_path = if group.is_empty() {
+            if ns.is_empty() {
+                format!("/api/v1/{resource}")
+            } else {
+                format!("/api/v1/namespaces/{ns}/{resource}")
+            }
+        } else if ns.is_empty() {
+            format!("/apis/{group}/v1/{resource}")
+        } else {
+            format!("/apis/{group}/v1/namespaces/{ns}/{resource}")
+        };
+        let allowed = crate::authz::authorize(
+            &service.store,
+            &check_user,
+            &check_groups,
+            test_method,
+            &test_path,
+            "",
+            &[],
+        )
+        .is_ok();
+        req["status"] = serde_json::json!({ "allowed": allowed });
+        return Dispatch::Bytes {
+            status: 201,
+            content_type: "application/json",
+            body: serde_json::to_vec(&req).unwrap_or_default(),
+        };
+    }
+    if method == "POST" && path == "/apis/authorization.k8s.io/v1/selfsubjectrulesreviews" {
+        let mut req: serde_json::Value =
+            serde_json::from_slice(body).unwrap_or_else(|_| serde_json::json!({}));
+        req["status"] = serde_json::json!({
+            "resourceRules": [{ "verbs": ["*"], "apiGroups": ["*"], "resources": ["*"] }],
+            "nonResourceRules": [{ "verbs": ["*"], "nonResourceURLs": ["*"] }],
+            "incomplete": false
+        });
+        return Dispatch::Bytes {
+            status: 201,
+            content_type: "application/json",
+            body: serde_json::to_vec(&req).unwrap_or_default(),
+        };
+    }
+    if method == "GET" && (path == "/openapi/v2" || path == "/openapi/v3") {
+        let doc = if path == "/openapi/v3" {
+            serde_json::json!({ "paths": {} })
+        } else {
+            serde_json::json!({
+                "swagger": "2.0",
+                "info": { "title": "Kubernetes", "version": "v1.38.0" },
+                "paths": {}
+            })
+        };
+        return Dispatch::Bytes {
+            status: 200,
+            content_type: "application/json",
+            body: serde_json::to_vec(&doc).unwrap_or_default(),
+        };
+    }
     if let Some(user) = &user {
         if let Err(body) = crate::authz::authorize(
             &service.store,
