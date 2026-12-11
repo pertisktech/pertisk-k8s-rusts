@@ -1,0 +1,77 @@
+# Tag-only release. One self-hosted Linux runner builds both amd64 and arm64.
+# The matching arch is cargo build; the other arch is cargo zigbuild
+# (scripts/release-build.sh). Assets: pertisk-k8s-rusts-<tag>-linux-<arch>.tar.gz and .sha256.
+
+name: release
+
+on:
+  push:
+    tags:
+      - "*.*.*"
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: linux ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    runs-on: [self-hosted, linux]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu
+      - name: Verify tag matches Cargo.toml
+        run: ./scripts/release-version-check.sh "${GITHUB_REF_NAME}"
+      - name: Build
+        env:
+          K8S_RELEASE_OUT: ${{ runner.temp }}/k8s-bin
+        run: ./scripts/release-build.sh "${{ matrix.arch }}"
+      - name: Package
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          asset="pertisk-k8s-rusts-${tag}-linux-${{ matrix.arch }}.tar.gz"
+          tar -czf "${asset}" -C "${{ runner.temp }}/k8s-bin" .
+          sha256sum "${asset}" | awk '{print $1}' > "${asset}.sha256"
+          echo "ASSET=${asset}" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: k8s-linux-${{ matrix.arch }}
+          path: |
+            ${{ env.ASSET }}
+            ${{ env.ASSET }}.sha256
+
+  publish:
+    needs: build
+    runs-on: [self-hosted, linux]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Require both architectures
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          for arch in amd64 arm64; do
+            test -f "dist/pertisk-k8s-rusts-${tag}-linux-${arch}.tar.gz"
+            test -f "dist/pertisk-k8s-rusts-${tag}-linux-${arch}.tar.gz.sha256"
+          done
+          find dist -type f | sort
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true
