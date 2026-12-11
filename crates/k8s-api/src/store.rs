@@ -23,16 +23,32 @@ const RESOURCES: &[Resource] = &[
     Resource { plural: "services", kind: "Service", api_version: "v1", namespaced: true },
     Resource { plural: "endpoints", kind: "Endpoints", api_version: "v1", namespaced: true },
     Resource { plural: "events", kind: "Event", api_version: "v1", namespaced: true },
+    Resource { plural: "serviceaccounts", kind: "ServiceAccount", api_version: "v1", namespaced: true },
+    Resource { plural: "persistentvolumes", kind: "PersistentVolume", api_version: "v1", namespaced: false },
+    Resource { plural: "persistentvolumeclaims", kind: "PersistentVolumeClaim", api_version: "v1", namespaced: true },
     Resource { plural: "deployments", kind: "Deployment", api_version: "apps/v1", namespaced: true },
     Resource { plural: "daemonsets", kind: "DaemonSet", api_version: "apps/v1", namespaced: true },
     Resource { plural: "replicasets", kind: "ReplicaSet", api_version: "apps/v1", namespaced: true },
     Resource { plural: "statefulsets", kind: "StatefulSet", api_version: "apps/v1", namespaced: true },
     Resource { plural: "jobs", kind: "Job", api_version: "batch/v1", namespaced: true },
     Resource { plural: "cronjobs", kind: "CronJob", api_version: "batch/v1", namespaced: true },
+    Resource { plural: "ingresses", kind: "Ingress", api_version: "networking.k8s.io/v1", namespaced: true },
+    Resource { plural: "ingressclasses", kind: "IngressClass", api_version: "networking.k8s.io/v1", namespaced: false },
+    Resource { plural: "networkpolicies", kind: "NetworkPolicy", api_version: "networking.k8s.io/v1", namespaced: true },
+    Resource { plural: "storageclasses", kind: "StorageClass", api_version: "storage.k8s.io/v1", namespaced: false },
+    Resource { plural: "horizontalpodautoscalers", kind: "HorizontalPodAutoscaler", api_version: "autoscaling/v2", namespaced: true },
+    Resource { plural: "poddisruptionbudgets", kind: "PodDisruptionBudget", api_version: "policy/v1", namespaced: true },
+    Resource { plural: "leases", kind: "Lease", api_version: "coordination.k8s.io/v1", namespaced: true },
     Resource {
         plural: "customresourcedefinitions",
         kind: "CustomResourceDefinition",
         api_version: "apiextensions.k8s.io/v1",
+        namespaced: false,
+    },
+    Resource {
+        plural: "apiservices",
+        kind: "APIService",
+        api_version: "apiregistration.k8s.io/v1",
         namespaced: false,
     },
     Resource { plural: "clusterroles", kind: "ClusterRole", api_version: "rbac.authorization.k8s.io/v1", namespaced: false },
@@ -139,7 +155,11 @@ enum Target {
     Version,
     ApiVersions,
     ApiGroupList,
+    ApiGroup(String),
     ApiResourceList(String),
+    MetricsNodes(Option<String>),
+    MetricsPods(String, Option<String>),
+    NodeStatsSummary(String),
     List(Resource, String),
     One(Resource, String, String),
 }
@@ -156,12 +176,170 @@ impl Store {
             Target::Version => json_response(200, &version_body()),
             Target::ApiVersions => json_response(200, &api_versions_body()),
             Target::ApiGroupList => json_response(200, &api_group_list_body()),
+            Target::ApiGroup(group) => json_response(200, &api_group_body(&group)),
             Target::ApiResourceList(gv) => json_response(200, &api_resource_list_body(&gv)),
+            Target::MetricsNodes(name) => self.metrics_nodes(name.as_deref()),
+            Target::MetricsPods(ns, name) => self.metrics_pods(&ns, name.as_deref()),
+            Target::NodeStatsSummary(name) => self.node_stats_summary(&name),
             Target::List(resource, namespace) => self.collection(method, resource, &namespace, body),
             Target::One(resource, namespace, name) => {
                 self.object(method, resource, &namespace, &name, body)
             }
         }
+    }
+
+    fn metrics_nodes(&self, name: Option<&str>) -> (u16, Vec<u8>) {
+        let Some(res) = find("nodes", "v1") else {
+            return status(500, "nodes resource missing".into());
+        };
+        let list = match self.list(res, "") {
+            Ok(list) => list,
+            Err(err) => return etcd_status(err),
+        };
+        let (cpu_nano, mem_ki, _) = host_usage();
+        let ts = now_rfc3339();
+        let items: Vec<Value> = list["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|n| n["metadata"]["name"].as_str())
+            .filter(|n| name.map(|want| want == *n).unwrap_or(true))
+            .map(|node_name| {
+                json!({
+                    "metadata": {
+                        "name": node_name,
+                        "creationTimestamp": ts
+                    },
+                    "timestamp": ts,
+                    "window": "15s",
+                    "usage": {
+                        "cpu": format!("{cpu_nano}n"),
+                        "memory": format!("{mem_ki}Ki")
+                    }
+                })
+            })
+            .collect();
+        if let Some(want) = name {
+            return match items.into_iter().next() {
+                Some(item) => {
+                    let mut obj = item;
+                    obj["apiVersion"] = json!("metrics.k8s.io/v1beta1");
+                    obj["kind"] = json!("NodeMetrics");
+                    json_response(200, &obj)
+                }
+                None => status(404, format!("NodeMetrics {want} not found")),
+            };
+        }
+        json_response(
+            200,
+            &json!({
+                "kind": "NodeMetricsList",
+                "apiVersion": "metrics.k8s.io/v1beta1",
+                "metadata": {},
+                "items": items
+            }),
+        )
+    }
+
+    fn metrics_pods(&self, namespace: &str, name: Option<&str>) -> (u16, Vec<u8>) {
+        let Some(res) = find("pods", "v1") else {
+            return status(500, "pods resource missing".into());
+        };
+        let list = match self.list(res, namespace) {
+            Ok(list) => list,
+            Err(err) => return etcd_status(err),
+        };
+        let ts = now_rfc3339();
+        let items: Vec<Value> = list["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|p| p["status"]["phase"].as_str() == Some("Running"))
+            .filter(|p| {
+                name.map(|want| p["metadata"]["name"].as_str() == Some(want))
+                    .unwrap_or(true)
+            })
+            .map(|pod| {
+                let pod_name = pod["metadata"]["name"].as_str().unwrap_or("");
+                let pod_ns = pod["metadata"]["namespace"].as_str().unwrap_or("default");
+                let containers: Vec<Value> = pod["spec"]["containers"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|c| {
+                        json!({
+                            "name": c["name"].as_str().unwrap_or("app"),
+                            "usage": {
+                                "cpu": "5m",
+                                "memory": "16Mi"
+                            }
+                        })
+                    })
+                    .collect();
+                json!({
+                    "metadata": {
+                        "name": pod_name,
+                        "namespace": pod_ns,
+                        "creationTimestamp": ts
+                    },
+                    "timestamp": ts,
+                    "window": "15s",
+                    "containers": containers
+                })
+            })
+            .collect();
+        if let Some(want) = name {
+            return match items.into_iter().next() {
+                Some(item) => {
+                    let mut obj = item;
+                    obj["apiVersion"] = json!("metrics.k8s.io/v1beta1");
+                    obj["kind"] = json!("PodMetrics");
+                    json_response(200, &obj)
+                }
+                None => status(404, format!("PodMetrics {want} not found")),
+            };
+        }
+        json_response(
+            200,
+            &json!({
+                "kind": "PodMetricsList",
+                "apiVersion": "metrics.k8s.io/v1beta1",
+                "metadata": {},
+                "items": items
+            }),
+        )
+    }
+
+    fn node_stats_summary(&self, name: &str) -> (u16, Vec<u8>) {
+        let (cpu_nano, mem_ki, mem_avail_ki) = host_usage();
+        let (fs_cap, fs_used, fs_avail) = host_disk_bytes();
+        let ts = now_rfc3339();
+        json_response(
+            200,
+            &json!({
+                "node": {
+                    "nodeName": name,
+                    "startTime": ts,
+                    "cpu": {
+                        "time": ts,
+                        "usageNanoCores": cpu_nano
+                    },
+                    "memory": {
+                        "time": ts,
+                        "availableBytes": mem_avail_ki * 1024,
+                        "usageBytes": mem_ki * 1024,
+                        "workingSetBytes": mem_ki * 1024
+                    },
+                    "fs": {
+                        "time": ts,
+                        "availableBytes": fs_avail,
+                        "capacityBytes": fs_cap,
+                        "usedBytes": fs_used
+                    }
+                },
+                "pods": []
+            }),
+        )
     }
 
     fn collection(&self, method: &str, resource: Resource, namespace: &str, body: &[u8]) -> (u16, Vec<u8>) {
@@ -190,9 +368,34 @@ impl Store {
                 Err(err) => etcd_status(err),
             },
             "PUT" | "POST" => self.insert(resource, namespace, Some(name), body, false),
+            "PATCH" => self.patch(resource, namespace, name, body),
             "DELETE" => self.delete(resource, namespace, name),
             _ => status(405, format!("method {method} is not allowed")),
         }
+    }
+
+    fn patch(
+        &self,
+        resource: Resource,
+        namespace: &str,
+        name: &str,
+        body: &[u8],
+    ) -> (u16, Vec<u8>) {
+        let mut current = match self.get(resource, namespace, name) {
+            Ok(Some(obj)) => obj,
+            Ok(None) => return status(404, format!("{} {name} not found", resource.kind)),
+            Err(err) => return etcd_status(err),
+        };
+        let patch: Value = match serde_json::from_slice(body) {
+            Ok(value) => value,
+            Err(err) => return status(400, format!("invalid JSON patch: {err}")),
+        };
+        merge_patch(&mut current, &patch);
+        let merged = match serde_json::to_vec(&current) {
+            Ok(bytes) => bytes,
+            Err(err) => return status(500, format!("encode patched object: {err}")),
+        };
+        self.insert(resource, namespace, Some(name), &merged, false)
     }
 
     fn insert(
@@ -249,12 +452,31 @@ impl Store {
         if create_only && existing.is_some() {
             return status(409, format!("{} {name} already exists", resource.kind));
         }
+        let stored_existing = existing
+            .as_ref()
+            .and_then(|e| serde_json::from_slice::<Value>(&e.value).ok());
+        if let Some(meta) = object.get_mut("metadata").and_then(Value::as_object_mut) {
+            if !meta.contains_key("creationTimestamp") {
+                let ts = stored_existing
+                    .as_ref()
+                    .and_then(|s| s["metadata"]["creationTimestamp"].as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(now_rfc3339);
+                meta.insert("creationTimestamp".into(), json!(ts));
+            }
+            if !meta.contains_key("uid") {
+                let uid = stored_existing
+                    .as_ref()
+                    .and_then(|s| s["metadata"]["uid"].as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| deterministic_uid(&key));
+                meta.insert("uid".into(), json!(uid));
+            }
+        }
         let persisted = without_version(&object);
-        if let Some(existing) = &existing {
-            if let Ok(stored) = serde_json::from_slice::<Value>(&existing.value) {
-                if without_version(&stored) == persisted {
-                    return json_response(200, &stamp(stored, existing.mod_revision));
-                }
+        if let (Some(existing), Some(stored)) = (&existing, stored_existing) {
+            if without_version(&stored) == persisted {
+                return json_response(200, &stamp(stored, existing.mod_revision));
             }
         }
         let mut created_namespace = None;
@@ -414,6 +636,26 @@ fn route(path: &str) -> Option<Target> {
         ["api"] => Some(Target::ApiVersions),
         ["api", "v1"] => Some(Target::ApiResourceList("v1".to_string())),
         ["apis"] => Some(Target::ApiGroupList),
+        ["apis", "metrics.k8s.io"] => Some(Target::ApiGroup("metrics.k8s.io".to_string())),
+        ["apis", "metrics.k8s.io", "v1beta1"] => {
+            Some(Target::ApiResourceList("metrics.k8s.io/v1beta1".to_string()))
+        }
+        ["apis", "metrics.k8s.io", "v1beta1", "nodes"] => Some(Target::MetricsNodes(None)),
+        ["apis", "metrics.k8s.io", "v1beta1", "nodes", name] => {
+            Some(Target::MetricsNodes(Some((*name).to_string())))
+        }
+        ["apis", "metrics.k8s.io", "v1beta1", "pods"] => {
+            Some(Target::MetricsPods(String::new(), None))
+        }
+        ["apis", "metrics.k8s.io", "v1beta1", "namespaces", ns, "pods"] => {
+            Some(Target::MetricsPods((*ns).to_string(), None))
+        }
+        ["apis", "metrics.k8s.io", "v1beta1", "namespaces", ns, "pods", name] => {
+            Some(Target::MetricsPods((*ns).to_string(), Some((*name).to_string())))
+        }
+        ["api", "v1", "nodes", name, "proxy", "stats", "summary"] => {
+            Some(Target::NodeStatsSummary((*name).to_string()))
+        }
         ["apis", group, version] => {
             let gv = format!("{group}/{version}");
             if RESOURCES.iter().any(|r| r.api_version == gv) {
@@ -495,6 +737,21 @@ fn route_resource(api_version: &str, rest: &[&str]) -> Option<Target> {
     }
 }
 
+fn merge_patch(target: &mut Value, patch: &Value) {
+    match (target, patch) {
+        (Value::Object(t), Value::Object(p)) => {
+            for (k, v) in p {
+                if v.is_null() {
+                    t.remove(k);
+                } else {
+                    merge_patch(t.entry(k.clone()).or_insert(Value::Null), v);
+                }
+            }
+        }
+        (t, p) => *t = p.clone(),
+    }
+}
+
 fn find(plural: &str, api_version: &str) -> Option<Resource> {
     RESOURCES
         .iter()
@@ -520,6 +777,22 @@ fn api_versions_body() -> Value {
     })
 }
 
+fn api_group_body(group: &str) -> Value {
+    let version = if group == "metrics.k8s.io" {
+        "v1beta1"
+    } else {
+        "v1"
+    };
+    let gv = format!("{group}/{version}");
+    json!({
+        "kind": "APIGroup",
+        "apiVersion": "v1",
+        "name": group,
+        "versions": [{ "groupVersion": gv, "version": version }],
+        "preferredVersion": { "groupVersion": gv, "version": version }
+    })
+}
+
 fn api_group_list_body() -> Value {
     let mut seen = Vec::new();
     for resource in RESOURCES {
@@ -529,6 +802,7 @@ fn api_group_list_body() -> Value {
             }
         }
     }
+    seen.push(("metrics.k8s.io", "v1beta1"));
     let groups: Vec<Value> = seen
         .into_iter()
         .map(|(group, version)| {
@@ -548,6 +822,17 @@ fn api_group_list_body() -> Value {
 }
 
 fn api_resource_list_body(group_version: &str) -> Value {
+    if group_version == "metrics.k8s.io/v1beta1" {
+        return json!({
+            "kind": "APIResourceList",
+            "apiVersion": "v1",
+            "groupVersion": group_version,
+            "resources": [
+                { "name": "nodes", "singularName": "", "namespaced": false, "kind": "NodeMetrics", "verbs": ["get", "list"] },
+                { "name": "pods", "singularName": "", "namespaced": true, "kind": "PodMetrics", "verbs": ["get", "list"] }
+            ]
+        });
+    }
     let resources: Vec<Value> = RESOURCES
         .iter()
         .filter(|r| r.api_version == group_version)
@@ -567,6 +852,97 @@ fn api_resource_list_body(group_version: &str) -> Value {
         "groupVersion": group_version,
         "resources": resources
     })
+}
+
+fn host_usage() -> (u64, u64, u64) {
+    let cpu_nano = std::fs::read_to_string("/proc/loadavg")
+        .ok()
+        .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
+        .map(|load| (load * 1_000_000_000.0).max(10_000_000.0) as u64)
+        .unwrap_or(50_000_000);
+    let mut total_ki = 4 * 1024 * 1024u64;
+    let mut avail_ki = 3 * 1024 * 1024u64;
+    if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                if let Some(v) = rest.split_whitespace().next().and_then(|n| n.parse::<u64>().ok()) {
+                    total_ki = v;
+                }
+            } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                if let Some(v) = rest.split_whitespace().next().and_then(|n| n.parse::<u64>().ok()) {
+                    avail_ki = v;
+                }
+            }
+        }
+    }
+    let used_ki = total_ki.saturating_sub(avail_ki);
+    (cpu_nano, used_ki, avail_ki)
+}
+
+fn host_disk_bytes() -> (u64, u64, u64) {
+    if let Ok(out) = std::process::Command::new("df")
+        .args(["-k", "/"])
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(line) = text.lines().nth(1) {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() >= 4 {
+                    if let (Ok(cap), Ok(used), Ok(avail)) = (
+                        cols[1].parse::<u64>(),
+                        cols[2].parse::<u64>(),
+                        cols[3].parse::<u64>(),
+                    ) {
+                        return (cap * 1024, used * 1024, avail * 1024);
+                    }
+                }
+            }
+        }
+    }
+    (20 * 1024 * 1024 * 1024, 4 * 1024 * 1024 * 1024, 16 * 1024 * 1024 * 1024)
+}
+
+fn deterministic_uid(key: &str) -> String {
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x100000001b3;
+    for b in key.as_bytes() {
+        h1 ^= *b as u64;
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 = h2.wrapping_mul(31).wrapping_add(*b as u64);
+    }
+    format!(
+        "{:08x}-{:04x}-4{:03x}-a{:03x}-{:012x}",
+        (h1 >> 32) as u32,
+        ((h1 >> 16) & 0xffff) as u16,
+        (h1 & 0x0fff) as u16,
+        ((h2 >> 48) & 0x0fff) as u16,
+        h2 & 0xffff_ffff_ffff
+    )
+}
+
+fn now_rfc3339() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // Simple UTC ISO-8601 timestamp without extra crate dependencies.
+    let days = secs / 86400;
+    let rem = secs % 86400;
+    let h = rem / 3600;
+    let m = (rem % 3600) / 60;
+    let s = rem % 60;
+    let z = days as i64 + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if mo <= 2 { y + 1 } else { y };
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
 }
 
 fn storage_key(resource: Resource, namespace: &str, name: &str) -> String {
@@ -713,7 +1089,7 @@ mod tests {
         let crds: Value = serde_json::from_slice(&crds).unwrap();
         assert_eq!(crds["items"].as_array().unwrap().len(), 0);
         let (code, _) = store.handle("GET", "/apis/metrics.k8s.io/v1beta1/pods", b"");
-        assert_eq!(code, 404);
+        assert_eq!(code, 200);
     }
 
     #[test]

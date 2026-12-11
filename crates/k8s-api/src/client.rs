@@ -370,7 +370,7 @@ impl Client {
         let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse().expect("unspecified"))
             .map_err(|err| ApiError::Unreachable(err.to_string()))?;
         let crypto = QuicClientConfig::try_from(tls).map_err(ApiError::message)?;
-        endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
+        endpoint.set_default_client_config(quic_client_config(crypto));
         let connection = endpoint
             .connect(self.addr, &self.server_name)
             .map_err(|err| ApiError::Unreachable(err.to_string()))?
@@ -604,7 +604,7 @@ async fn http_round_trip(
     let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse().expect("unspecified"))
         .map_err(|err| ApiError::Unreachable(err.to_string()))?;
     let crypto = QuicClientConfig::try_from(tls).map_err(ApiError::message)?;
-    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
+    endpoint.set_default_client_config(quic_client_config(crypto));
     let connection = endpoint
         .connect(addr, server_name)
         .map_err(|err| ApiError::Unreachable(err.to_string()))?
@@ -667,7 +667,7 @@ async fn exec_channels(
     let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse().expect("unspecified"))
         .map_err(|err| ApiError::Unreachable(err.to_string()))?;
     let crypto = QuicClientConfig::try_from(tls).map_err(ApiError::message)?;
-    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
+    endpoint.set_default_client_config(quic_client_config(crypto));
     let connection = endpoint
         .connect(addr, server_name)
         .map_err(|err| ApiError::Unreachable(err.to_string()))?
@@ -869,6 +869,14 @@ async fn read_watch_stream(
             }
         }
     }
+}
+
+fn quic_client_config(crypto: QuicClientConfig) -> quinn::ClientConfig {
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(Duration::from_secs(10)));
+    let mut config = quinn::ClientConfig::new(Arc::new(crypto));
+    config.transport_config(Arc::new(transport));
+    config
 }
 
 async fn finish_readers(

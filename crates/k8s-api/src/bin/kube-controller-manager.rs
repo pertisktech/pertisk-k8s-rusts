@@ -22,6 +22,8 @@ struct Cli {
 const WATCHES: &[&str] = &[
     "/apis/apps/v1/deployments",
     "/apis/apps/v1/daemonsets",
+    "/apis/apps/v1/statefulsets",
+    "/apis/batch/v1/jobs",
     "/api/v1/pods",
     "/api/v1/services",
     "/api/v1/nodes",

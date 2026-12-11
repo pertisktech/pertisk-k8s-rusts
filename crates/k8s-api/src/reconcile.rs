@@ -53,6 +53,8 @@ pub fn proxy_sync_once(kubeconfig: &Path, root: &Path, options: ProxyOptions) ->
 pub fn sync_controllers(client: &Client) -> Result<String, ApiError> {
     let deployments = list_items(client, "/apis/apps/v1/deployments")?;
     let daemonsets = list_items(client, "/apis/apps/v1/daemonsets")?;
+    let statefulsets = list_items(client, "/apis/apps/v1/statefulsets").unwrap_or_default();
+    let jobs = list_items(client, "/apis/batch/v1/jobs").unwrap_or_default();
     let nodes = ready_nodes(client)?;
     let mut deployment_pods = 0usize;
     for deployment in &deployments {
@@ -62,6 +64,14 @@ pub fn sync_controllers(client: &Client) -> Result<String, ApiError> {
     for daemonset in &daemonsets {
         daemonset_pods += ensure_daemonset_pods(client, daemonset, &nodes)?;
     }
+    let mut statefulset_pods = 0usize;
+    for statefulset in &statefulsets {
+        statefulset_pods += ensure_statefulset_pods(client, statefulset)?;
+    }
+    let mut job_pods = 0usize;
+    for job in &jobs {
+        job_pods += ensure_job_pods(client, job)?;
+    }
     let services = list_items(client, "/api/v1/services")?;
     let mut endpoints = 0usize;
     for service in &services {
@@ -70,7 +80,7 @@ pub fn sync_controllers(client: &Client) -> Result<String, ApiError> {
         }
     }
     Ok(format!(
-        "controllers: {deployment_pods} deployment pods, {daemonset_pods} daemonset pods, {endpoints} endpoints"
+        "controllers: {deployment_pods} deployment pods, {daemonset_pods} daemonset pods, {statefulset_pods} statefulset pods, {job_pods} job pods, {endpoints} endpoints"
     ))
 }
 
@@ -92,6 +102,16 @@ pub fn sync_scheduler(client: &Client) -> Result<String, ApiError> {
         }
         let path = object_path(&pod).map_err(ApiError::message)?;
         client.put_json(&path, &pod)?;
+        let ns = pod["metadata"]["namespace"].as_str().unwrap_or("default");
+        emit_event(
+            client,
+            ns,
+            "Pod",
+            &name,
+            "Scheduled",
+            &format!("Successfully assigned {ns}/{name} to {node}"),
+            "default-scheduler",
+        );
         bound.push(format!("{name} -> {node}"));
     }
     if bound.is_empty() {
@@ -141,6 +161,7 @@ pub fn sync_proxy(client: &Client) -> Result<String, ApiError> {
 
 pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiError> {
     let pods = list_items(client, "/api/v1/pods")?;
+    let host_ip = detect_host_ip(client.addr);
     let mut running = 0usize;
     for mut pod in pods {
         if pod["spec"]["nodeName"].as_str() != Some(node_name) {
@@ -148,15 +169,79 @@ pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiE
         }
         let name = pod["metadata"]["name"].as_str().unwrap_or("pod").to_string();
         let already = pod["status"]["phase"].as_str() == Some("Running")
-            && pod["status"]["podIP"].as_str().is_some();
+            && pod["status"]["podIP"].as_str().is_some()
+            && pod["status"]["containerStatuses"].is_array();
+        let ip = pod_ip(&name);
+        let started_at = pod["status"]["startTime"]
+            .as_str()
+            .or_else(|| pod["metadata"]["creationTimestamp"].as_str())
+            .unwrap_or("2026-01-01T00:00:00Z")
+            .to_string();
+        let container_statuses: Vec<Value> = pod["spec"]["containers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| {
+                let cname = c["name"].as_str().unwrap_or("app");
+                let image = c["image"].as_str().unwrap_or("");
+                json!({
+                    "name": cname,
+                    "image": image,
+                    "imageID": image,
+                    "ready": true,
+                    "started": true,
+                    "restartCount": 0,
+                    "state": {
+                        "running": {
+                            "startedAt": started_at
+                        }
+                    }
+                })
+            })
+            .collect();
         pod["status"]["phase"] = json!("Running");
-        pod["status"]["podIP"] = json!(pod_ip(&name));
-        pod["status"]["hostIP"] = json!("127.0.0.1");
+        pod["status"]["podIP"] = json!(ip);
+        pod["status"]["podIPs"] = json!([{"ip": ip}]);
+        pod["status"]["hostIP"] = json!(host_ip);
+        pod["status"]["startTime"] = json!(started_at);
+        pod["status"]["qosClass"] = json!("BestEffort");
+        pod["status"]["conditions"] = json!([
+            {"type": "Initialized", "status": "True"},
+            {"type": "Ready", "status": "True"},
+            {"type": "ContainersReady", "status": "True"},
+            {"type": "PodScheduled", "status": "True"}
+        ]);
+        pod["status"]["containerStatuses"] = json!(container_statuses);
         if !already {
             running += 1;
         }
         let path = object_path(&pod).map_err(ApiError::message)?;
         client.put_json(&path, &pod)?;
+        if !already {
+            let ns = pod["metadata"]["namespace"].as_str().unwrap_or("default");
+            let pod_name = pod["metadata"]["name"].as_str().unwrap_or("");
+            let host = pod["spec"]["nodeName"].as_str().unwrap_or("");
+            if let Some(image) = maybe_start_container(ns, pod_name, &pod) {
+                emit_event(
+                    client,
+                    ns,
+                    "Pod",
+                    pod_name,
+                    "Pulled",
+                    &format!("Container image \"{image}\" started via host runtime"),
+                    "kubelet",
+                );
+            }
+            emit_event(
+                client,
+                ns,
+                "Pod",
+                pod_name,
+                "Started",
+                &format!("Started pod {pod_name} on {host}"),
+                "kubelet",
+            );
+        }
     }
     Ok(running)
 }
@@ -168,10 +253,14 @@ fn ensure_deployment_pods(client: &Client, deployment: &Value) -> Result<usize, 
     let labels = template_labels(deployment, name);
     let containers = deployment["spec"]["template"]["spec"]["containers"].clone();
     let mut created = 0usize;
+    let mut ready = 0u64;
     for index in 0..replicas {
         let pod_name = format!("{name}-{index}");
         let path = format!("/api/v1/namespaces/{namespace}/pods/{pod_name}");
-        if client.get_json(&path).is_ok() {
+        if let Ok(existing) = client.get_json(&path) {
+            if existing["status"]["phase"].as_str() == Some("Running") {
+                ready += 1;
+            }
             continue;
         }
         let pod = json!({
@@ -186,7 +275,143 @@ fn ensure_deployment_pods(client: &Client, deployment: &Value) -> Result<usize, 
             "status": {"phase": "Pending"}
         });
         client.put_json(&path, &pod)?;
+        emit_event(
+            client,
+            &namespace,
+            "Deployment",
+            &name,
+            "SuccessfulCreate",
+            &format!("Created pod: {pod_name}"),
+            "deployment-controller",
+        );
         created += 1;
+    }
+    let desired_status = json!({
+        "replicas": replicas,
+        "updatedReplicas": replicas,
+        "readyReplicas": ready,
+        "availableReplicas": ready
+    });
+    if deployment["status"] != desired_status {
+        let mut updated = deployment.clone();
+        updated["status"] = desired_status;
+        let deploy_path = format!("/apis/apps/v1/namespaces/{namespace}/deployments/{name}");
+        let _ = client.put_json(&deploy_path, &updated);
+    }
+    Ok(created)
+}
+
+fn ensure_statefulset_pods(client: &Client, sts: &Value) -> Result<usize, ApiError> {
+    let replicas = sts["spec"]["replicas"].as_u64().unwrap_or(1);
+    let namespace = namespace_of(sts);
+    let name = sts["metadata"]["name"].as_str().unwrap_or("sts");
+    let labels = template_labels(sts, name);
+    let containers = sts["spec"]["template"]["spec"]["containers"].clone();
+    let mut created = 0usize;
+    let mut ready = 0u64;
+    for index in 0..replicas {
+        let pod_name = format!("{name}-{index}");
+        let path = format!("/api/v1/namespaces/{namespace}/pods/{pod_name}");
+        if let Ok(existing) = client.get_json(&path) {
+            if existing["status"]["phase"].as_str() == Some("Running") {
+                ready += 1;
+            }
+            continue;
+        }
+        let pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": pod_name,
+                "namespace": namespace,
+                "labels": labels
+            },
+            "spec": {"containers": containers},
+            "status": {"phase": "Pending"}
+        });
+        client.put_json(&path, &pod)?;
+        emit_event(
+            client,
+            &namespace,
+            "StatefulSet",
+            name,
+            "SuccessfulCreate",
+            &format!("Created pod: {pod_name}"),
+            "statefulset-controller",
+        );
+        created += 1;
+    }
+    let desired_status = json!({
+        "replicas": replicas,
+        "readyReplicas": ready,
+        "currentReplicas": replicas,
+        "updatedReplicas": replicas
+    });
+    if sts["status"] != desired_status {
+        let mut updated = sts.clone();
+        updated["status"] = desired_status;
+        let sts_path = format!("/apis/apps/v1/namespaces/{namespace}/statefulsets/{name}");
+        let _ = client.put_json(&sts_path, &updated);
+    }
+    Ok(created)
+}
+
+fn ensure_job_pods(client: &Client, job: &Value) -> Result<usize, ApiError> {
+    let completions = job["spec"]["completions"].as_u64().unwrap_or(1);
+    let namespace = namespace_of(job);
+    let name = job["metadata"]["name"].as_str().unwrap_or("job");
+    let labels = template_labels(job, name);
+    let containers = job["spec"]["template"]["spec"]["containers"].clone();
+    let mut created = 0usize;
+    let mut active = 0u64;
+    let mut succeeded = 0u64;
+    for index in 0..completions {
+        let pod_name = format!("{name}-{index}");
+        let path = format!("/api/v1/namespaces/{namespace}/pods/{pod_name}");
+        if let Ok(existing) = client.get_json(&path) {
+            match existing["status"]["phase"].as_str() {
+                Some("Succeeded") => succeeded += 1,
+                Some("Running" | "Pending") => active += 1,
+                _ => {}
+            }
+            continue;
+        }
+        let pod = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": pod_name,
+                "namespace": namespace,
+                "labels": labels
+            },
+            "spec": {
+                "restartPolicy": "Never",
+                "containers": containers
+            },
+            "status": {"phase": "Pending"}
+        });
+        client.put_json(&path, &pod)?;
+        emit_event(
+            client,
+            &namespace,
+            "Job",
+            name,
+            "SuccessfulCreate",
+            &format!("Created pod: {pod_name}"),
+            "job-controller",
+        );
+        active += 1;
+        created += 1;
+    }
+    let desired_status = json!({
+        "active": active,
+        "succeeded": succeeded
+    });
+    if job["status"] != desired_status {
+        let mut updated = job.clone();
+        updated["status"] = desired_status;
+        let job_path = format!("/apis/batch/v1/namespaces/{namespace}/jobs/{name}");
+        let _ = client.put_json(&job_path, &updated);
     }
     Ok(created)
 }
@@ -197,10 +422,14 @@ fn ensure_daemonset_pods(client: &Client, daemonset: &Value, nodes: &[String]) -
     let labels = template_labels(daemonset, name);
     let containers = daemonset["spec"]["template"]["spec"]["containers"].clone();
     let mut created = 0usize;
+    let mut ready = 0u64;
     for node in nodes {
         let pod_name = format!("{name}-{node}");
         let path = format!("/api/v1/namespaces/{namespace}/pods/{pod_name}");
-        if client.get_json(&path).is_ok() {
+        if let Ok(existing) = client.get_json(&path) {
+            if existing["status"]["phase"].as_str() == Some("Running") {
+                ready += 1;
+            }
             continue;
         }
         let pod = json!({
@@ -218,7 +447,31 @@ fn ensure_daemonset_pods(client: &Client, daemonset: &Value, nodes: &[String]) -
             "status": {"phase": "Pending"}
         });
         client.put_json(&path, &pod)?;
+        emit_event(
+            client,
+            &namespace,
+            "DaemonSet",
+            &name,
+            "SuccessfulCreate",
+            &format!("Created pod: {pod_name}"),
+            "daemonset-controller",
+        );
         created += 1;
+    }
+    let desired = nodes.len() as u64;
+    let desired_status = json!({
+        "desiredNumberScheduled": desired,
+        "currentNumberScheduled": desired,
+        "updatedNumberScheduled": desired,
+        "numberReady": ready,
+        "numberAvailable": ready,
+        "numberMisscheduled": 0
+    });
+    if daemonset["status"] != desired_status {
+        let mut updated = daemonset.clone();
+        updated["status"] = desired_status;
+        let ds_path = format!("/apis/apps/v1/namespaces/{namespace}/daemonsets/{name}");
+        let _ = client.put_json(&ds_path, &updated);
     }
     Ok(created)
 }
@@ -289,6 +542,83 @@ fn ready_nodes(client: &Client) -> Result<Vec<String>, ApiError> {
     }
     names.sort();
     Ok(names)
+}
+
+fn detect_host_ip(apiserver: std::net::SocketAddr) -> String {
+    if !apiserver.ip().is_loopback() {
+        if let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") {
+            if socket.connect(apiserver).is_ok() {
+                if let Ok(local) = socket.local_addr() {
+                    return local.ip().to_string();
+                }
+            }
+        }
+    }
+    "127.0.0.1".to_string()
+}
+
+fn maybe_start_container(namespace: &str, pod_name: &str, pod: &Value) -> Option<String> {
+    if std::env::var("PERTISK_CRI").ok().as_deref() == Some("off") {
+        return None;
+    }
+    let image = pod["spec"]["containers"]
+        .as_array()
+        .and_then(|c| c.first())
+        .and_then(|c| c["image"].as_str())?;
+    let cname = format!("k8s-{namespace}-{pod_name}");
+    if std::process::Command::new("podman")
+        .args(["run", "-d", "--replace", "--name", &cname, image])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        return Some(image.to_string());
+    }
+    if std::process::Command::new("ctr")
+        .args(["-n", "k8s.io", "images", "pull", image])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        let _ = std::process::Command::new("ctr")
+            .args(["-n", "k8s.io", "run", "-d", image, &cname])
+            .output();
+        return Some(image.to_string());
+    }
+    None
+}
+
+fn emit_event(
+    client: &Client,
+    namespace: &str,
+    kind: &str,
+    name: &str,
+    reason: &str,
+    message: &str,
+    component: &str,
+) {
+    let event_name = format!("{name}.{}", reason.to_lowercase());
+    let event = json!({
+        "apiVersion": "v1",
+        "kind": "Event",
+        "metadata": {
+            "name": event_name,
+            "namespace": namespace
+        },
+        "involvedObject": {
+            "kind": kind,
+            "name": name,
+            "namespace": namespace
+        },
+        "type": "Normal",
+        "reason": reason,
+        "message": message,
+        "source": { "component": component }
+    });
+    let _ = client.put_json(
+        &format!("/api/v1/namespaces/{namespace}/events/{event_name}"),
+        &event,
+    );
 }
 
 fn list_items(client: &Client, path: &str) -> Result<Vec<Value>, ApiError> {

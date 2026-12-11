@@ -68,11 +68,21 @@ fn upsert_node(client: &Client, name: &str, kubelet_port: Option<u16>) -> Result
         }]
     });
     let internal_ip = detect_node_ip(client.addr);
-    status["addresses"] = json!([{"type": "InternalIP", "address": internal_ip}]);
+    status["addresses"] = json!([
+        {"type": "InternalIP", "address": internal_ip},
+        {"type": "Hostname", "address": name}
+    ]);
+    let capacity = detect_capacity();
+    status["capacity"] = capacity.clone();
+    status["allocatable"] = capacity;
     status["nodeInfo"] = json!({
         "kubeletVersion": k8s_release::Info::get().git_version,
+        "kubeProxyVersion": k8s_release::Info::get().git_version,
         "operatingSystem": std::env::consts::OS,
         "architecture": std::env::consts::ARCH,
+        "osImage": detect_os_image(),
+        "kernelVersion": detect_kernel_version(),
+        "containerRuntimeVersion": format!("pertisk-rust://{}", k8s_release::Info::get().git_version),
     });
     if let Some(port) = kubelet_port {
         status["daemonEndpoints"] = json!({"kubeletEndpoint": {"Port": port}});
@@ -80,6 +90,45 @@ fn upsert_node(client: &Client, name: &str, kubelet_port: Option<u16>) -> Result
     node["status"] = status;
     client.put_json(&path, &node)?;
     Ok(name.to_string())
+}
+
+fn detect_capacity() -> Value {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .to_string();
+    let mem_ki = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find(|line| line.starts_with("MemTotal:"))
+                .and_then(|line| line.split_whitespace().nth(1))
+                .and_then(|val| val.parse::<u64>().ok())
+        })
+        .unwrap_or(4 * 1024 * 1024);
+    json!({
+        "cpu": cpus,
+        "memory": format!("{mem_ki}Ki"),
+        "pods": "110",
+        "ephemeral-storage": "20Gi"
+    })
+}
+
+fn detect_os_image() -> String {
+    if let Ok(text) = std::fs::read_to_string("/etc/os-release") {
+        for line in text.lines() {
+            if let Some(val) = line.strip_prefix("PRETTY_NAME=") {
+                return val.trim_matches('"').to_string();
+            }
+        }
+    }
+    std::env::consts::OS.to_string()
+}
+
+fn detect_kernel_version() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "unknown".to_string())
 }
 
 fn detect_node_ip(apiserver: std::net::SocketAddr) -> String {

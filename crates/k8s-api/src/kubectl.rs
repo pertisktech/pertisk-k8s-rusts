@@ -2,7 +2,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::store::object_path;
 use crate::Client;
@@ -68,8 +68,6 @@ pub fn watch_get(
     namespace: &str,
     output: Option<&str>,
 ) -> Result<(), ApiError> {
-    let initial = get_with_output(kubeconfig, resource, namespace, None, output)?;
-    println!("{initial}");
     let client = Client::from_kubeconfig_file(kubeconfig)?;
     let (plural, api_prefix, namespaced) = resolve_resource(resource)?;
     let path = if namespaced && !namespace.is_empty() {
@@ -77,6 +75,24 @@ pub fn watch_get(
     } else {
         format!("{api_prefix}/{plural}")
     };
+    let initial_obj = client.get_json(&path)?;
+    let mut seen = std::collections::HashSet::new();
+    for item in initial_obj["items"].as_array().into_iter().flatten() {
+        let key = format!(
+            "{}/{}/{}",
+            item["metadata"]["namespace"].as_str().unwrap_or(""),
+            item["metadata"]["name"].as_str().unwrap_or(""),
+            item["metadata"]["resourceVersion"].as_str().unwrap_or("")
+        );
+        seen.insert(key);
+    }
+    let initial = match output {
+        Some("json") => serde_json::to_string_pretty(&initial_obj).map_err(ApiError::message)?,
+        Some("yaml") => serde_yaml::to_string(&initial_obj).map_err(ApiError::message)?,
+        Some("wide") => table(&initial_obj, true),
+        _ => table(&initial_obj, false),
+    };
+    println!("{initial}");
     let stream = client.open_watch(&path)?;
     loop {
         match stream.recv_timeout(Duration::from_secs(3600)) {
@@ -85,6 +101,16 @@ pub fn watch_get(
                 let obj = &event["object"];
                 let ns = obj["metadata"]["namespace"].as_str().unwrap_or("");
                 let name = obj["metadata"]["name"].as_str().unwrap_or("");
+                let rv = obj["metadata"]["resourceVersion"].as_str().unwrap_or("");
+                let key = format!("{ns}/{name}/{rv}");
+                if kind == "ADDED" && seen.contains(&key) {
+                    continue;
+                }
+                seen.insert(key);
+                if plural == "events" {
+                    println!("{}", format_event_row(obj));
+                    continue;
+                }
                 let phase = obj["status"]["phase"].as_str().unwrap_or("");
                 if ns.is_empty() {
                     println!("{kind:<10} {name} {phase}");
@@ -95,6 +121,345 @@ pub fn watch_get(
             Err(err) if err.to_string().contains("timed out") => continue,
             Err(err) => return Err(err),
         }
+    }
+}
+
+pub fn scale(
+    kubeconfig: &Path,
+    resource: &str,
+    namespace: &str,
+    name: &str,
+    replicas: u64,
+) -> Result<String, ApiError> {
+    let client = Client::from_kubeconfig_file(kubeconfig)?;
+    let (plural, api_prefix, namespaced) = resolve_resource(resource)?;
+    let path = if namespaced {
+        format!("{api_prefix}/namespaces/{namespace}/{plural}/{name}")
+    } else {
+        format!("{api_prefix}/{plural}/{name}")
+    };
+    let mut object = client.get_json(&path)?;
+    object["spec"]["replicas"] = json!(replicas);
+    client.put_json(&path, &object)?;
+    let kind = object["kind"].as_str().unwrap_or(resource);
+    Ok(format!("{kind}/{name} scaled"))
+}
+
+pub fn rollout_restart(
+    kubeconfig: &Path,
+    resource: &str,
+    namespace: &str,
+    name: &str,
+) -> Result<String, ApiError> {
+    let client = Client::from_kubeconfig_file(kubeconfig)?;
+    let (plural, api_prefix, namespaced) = resolve_resource(resource)?;
+    let path = if namespaced {
+        format!("{api_prefix}/namespaces/{namespace}/{plural}/{name}")
+    } else {
+        format!("{api_prefix}/{plural}/{name}")
+    };
+    let mut object = client.get_json(&path)?;
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    object["spec"]["template"]["metadata"]["annotations"]["kubectl.kubernetes.io/restartedAt"] =
+        json!(secs.to_string());
+    client.put_json(&path, &object)?;
+    let kind = object["kind"].as_str().unwrap_or(resource);
+    Ok(format!("{kind}/{name} restarted"))
+}
+
+pub fn rollout_status(
+    kubeconfig: &Path,
+    resource: &str,
+    namespace: &str,
+    name: &str,
+) -> Result<String, ApiError> {
+    let client = Client::from_kubeconfig_file(kubeconfig)?;
+    let (plural, api_prefix, namespaced) = resolve_resource(resource)?;
+    let path = if namespaced {
+        format!("{api_prefix}/namespaces/{namespace}/{plural}/{name}")
+    } else {
+        format!("{api_prefix}/{plural}/{name}")
+    };
+    let object = client.get_json(&path)?;
+    let desired = object["spec"]["replicas"].as_u64().unwrap_or(1);
+    let ready = object["status"]["readyReplicas"].as_u64().unwrap_or(0);
+    let kind = object["kind"].as_str().unwrap_or(resource);
+    if ready >= desired {
+        Ok(format!("{kind} \"{name}\" successfully rolled out ({ready}/{desired} ready)"))
+    } else {
+        Ok(format!("Waiting for {kind} \"{name}\" rollout to finish: {ready} of {desired} replicas ready"))
+    }
+}
+
+pub fn label_or_annotate(
+    kubeconfig: &Path,
+    resource: &str,
+    namespace: &str,
+    name: &str,
+    field: &str,
+    updates: &[String],
+) -> Result<String, ApiError> {
+    let client = Client::from_kubeconfig_file(kubeconfig)?;
+    let (plural, api_prefix, namespaced) = resolve_resource(resource)?;
+    let path = if namespaced {
+        format!("{api_prefix}/namespaces/{namespace}/{plural}/{name}")
+    } else {
+        format!("{api_prefix}/{plural}/{name}")
+    };
+    let mut object = client.get_json(&path)?;
+    let map = object["metadata"][field]
+        .as_object_mut()
+        .cloned()
+        .unwrap_or_default();
+    let mut map = map;
+    for entry in updates {
+        if let Some(key) = entry.strip_suffix('-') {
+            map.remove(key);
+        } else if let Some((k, v)) = entry.split_once('=') {
+            map.insert(k.to_string(), json!(v));
+        } else {
+            return Err(ApiError::message(format!("invalid {field} entry: {entry} (use key=value or key-)")));
+        }
+    }
+    object["metadata"][field] = Value::Object(map);
+    client.put_json(&path, &object)?;
+    let kind = object["kind"].as_str().unwrap_or(resource);
+    let verb = if field == "labels" { "labeled" } else { "annotated" };
+    Ok(format!("{kind}/{name} {verb}"))
+}
+
+pub fn run_pod(
+    kubeconfig: &Path,
+    namespace: &str,
+    name: &str,
+    image: &str,
+    port: Option<u16>,
+) -> Result<String, ApiError> {
+    let client = Client::from_kubeconfig_file(kubeconfig)?;
+    let mut container = json!({
+        "name": name,
+        "image": image
+    });
+    if let Some(p) = port {
+        container["ports"] = json!([{"containerPort": p}]);
+    }
+    let pod = json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+            "name": name,
+            "namespace": namespace,
+            "labels": { "run": name }
+        },
+        "spec": {
+            "containers": [container]
+        }
+    });
+    let path = format!("/api/v1/namespaces/{namespace}/pods/{name}");
+    client.put_json(&path, &pod)?;
+    Ok(format!("pod/{name} created"))
+}
+
+pub fn expose_resource(
+    kubeconfig: &Path,
+    resource: &str,
+    namespace: &str,
+    name: &str,
+    port: u16,
+    target_port: Option<u16>,
+    svc_type: &str,
+) -> Result<String, ApiError> {
+    let client = Client::from_kubeconfig_file(kubeconfig)?;
+    let (plural, api_prefix, _) = resolve_resource(resource)?;
+    let src_path = format!("{api_prefix}/namespaces/{namespace}/{plural}/{name}");
+    let src = client.get_json(&src_path)?;
+    let selector = src["spec"]["selector"]["matchLabels"]
+        .as_object()
+        .or_else(|| src["metadata"]["labels"].as_object())
+        .cloned()
+        .unwrap_or_default();
+    let svc = json!({
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": {
+            "name": name,
+            "namespace": namespace
+        },
+        "spec": {
+            "type": svc_type,
+            "selector": Value::Object(selector),
+            "ports": [{
+                "port": port,
+                "targetPort": target_port.unwrap_or(port),
+                "protocol": "TCP"
+            }]
+        }
+    });
+    let path = format!("/api/v1/namespaces/{namespace}/services/{name}");
+    client.put_json(&path, &svc)?;
+    Ok(format!("service/{name} exposed"))
+}
+
+pub fn cordon_node(kubeconfig: &Path, node: &str, unschedulable: bool) -> Result<String, ApiError> {
+    let client = Client::from_kubeconfig_file(kubeconfig)?;
+    let path = format!("/api/v1/nodes/{node}");
+    let mut object = client.get_json(&path)?;
+    object["spec"]["unschedulable"] = json!(unschedulable);
+    client.put_json(&path, &object)?;
+    let verb = if unschedulable { "cordoned" } else { "uncordoned" };
+    Ok(format!("node/{node} {verb}"))
+}
+
+pub fn cluster_info(kubeconfig: &Path) -> Result<String, ApiError> {
+    let client = Client::from_kubeconfig_file(kubeconfig)?;
+    let version = client.get_json("/version")?;
+    let gv = version["gitVersion"].as_str().unwrap_or("unknown");
+    Ok(format!(
+        "Kubernetes control plane is running at https://{} (HTTP/3 QUIC, {gv})",
+        client.addr
+    ))
+}
+
+pub fn api_versions(kubeconfig: &Path) -> Result<String, ApiError> {
+    let client = Client::from_kubeconfig_file(kubeconfig)?;
+    let mut versions = vec!["v1".to_string()];
+    if let Ok(groups) = client.get_json("/apis") {
+        for g in groups["groups"].as_array().into_iter().flatten() {
+            for v in g["versions"].as_array().into_iter().flatten() {
+                if let Some(gv) = v["groupVersion"].as_str() {
+                    versions.push(gv.to_string());
+                }
+            }
+        }
+    }
+    versions.sort();
+    Ok(versions.join("\n"))
+}
+
+pub fn api_resources(kubeconfig: &Path) -> Result<String, ApiError> {
+    let client = Client::from_kubeconfig_file(kubeconfig)?;
+    let mut lines = vec!["NAME\tAPIVERSION\tNAMESPACED\tKIND".to_string()];
+    let mut gvs = vec!["/api/v1".to_string()];
+    if let Ok(groups) = client.get_json("/apis") {
+        for g in groups["groups"].as_array().into_iter().flatten() {
+            if let Some(gv) = g["preferredVersion"]["groupVersion"].as_str() {
+                gvs.push(format!("/apis/{gv}"));
+            }
+        }
+    }
+    for path in gvs {
+        if let Ok(list) = client.get_json(&path) {
+            let gv = list["groupVersion"].as_str().unwrap_or("");
+            for r in list["resources"].as_array().into_iter().flatten() {
+                let name = r["name"].as_str().unwrap_or("");
+                let ns = r["namespaced"].as_bool().unwrap_or(false);
+                let kind = r["kind"].as_str().unwrap_or("");
+                lines.push(format!("{name}\t{gv}\t{ns}\t{kind}"));
+            }
+        }
+    }
+    Ok(align_columns(&lines))
+}
+
+pub fn auth_whoami(kubeconfig: &Path) -> Result<String, ApiError> {
+    let client = Client::from_kubeconfig_file(kubeconfig)?;
+    let body = client.get_json("/apis/authentication.k8s.io/v1/selfsubjectreviews")?;
+    let user = body["status"]["userInfo"]["username"].as_str().unwrap_or("");
+    let groups: Vec<&str> = body["status"]["userInfo"]["groups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    Ok(format!("Username: {user}\nGroups:   {}", groups.join(", ")))
+}
+
+pub fn config_cmd(kubeconfig: &Path, sub: &str) -> Result<String, ApiError> {
+    let text = std::fs::read_to_string(kubeconfig)
+        .map_err(|err| ApiError::message(format!("read {}: {err}", kubeconfig.display())))?;
+    match sub {
+        "view" => Ok(text.trim_end().to_string()),
+        "current-context" => {
+            let doc: Value = serde_yaml::from_str(&text).map_err(ApiError::message)?;
+            Ok(doc["current-context"].as_str().unwrap_or("").to_string())
+        }
+        "get-contexts" => {
+            let doc: Value = serde_yaml::from_str(&text).map_err(ApiError::message)?;
+            let current = doc["current-context"].as_str().unwrap_or("");
+            let mut lines = vec!["CURRENT\tNAME\tCLUSTER\tAUTHINFO".to_string()];
+            for ctx in doc["contexts"].as_array().into_iter().flatten() {
+                let name = ctx["name"].as_str().unwrap_or("");
+                let cluster = ctx["context"]["cluster"].as_str().unwrap_or("");
+                let user = ctx["context"]["user"].as_str().unwrap_or("");
+                let star = if name == current { "*" } else { "" };
+                lines.push(format!("{star}\t{name}\t{cluster}\t{user}"));
+            }
+            Ok(align_columns(&lines))
+        }
+        other => Err(ApiError::message(format!("unsupported config subcommand: {other}"))),
+    }
+}
+
+/// Metrics API quantities are nanocores (`123n`); kubectl prints millicores (`123m`).
+fn format_cpu(raw: &str) -> String {
+    let nano = raw
+        .strip_suffix('n')
+        .and_then(|v| v.parse::<u64>().ok())
+        .or_else(|| raw.strip_suffix('m').and_then(|v| v.parse::<u64>().ok()).map(|m| m * 1_000_000))
+        .or_else(|| raw.parse::<u64>().ok().map(|c| c * 1_000_000_000));
+    match nano {
+        Some(n) => format!("{}m", n / 1_000_000),
+        None => raw.to_string(),
+    }
+}
+
+/// Metrics API memory is in Ki (`123Ki`); kubectl prints Mi (`123Mi`).
+fn format_memory(raw: &str) -> String {
+    match raw.strip_suffix("Ki").and_then(|v| v.parse::<u64>().ok()) {
+        Some(ki) => format!("{}Mi", ki / 1024),
+        None => raw.to_string(),
+    }
+}
+
+pub fn top(
+    kubeconfig: &Path,
+    resource: &str,
+    namespace: Option<&str>,
+) -> Result<String, ApiError> {
+    let client = Client::from_kubeconfig_file(kubeconfig)?;
+    match resource {
+        "nodes" | "node" | "no" => {
+            let list = client.get_json("/apis/metrics.k8s.io/v1beta1/nodes")?;
+            let mut lines = vec!["NAME\tCPU(cores)\tMEMORY(bytes)".to_string()];
+            for item in list["items"].as_array().into_iter().flatten() {
+                let name = item["metadata"]["name"].as_str().unwrap_or("");
+                let cpu = format_cpu(item["usage"]["cpu"].as_str().unwrap_or("0"));
+                let mem = format_memory(item["usage"]["memory"].as_str().unwrap_or("0"));
+                lines.push(format!("{name}\t{cpu}\t{mem}"));
+            }
+            Ok(align_columns(&lines))
+        }
+        "pods" | "pod" | "po" => {
+            let path = match namespace {
+                Some(ns) => format!("/apis/metrics.k8s.io/v1beta1/namespaces/{ns}/pods"),
+                None => "/apis/metrics.k8s.io/v1beta1/pods".to_string(),
+            };
+            let list = client.get_json(&path)?;
+            let mut lines = vec!["NAMESPACE\tNAME\tCPU(cores)\tMEMORY(bytes)".to_string()];
+            for item in list["items"].as_array().into_iter().flatten() {
+                let ns = item["metadata"]["namespace"].as_str().unwrap_or("");
+                let name = item["metadata"]["name"].as_str().unwrap_or("");
+                let first = item["containers"].as_array().and_then(|c| c.first());
+                let cpu = format_cpu(first.and_then(|c| c["usage"]["cpu"].as_str()).unwrap_or("0"));
+                let mem = format_memory(first.and_then(|c| c["usage"]["memory"].as_str()).unwrap_or("0"));
+                lines.push(format!("{ns}\t{name}\t{cpu}\t{mem}"));
+            }
+            Ok(align_columns(&lines))
+        }
+        other => Err(ApiError::message(format!("unsupported top resource: {other} (use nodes or pods)"))),
     }
 }
 
@@ -451,6 +816,11 @@ fn table(list: &Value, wide: bool) -> String {
                 ));
             }
         }
+    } else if kind == "EventList" {
+        lines.push("NAMESPACE\tLAST SEEN\tTYPE\tREASON\tOBJECT\tMESSAGE".to_string());
+        for item in items {
+            lines.push(event_columns(item));
+        }
     } else if kind == "PodList" {
         if wide {
             lines.push("NAMESPACE\tNAME\tSTATUS\tIP\tNODE".to_string());
@@ -491,6 +861,73 @@ fn table(list: &Value, wide: bool) -> String {
         lines.push(String::new());
     }
     align_columns(&lines)
+}
+
+fn event_columns(item: &Value) -> String {
+    let ns = item["metadata"]["namespace"].as_str().unwrap_or("");
+    let ts = item["lastTimestamp"]
+        .as_str()
+        .or_else(|| item["metadata"]["creationTimestamp"].as_str())
+        .unwrap_or("");
+    let age = format_age(ts);
+    let typ = item["type"].as_str().unwrap_or("Normal");
+    let reason = item["reason"].as_str().unwrap_or("");
+    let obj_kind = item["involvedObject"]["kind"].as_str().unwrap_or("");
+    let obj_name = item["involvedObject"]["name"].as_str().unwrap_or("");
+    let obj = if obj_kind.is_empty() {
+        obj_name.to_string()
+    } else {
+        format!("{}/{obj_name}", obj_kind.to_lowercase())
+    };
+    let msg = item["message"].as_str().unwrap_or("");
+    format!("{ns}\t{age}\t{typ}\t{reason}\t{obj}\t{msg}")
+}
+
+fn format_event_row(item: &Value) -> String {
+    event_columns(item).replace('\t', "   ")
+}
+
+fn format_age(rfc3339: &str) -> String {
+    let Some(then) = parse_rfc3339_secs(rfc3339) else {
+        return "<unknown>".to_string();
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(then);
+    let diff = now.saturating_sub(then);
+    if diff < 60 {
+        format!("{diff}s")
+    } else if diff < 3600 {
+        format!("{}m", diff / 60)
+    } else if diff < 86400 {
+        format!("{}h", diff / 3600)
+    } else {
+        format!("{}d", diff / 86400)
+    }
+}
+
+fn parse_rfc3339_secs(s: &str) -> Option<u64> {
+    if s.len() < 19 {
+        return None;
+    }
+    let y: i64 = s.get(0..4)?.parse().ok()?;
+    let mo: i64 = s.get(5..7)?.parse().ok()?;
+    let d: i64 = s.get(8..10)?.parse().ok()?;
+    let h: i64 = s.get(11..13)?.parse().ok()?;
+    let mi: i64 = s.get(14..16)?.parse().ok()?;
+    let se: i64 = s.get(17..19)?.parse().ok()?;
+    let y = if mo <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if mo > 2 { mo - 3 } else { mo + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + d as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe as i64 - 719468;
+    if days < 0 {
+        return None;
+    }
+    Some((days as u64) * 86400 + (h as u64) * 3600 + (mi as u64) * 60 + (se as u64))
 }
 
 fn align_columns(lines: &[String]) -> String {

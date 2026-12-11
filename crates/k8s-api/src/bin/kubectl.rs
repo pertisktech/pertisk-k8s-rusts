@@ -34,6 +34,83 @@ enum Command {
         #[arg(short = 'o', long)]
         output: Option<String>,
     },
+    /// Display CPU and memory usage for nodes or pods.
+    Top {
+        resource: String,
+        #[arg(short = 'n', long, default_value = "default")]
+        namespace: String,
+        #[arg(short = 'A', long = "all-namespaces")]
+        all_namespaces: bool,
+    },
+    /// Scale a Deployment or StatefulSet.
+    Scale {
+        resource: String,
+        name: String,
+        #[arg(short = 'n', long, default_value = "default")]
+        namespace: String,
+        #[arg(long)]
+        replicas: u64,
+    },
+    /// Manage rollout of a workload (restart, status).
+    Rollout {
+        #[command(subcommand)]
+        action: RolloutCommand,
+    },
+    /// Update labels on a resource.
+    Label {
+        resource: String,
+        name: String,
+        #[arg(short = 'n', long, default_value = "default")]
+        namespace: String,
+        #[arg(required = true)]
+        labels: Vec<String>,
+    },
+    /// Update annotations on a resource.
+    Annotate {
+        resource: String,
+        name: String,
+        #[arg(short = 'n', long, default_value = "default")]
+        namespace: String,
+        #[arg(required = true)]
+        annotations: Vec<String>,
+    },
+    /// Create and run a particular image in a pod.
+    Run {
+        name: String,
+        #[arg(long)]
+        image: String,
+        #[arg(short = 'n', long, default_value = "default")]
+        namespace: String,
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    /// Expose a resource as a new Kubernetes Service.
+    Expose {
+        resource: String,
+        name: String,
+        #[arg(short = 'n', long, default_value = "default")]
+        namespace: String,
+        #[arg(long)]
+        port: u16,
+        #[arg(long = "target-port")]
+        target_port: Option<u16>,
+        #[arg(long = "type", default_value = "ClusterIP")]
+        svc_type: String,
+    },
+    /// Mark node as unschedulable.
+    Cordon { node: String },
+    /// Mark node as schedulable.
+    Uncordon { node: String },
+    /// Display cluster control-plane info.
+    ClusterInfo,
+    /// Print supported API resources on the server.
+    ApiResources,
+    /// Print supported API versions on the server.
+    ApiVersions,
+    /// Inspect kubeconfig (view, current-context, get-contexts).
+    Config { action: String },
+    /// Inspect authentication (whoami).
+    Auth { action: String },
     /// Create or replace an object from a YAML file or HTTP/HTTPS URL.
     Apply {
         #[arg(short = 'f', long)]
@@ -92,6 +169,22 @@ enum Command {
         pod: String,
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum RolloutCommand {
+    Restart {
+        resource: String,
+        name: String,
+        #[arg(short = 'n', long, default_value = "default")]
+        namespace: String,
+    },
+    Status {
+        resource: String,
+        name: String,
+        #[arg(short = 'n', long, default_value = "default")]
+        namespace: String,
     },
 }
 
@@ -160,6 +253,83 @@ fn main() {
             }
             k8s_api::get_with_output(&kubeconfig, &resource, namespace, name.as_deref(), output.as_deref())
         }
+        Command::Top {
+            resource,
+            namespace,
+            all_namespaces,
+        } => {
+            let ns = if all_namespaces { None } else { Some(namespace.as_str()) };
+            k8s_api::top(&kubeconfig, &resource, ns)
+        }
+        Command::Scale {
+            resource,
+            name,
+            namespace,
+            replicas,
+        } => k8s_api::scale(&kubeconfig, &resource, &namespace, &name, replicas),
+        Command::Rollout { action } => match action {
+            RolloutCommand::Restart {
+                resource,
+                name,
+                namespace,
+            } => k8s_api::rollout_restart(&kubeconfig, &resource, &namespace, &name),
+            RolloutCommand::Status {
+                resource,
+                name,
+                namespace,
+            } => k8s_api::rollout_status(&kubeconfig, &resource, &namespace, &name),
+        },
+        Command::Label {
+            resource,
+            name,
+            namespace,
+            labels,
+        } => k8s_api::label_or_annotate(&kubeconfig, &resource, &namespace, &name, "labels", &labels),
+        Command::Annotate {
+            resource,
+            name,
+            namespace,
+            annotations,
+        } => k8s_api::label_or_annotate(
+            &kubeconfig,
+            &resource,
+            &namespace,
+            &name,
+            "annotations",
+            &annotations,
+        ),
+        Command::Run {
+            name,
+            image,
+            namespace,
+            port,
+        } => k8s_api::run_pod(&kubeconfig, &namespace, &name, &image, port),
+        Command::Expose {
+            resource,
+            name,
+            namespace,
+            port,
+            target_port,
+            svc_type,
+        } => k8s_api::expose_resource(
+            &kubeconfig,
+            &resource,
+            &namespace,
+            &name,
+            port,
+            target_port,
+            &svc_type,
+        ),
+        Command::Cordon { node } => k8s_api::cordon_node(&kubeconfig, &node, true),
+        Command::Uncordon { node } => k8s_api::cordon_node(&kubeconfig, &node, false),
+        Command::ClusterInfo => k8s_api::cluster_info(&kubeconfig),
+        Command::ApiResources => k8s_api::api_resources(&kubeconfig),
+        Command::ApiVersions => k8s_api::api_versions(&kubeconfig),
+        Command::Config { action } => k8s_api::config_cmd(&kubeconfig, &action),
+        Command::Auth { action } => match action.as_str() {
+            "whoami" => k8s_api::auth_whoami(&kubeconfig),
+            other => Err(k8s_api::ApiError::message(format!("unsupported auth subcommand: {other}"))),
+        },
         Command::Apply { filename } => k8s_api::apply_file(&kubeconfig, &filename),
         Command::Patch {
             resource,

@@ -33,8 +33,10 @@ pub use reconcile::{
     sync_proxy, sync_scheduler, ProxyOptions,
 };
 pub use kubectl::{
-    apply_file, create_configmap, create_namespace, create_secret, delete, delete_file, describe,
-    get, get_with_output, health, patch_resource, watch_get,
+    api_resources, api_versions, apply_file, auth_whoami, cluster_info, config_cmd, cordon_node,
+    create_configmap, create_namespace, create_secret, delete, delete_file, describe,
+    expose_resource, get, get_with_output, health, label_or_annotate, patch_resource,
+    rollout_restart, rollout_status, run_pod, scale, top, watch_get,
 };
 pub use server::{
     config_from_root, kubelet_server_config, spawn_background, spawn_background_with_tcp, ExecRole,

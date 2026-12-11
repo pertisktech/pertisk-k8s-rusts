@@ -28,10 +28,11 @@ fn bootstrap_objects() -> Vec<(String, Value)> {
     objects.extend(bootstrap_role(
         "system:kube-controller-manager",
         json!([
-            {"apiGroups": ["apps"], "resources": ["deployments", "daemonsets"], "verbs": ["get", "list", "watch"]},
+            {"apiGroups": ["apps"], "resources": ["deployments", "daemonsets", "statefulsets"], "verbs": ["get", "list", "watch", "update"]},
+            {"apiGroups": ["batch"], "resources": ["jobs", "cronjobs"], "verbs": ["get", "list", "watch", "update"]},
             {"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "list", "watch", "create", "update"]},
             {"apiGroups": [""], "resources": ["services", "nodes"], "verbs": ["get", "list", "watch"]},
-            {"apiGroups": [""], "resources": ["endpoints"], "verbs": ["get", "create", "update"]},
+            {"apiGroups": [""], "resources": ["endpoints", "events"], "verbs": ["get", "create", "update"]},
         ]),
     ));
     objects.extend(bootstrap_role(
@@ -39,6 +40,7 @@ fn bootstrap_objects() -> Vec<(String, Value)> {
         json!([
             {"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "list", "watch", "update"]},
             {"apiGroups": [""], "resources": ["nodes"], "verbs": ["get", "list", "watch"]},
+            {"apiGroups": [""], "resources": ["events"], "verbs": ["create", "update"]},
         ]),
     ));
     objects
@@ -161,6 +163,7 @@ fn node_builtin(store: &Store, node: &str, attrs: &Attrs, path: &str, body: &[u8
         ("", "secrets" | "configmaps", "get") => {
             node_uses(store, node, &attrs.namespace, &attrs.resource, &attrs.name)
         }
+        ("", "events", "create" | "update" | "patch") => true,
         _ => false,
     }
 }
