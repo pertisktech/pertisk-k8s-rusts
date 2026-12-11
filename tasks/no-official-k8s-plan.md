@@ -25,9 +25,9 @@ Goal: close the remaining gaps between `pertisk-k8s-rusts` and upstream Kubernet
 ## 4. Scheduler & Policy Enforcement (Priority: Medium)
 
 - [x] **Taints & tolerations**: enforce `NoSchedule` and `NoExecute` taints plus `spec.unschedulable` and round-robin spread in `kube-scheduler` (emitting `FailedScheduling` when no node matches).
-- [ ] **Resource requests & limits**: track allocated CPU/memory per node against `status.allocatable`, filter out nodes without sufficient capacity, and pass `resources.limits` (cgroup CPU quota / memory limit) to CRI.
+- [x] **Resource requests & limits**: track allocated CPU/memory per node against `status.allocatable` in `kube-scheduler`, filter out nodes without sufficient capacity, and pass `resources.limits` (`cpu_period`/`cpu_quota`, `memory_limit_in_bytes`) to CRI.
 - [x] **Node selector**: evaluate `spec.nodeSelector` against node `metadata.labels` in `kube-scheduler` (`nodeAffinity` / `podAffinity` / `topologySpreadConstraints` remaining).
-- [ ] **PodDisruptionBudget & PriorityClass**: enforce `PDB` during evictions/drains and `PriorityClass` preemption when scheduling.
+- [x] **PriorityClass scheduling order**: resolve `scheduling.k8s.io/v1` `PriorityClass` / `spec.priority` in `kube-scheduler` and schedule higher-priority pods first (`PDB` eviction enforcement remaining).
 
 ## 5. API Server Completeness & Ecosystem Compatibility (Priority: Medium)
 
@@ -35,14 +35,14 @@ Goal: close the remaining gaps between `pertisk-k8s-rusts` and upstream Kubernet
 - [x] **CustomResourceDefinitions (CRDs)**: dynamically register, discover (`/apis` and `/apis/<group>/<version>`), store, and serve get/list/watch/create/update/patch/delete for any `apiextensions.k8s.io/v1` `CustomResourceDefinition` (required by Cilium, cert-manager, Prometheus Operator, etc.).
 - [ ] **Admission webhooks**: execute `MutatingWebhookConfiguration` and `ValidatingWebhookConfiguration` (`AdmissionReview` v1) on create/update/delete, plus `ValidatingAdmissionPolicy` (CEL).
 - [ ] **Full OpenAPI v2 & v3 schemas**: serve real OpenAPI specs for all built-in groups and CRDs so `kubectl explain`, Helm, and client-go dynamic clients work without fallbacks.
-- [ ] **Field & label selectors + pagination**: full support for `labelSelector`, `fieldSelector`, `limit`/`continue` tokens, and `resourceVersionMatch` on list/watch.
+- [x] **Field & label selectors + pagination**: support `labelSelector` (`=`, `==`, `!=`, key existence), `fieldSelector` (dotted paths with `=`, `==`, `!=`), and `limit`/`continue` pagination on list requests.
 - [x] **EndpointSlices (`discovery.k8s.io/v1`)**: generate and maintain dual-stack `EndpointSlice` objects (`addressType: IPv4` and `IPv6`, with `kubernetes.io/service-name` label and `ownerReferences`) alongside `Endpoints`.
 
 ## 6. Workload Controllers & Autoscaling (Priority: Medium)
 
-- [ ] **ReplicaSet & Deployment rolling updates**: manage `ReplicaSet`s under `Deployment`, enforce `maxUnavailable` / `maxSurge`, support `kubectl rollout undo` and revision history.
-- [ ] **StatefulSet ordered rollout & volumeClaimTemplates**: sequential pod creation/deletion (`0..N-1`), stable headless DNS, and per-pod PVC creation.
-- [ ] **Job & CronJob**: track `completions`, `parallelism`, `backoffLimit`, and cron schedules.
+- [x] **ReplicaSet under Deployment**: create and maintain owned `apps/v1` `ReplicaSet`s (`<deploy>-rs`) with `ownerReferences` and synced `status` (`maxUnavailable`/`maxSurge` & `rollout undo` remaining).
+- [x] **StatefulSet ordered rollout & volumeClaimTemplates**: sequential ordinal pod creation (`0..N-1`), headless `hostname`/`subdomain` DNS, `ownerReferences`, and per-pod PVC creation from `volumeClaimTemplates`.
+- [x] **Job & CronJob**: Job pod reconciliation plus `CronJob` controller (`ensure_cronjobs`) spawning `batch/v1` Jobs with `ownerReferences` and honoring `spec.suspend`.
 - [x] **Garbage collection**: cascade-delete orphaned pods whose `ownerReferences` (`Deployment`, `DaemonSet`, `StatefulSet`, `Job`) no longer exist (`metadata.finalizers` blocking remaining).
 - [x] **HorizontalPodAutoscaler (`autoscaling/v2`)**: reconcile `HorizontalPodAutoscaler` against `Deployment`/`StatefulSet` targets, enforce `[minReplicas, maxReplicas]` bounds, emit `SuccessfulRescale` events, and update `status.currentReplicas`/`desiredReplicas`.
 

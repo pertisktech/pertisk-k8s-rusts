@@ -553,6 +553,7 @@ pub fn container_config_with_mounts(cname: &str, image: &str, pod: &Value, mount
                 .collect()
         })
         .unwrap_or_default();
+    let linux = build_linux_resources(first);
     json!({
         "metadata": {"name": cname, "attempt": 1},
         "image": {"image": image},
@@ -561,8 +562,64 @@ pub fn container_config_with_mounts(cname: &str, image: &str, pod: &Value, mount
         "envs": envs,
         "mounts": mounts,
         "log_path": "0.log",
-        "linux": {}
+        "linux": linux
     })
+}
+
+fn build_linux_resources(container: Option<&Value>) -> Value {
+    let Some(limits) = container.and_then(|c| c["resources"]["limits"].as_object()) else {
+        return json!({});
+    };
+    let mut res = serde_json::Map::new();
+    if let Some(cpu) = limits.get("cpu").and_then(|v| v.as_str()) {
+        if let Some(milli) = parse_cpu_milli(cpu) {
+            let period: u64 = 100_000;
+            let quota = ((milli * period) / 1000).max(1000);
+            res.insert("cpu_period".into(), json!(period));
+            res.insert("cpu_quota".into(), json!(quota));
+        }
+    }
+    if let Some(mem) = limits.get("memory").and_then(|v| v.as_str()) {
+        if let Some(bytes) = parse_mem_bytes(mem) {
+            res.insert("memory_limit_in_bytes".into(), json!(bytes));
+        }
+    }
+    if res.is_empty() {
+        json!({})
+    } else {
+        json!({"resources": res})
+    }
+}
+
+pub(crate) fn parse_cpu_milli(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if let Some(m) = s.strip_suffix('m') {
+        m.parse::<u64>().ok()
+    } else if let Ok(f) = s.parse::<f64>() {
+        Some((f * 1000.0) as u64)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn parse_mem_bytes(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    let (num, mult) = if let Some(n) = s.strip_suffix("Ki") {
+        (n, 1024u64)
+    } else if let Some(n) = s.strip_suffix("Mi") {
+        (n, 1024 * 1024)
+    } else if let Some(n) = s.strip_suffix("Gi") {
+        (n, 1024 * 1024 * 1024)
+    } else if let Some(n) = s.strip_suffix('K') {
+        (n, 1000)
+    } else if let Some(n) = s.strip_suffix('M') {
+        (n, 1_000_000)
+    } else if let Some(n) = s.strip_suffix('G') {
+        (n, 1_000_000_000)
+    } else {
+        (s, 1)
+    };
+    num.parse::<u64>().ok().map(|v| v.saturating_mul(mult))
 }
 
 fn write_json(path: &Path, value: &Value) -> std::io::Result<()> {

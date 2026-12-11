@@ -233,7 +233,10 @@ impl Store {
             Target::MetricsNodes(name) => self.metrics_nodes(name.as_deref()),
             Target::MetricsPods(ns, name) => self.metrics_pods(&ns, name.as_deref()),
             Target::NodeStatsSummary(name) => self.node_stats_summary(&name),
-            Target::List(resource, namespace) => self.collection(method, resource, &namespace, body),
+            Target::List(resource, namespace) => {
+                let query = path.split_once('?').map(|(_, q)| q).unwrap_or("");
+                self.collection(method, resource, &namespace, query, body)
+            }
             Target::One(resource, namespace, name) => {
                 self.object(method, resource, &namespace, &name, body)
             }
@@ -440,10 +443,20 @@ impl Store {
         )
     }
 
-    fn collection(&self, method: &str, resource: Resource, namespace: &str, body: &[u8]) -> (u16, Vec<u8>) {
+    fn collection(
+        &self,
+        method: &str,
+        resource: Resource,
+        namespace: &str,
+        query: &str,
+        body: &[u8],
+    ) -> (u16, Vec<u8>) {
         match method {
             "GET" => match self.list(resource, namespace) {
-                Ok(list) => json_response(200, &list),
+                Ok(mut list) => {
+                    apply_list_query(&mut list, query);
+                    json_response(200, &list)
+                }
                 Err(err) => etcd_status(err),
             },
             "POST" => self.insert(resource, namespace, None, body, true),
@@ -1317,6 +1330,134 @@ fn without_version(value: &Value) -> Value {
         meta.remove("resourceVersion");
     }
     copy
+}
+
+fn apply_list_query(list: &mut Value, query: &str) {
+    if query.is_empty() {
+        return;
+    }
+    let mut label_sel = None;
+    let mut field_sel = None;
+    let mut limit: Option<usize> = None;
+    let mut cont: usize = 0;
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else { continue };
+        let val = percent_decode(v);
+        match k {
+            "labelSelector" if !val.is_empty() => label_sel = Some(val),
+            "fieldSelector" if !val.is_empty() => field_sel = Some(val),
+            "limit" => limit = val.parse::<usize>().ok(),
+            "continue" => cont = val.parse::<usize>().unwrap_or(0),
+            _ => {}
+        }
+    }
+    let Some(items) = list["items"].as_array().cloned() else {
+        return;
+    };
+    let mut filtered: Vec<Value> = items
+        .into_iter()
+        .filter(|item| {
+            let ok_label = label_sel
+                .as_deref()
+                .map(|s| matches_label_selector(item, s))
+                .unwrap_or(true);
+            let ok_field = field_sel
+                .as_deref()
+                .map(|s| matches_field_selector(item, s))
+                .unwrap_or(true);
+            ok_label && ok_field
+        })
+        .collect();
+    let total = filtered.len();
+    if cont > 0 {
+        filtered = filtered.into_iter().skip(cont).collect();
+    }
+    if let Some(lim) = limit {
+        if lim > 0 && filtered.len() > lim {
+            filtered.truncate(lim);
+            let next = cont + lim;
+            if next < total {
+                list["metadata"]["continue"] = json!(next.to_string());
+            }
+        }
+    }
+    list["items"] = json!(filtered);
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(b) = u8::from_str_radix(hex, 16) {
+                    out.push(b);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn matches_label_selector(item: &Value, selector: &str) -> bool {
+    let labels = item["metadata"]["labels"].as_object();
+    for part in selector.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = part.split_once("!=") {
+            if labels.and_then(|l| l.get(k.trim())).and_then(|x| x.as_str()) == Some(v.trim()) {
+                return false;
+            }
+        } else if let Some((k, v)) = part.split_once("==").or_else(|| part.split_once('=')) {
+            if labels.and_then(|l| l.get(k.trim())).and_then(|x| x.as_str()) != Some(v.trim()) {
+                return false;
+            }
+        } else if let Some(k) = part.strip_prefix('!') {
+            if labels.and_then(|l| l.get(k.trim())).is_some() {
+                return false;
+            }
+        } else if labels.and_then(|l| l.get(part)).is_none() {
+            return false;
+        }
+    }
+    true
+}
+
+fn matches_field_selector(item: &Value, selector: &str) -> bool {
+    for part in selector.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (neg, k, v) = if let Some((k, v)) = part.split_once("!=") {
+            (true, k.trim(), v.trim())
+        } else if let Some((k, v)) = part.split_once("==").or_else(|| part.split_once('=')) {
+            (false, k.trim(), v.trim())
+        } else {
+            continue;
+        };
+        let mut cur = item;
+        for seg in k.split('.') {
+            cur = &cur[seg];
+        }
+        let actual = cur.as_str().unwrap_or("");
+        let eq = actual == v;
+        if neg && eq || !neg && !eq {
+            return false;
+        }
+    }
+    true
 }
 
 fn json_response(code: u16, value: &Value) -> (u16, Vec<u8>) {

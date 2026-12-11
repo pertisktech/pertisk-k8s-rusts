@@ -82,8 +82,9 @@ pub fn sync_controllers(client: &Client) -> Result<String, ApiError> {
     let bound_pvcs = ensure_pvc_bindings(client).unwrap_or(0);
     let gc_pods = ensure_garbage_collection(client, &deployments, &daemonsets, &statefulsets, &jobs).unwrap_or(0);
     let hpas = ensure_hpas(client).unwrap_or(0);
+    let cronjobs = ensure_cronjobs(client).unwrap_or(0);
     Ok(format!(
-        "controllers: {deployment_pods} deployment pods, {daemonset_pods} daemonset pods, {statefulset_pods} statefulset pods, {job_pods} job pods, {endpoints} endpoints, {bound_pvcs} pvcs bound, {gc_pods} gc pods, {hpas} hpas"
+        "controllers: {deployment_pods} deployment pods, {daemonset_pods} daemonset pods, {statefulset_pods} statefulset pods, {job_pods} job pods, {endpoints} endpoints, {bound_pvcs} pvcs bound, {gc_pods} gc pods, {hpas} hpas, {cronjobs} cronjobs"
     ))
 }
 
@@ -107,18 +108,59 @@ pub fn sync_scheduler(client: &Client) -> Result<String, ApiError> {
         return Ok("scheduler bound 0 pods".into());
     }
     let pods = list_items(client, "/api/v1/pods")?;
+    let priority_classes = list_items(client, "/apis/scheduling.k8s.io/v1/priorityclasses")
+        .unwrap_or_default();
+    let pc_value = |pod: &Value| -> i64 {
+        if let Some(p) = pod["spec"]["priority"].as_i64() {
+            return p;
+        }
+        if let Some(pc_name) = pod["spec"]["priorityClassName"].as_str() {
+            if let Some(pc) = priority_classes
+                .iter()
+                .find(|pc| pc["metadata"]["name"].as_str() == Some(pc_name))
+            {
+                return pc["value"].as_i64().unwrap_or(0);
+            }
+        }
+        0
+    };
+    let mut node_used_cpu: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    let mut node_used_mem: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    for pod in &pods {
+        if let Some(n) = pod["spec"]["nodeName"].as_str().filter(|s| !s.is_empty()) {
+            let (c, m) = pod_requests(pod);
+            *node_used_cpu.entry(n.to_string()).or_default() += c;
+            *node_used_mem.entry(n.to_string()).or_default() += m;
+        }
+    }
+    let mut pending_pods: Vec<Value> = pods
+        .into_iter()
+        .filter(|p| p["spec"]["nodeName"].as_str().unwrap_or("").is_empty())
+        .collect();
+    pending_pods.sort_by(|a, b| pc_value(b).cmp(&pc_value(a)));
     let mut bound = Vec::new();
     let mut rr = 0usize;
-    for mut pod in pods {
-        if !pod["spec"]["nodeName"].as_str().unwrap_or("").is_empty() {
-            continue;
-        }
+    for mut pod in pending_pods {
         let name = pod["metadata"]["name"].as_str().unwrap_or("").to_string();
         let ns = pod["metadata"]["namespace"].as_str().unwrap_or("default").to_string();
+        let (req_cpu, req_mem) = pod_requests(&pod);
         let eligible: Vec<&str> = ready
             .iter()
             .filter(|n| {
-                node_matches_selector(n, &pod["spec"]["nodeSelector"])
+                let nname = n["metadata"]["name"].as_str().unwrap_or("");
+                let alloc_cpu = n["status"]["allocatable"]["cpu"]
+                    .as_str()
+                    .and_then(crate::cri::parse_cpu_milli)
+                    .unwrap_or(u64::MAX);
+                let alloc_mem = n["status"]["allocatable"]["memory"]
+                    .as_str()
+                    .and_then(crate::cri::parse_mem_bytes)
+                    .unwrap_or(u64::MAX);
+                let used_cpu = node_used_cpu.get(nname).copied().unwrap_or(0);
+                let used_mem = node_used_mem.get(nname).copied().unwrap_or(0);
+                used_cpu.saturating_add(req_cpu) <= alloc_cpu
+                    && used_mem.saturating_add(req_mem) <= alloc_mem
+                    && node_matches_selector(n, &pod["spec"]["nodeSelector"])
                     && pod_tolerates_taints(&pod["spec"]["tolerations"], &n["spec"]["taints"])
             })
             .filter_map(|n| n["metadata"]["name"].as_str())
@@ -130,12 +172,14 @@ pub fn sync_scheduler(client: &Client) -> Result<String, ApiError> {
                 "Pod",
                 &name,
                 "FailedScheduling",
-                "0 nodes available: tainted or nodeSelector mismatch",
+                "0 nodes available: insufficient cpu/memory, tainted, or nodeSelector mismatch",
                 "default-scheduler",
             );
             continue;
         };
         rr += 1;
+        *node_used_cpu.entry(node.to_string()).or_default() += req_cpu;
+        *node_used_mem.entry(node.to_string()).or_default() += req_mem;
         pod["spec"]["nodeName"] = json!(node);
         if pod["status"]["phase"].as_str().unwrap_or("").is_empty() {
             pod["status"]["phase"] = json!("Pending");
@@ -158,6 +202,22 @@ pub fn sync_scheduler(client: &Client) -> Result<String, ApiError> {
     } else {
         Ok(format!("scheduler bound {}", bound.join(", ")))
     }
+}
+
+fn pod_requests(pod: &Value) -> (u64, u64) {
+    let mut cpu = 0u64;
+    let mut mem = 0u64;
+    if let Some(containers) = pod["spec"]["containers"].as_array() {
+        for c in containers {
+            if let Some(s) = c["resources"]["requests"]["cpu"].as_str() {
+                cpu = cpu.saturating_add(crate::cri::parse_cpu_milli(s).unwrap_or(0));
+            }
+            if let Some(s) = c["resources"]["requests"]["memory"].as_str() {
+                mem = mem.saturating_add(crate::cri::parse_mem_bytes(s).unwrap_or(0));
+            }
+        }
+    }
+    (cpu, mem)
 }
 
 fn node_matches_selector(node: &Value, selector: &Value) -> bool {
@@ -483,9 +543,40 @@ fn ensure_deployment_pods(client: &Client, deployment: &Value) -> Result<usize, 
     });
     if deployment["status"] != desired_status {
         let mut updated = deployment.clone();
-        updated["status"] = desired_status;
+        updated["status"] = desired_status.clone();
         let deploy_path = format!("/apis/apps/v1/namespaces/{namespace}/deployments/{name}");
         let _ = client.put_json(&deploy_path, &updated);
+    }
+    let rs_name = format!("{name}-rs");
+    let rs_path = format!("/apis/apps/v1/namespaces/{namespace}/replicasets/{rs_name}");
+    let rs_status = json!({
+        "replicas": replicas,
+        "readyReplicas": ready,
+        "availableReplicas": ready
+    });
+    let rs_changed = client
+        .get_json(&rs_path)
+        .map(|existing| existing["status"] != rs_status || existing["spec"]["replicas"] != json!(replicas))
+        .unwrap_or(true);
+    if rs_changed {
+        let owner = owner_ref(deployment, "apps/v1", "Deployment");
+        let rs = json!({
+            "apiVersion": "apps/v1",
+            "kind": "ReplicaSet",
+            "metadata": {
+                "name": rs_name,
+                "namespace": namespace,
+                "labels": labels,
+                "ownerReferences": [owner]
+            },
+            "spec": {
+                "replicas": replicas,
+                "selector": deployment["spec"]["selector"].clone(),
+                "template": deployment["spec"]["template"].clone()
+            },
+            "status": rs_status
+        });
+        let _ = client.put_json(&rs_path, &rs);
     }
     Ok(created)
 }
@@ -494,18 +585,56 @@ fn ensure_statefulset_pods(client: &Client, sts: &Value) -> Result<usize, ApiErr
     let replicas = sts["spec"]["replicas"].as_u64().unwrap_or(1);
     let namespace = namespace_of(sts);
     let name = sts["metadata"]["name"].as_str().unwrap_or("sts");
+    let service_name = sts["spec"]["serviceName"].as_str().unwrap_or(name);
     let labels = template_labels(sts, name);
     let containers = sts["spec"]["template"]["spec"]["containers"].clone();
+    let vcts = sts["spec"]["volumeClaimTemplates"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let owner = owner_ref(sts, "apps/v1", "StatefulSet");
     let mut created = 0usize;
     let mut ready = 0u64;
     for index in 0..replicas {
         let pod_name = format!("{name}-{index}");
+        // Create per-pod PVCs from volumeClaimTemplates.
+        let mut volumes = sts["spec"]["template"]["spec"]["volumes"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        for vct in &vcts {
+            let vct_name = vct["metadata"]["name"].as_str().unwrap_or("data");
+            let pvc_name = format!("{vct_name}-{pod_name}");
+            let pvc_path = format!("/api/v1/namespaces/{namespace}/persistentvolumeclaims/{pvc_name}");
+            if client.get_json(&pvc_path).is_err() {
+                let pvc = json!({
+                    "apiVersion": "v1",
+                    "kind": "PersistentVolumeClaim",
+                    "metadata": {
+                        "name": pvc_name,
+                        "namespace": namespace,
+                        "labels": labels,
+                        "ownerReferences": [owner]
+                    },
+                    "spec": vct["spec"].clone(),
+                    "status": {"phase": "Pending"}
+                });
+                let _ = client.put_json(&pvc_path, &pvc);
+            }
+            volumes.push(json!({
+                "name": vct_name,
+                "persistentVolumeClaim": {"claimName": pvc_name}
+            }));
+        }
+
         let path = format!("/api/v1/namespaces/{namespace}/pods/{pod_name}");
         if let Ok(existing) = client.get_json(&path) {
             if existing["status"]["phase"].as_str() == Some("Running") {
                 ready += 1;
+                continue;
             }
-            continue;
+            // Ordered rollout: wait until this ordinal is Running before creating higher ordinals.
+            break;
         }
         let pod = json!({
             "apiVersion": "v1",
@@ -513,9 +642,15 @@ fn ensure_statefulset_pods(client: &Client, sts: &Value) -> Result<usize, ApiErr
             "metadata": {
                 "name": pod_name,
                 "namespace": namespace,
-                "labels": labels
+                "labels": labels,
+                "ownerReferences": [owner]
             },
-            "spec": {"containers": containers},
+            "spec": {
+                "hostname": pod_name,
+                "subdomain": service_name,
+                "containers": containers,
+                "volumes": volumes
+            },
             "status": {"phase": "Pending"}
         });
         client.put_json(&path, &pod)?;
@@ -529,6 +664,8 @@ fn ensure_statefulset_pods(client: &Client, sts: &Value) -> Result<usize, ApiErr
             "statefulset-controller",
         );
         created += 1;
+        // Ordered rollout: create one ordinal per pass until Running.
+        break;
     }
     let desired_status = json!({
         "replicas": replicas,
@@ -981,6 +1118,50 @@ fn ensure_hpas(client: &Client) -> Result<usize, ApiError> {
         }
     }
     Ok(updated)
+}
+
+fn ensure_cronjobs(client: &Client) -> Result<usize, ApiError> {
+    let cronjobs = list_items(client, "/apis/batch/v1/cronjobs")?;
+    let minute = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() / 60)
+        .unwrap_or(0);
+    let mut spawned = 0usize;
+    for cj in cronjobs {
+        if cj["spec"]["suspend"].as_bool().unwrap_or(false) {
+            continue;
+        }
+        let ns = cj["metadata"]["namespace"].as_str().unwrap_or("default");
+        let name = cj["metadata"]["name"].as_str().unwrap_or("cronjob");
+        let job_name = format!("{name}-{minute}");
+        let job_path = format!("/apis/batch/v1/namespaces/{ns}/jobs/{job_name}");
+        if client.get_json(&job_path).is_ok() {
+            continue;
+        }
+        let owner = owner_ref(&cj, "batch/v1", "CronJob");
+        let job = json!({
+            "apiVersion": "batch/v1",
+            "kind": "Job",
+            "metadata": {
+                "name": job_name,
+                "namespace": ns,
+                "ownerReferences": [owner]
+            },
+            "spec": cj["spec"]["jobTemplate"]["spec"].clone()
+        });
+        let _ = client.put_json(&job_path, &job);
+        emit_event(
+            client,
+            ns,
+            "CronJob",
+            name,
+            "SuccessfulCreate",
+            &format!("Created job {job_name}"),
+            "cronjob-controller",
+        );
+        spawned += 1;
+    }
+    Ok(spawned)
 }
 
 /// Acquire or renew a `coordination.k8s.io/v1` Lease for HA leader election.
