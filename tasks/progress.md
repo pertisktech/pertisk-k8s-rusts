@@ -1,6 +1,6 @@
 # Progress
 
-Updated 2026-12-10. Status is against [plan.md](plan.md).
+Updated 2026-12-11. Status is against [plan.md](plan.md).
 
 `kubernetes/` is now a live single-node cluster on this machine. `kube-apiserver` is listening on `127.0.0.1:6443` and `kubelet` is syncing. The directory is gitignored because it holds private keys. `kubectl logs -n default echo` returned `from-pod`.
 

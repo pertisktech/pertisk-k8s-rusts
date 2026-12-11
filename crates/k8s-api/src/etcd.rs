@@ -311,6 +311,16 @@ async fn grpc_call(
     if parts.status != http::StatusCode::OK {
         return Err((Some(send), format!("etcd HTTP {}", parts.status)));
     }
+    if let Some(status) = parts.headers.get("grpc-status") {
+        if status != "0" {
+            let message = parts
+                .headers
+                .get("grpc-message")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("");
+            return Err((Some(send), format!("etcd grpc status {}: {message}", status.to_str().unwrap_or("?"))));
+        }
+    }
     let mut raw = Vec::new();
     while let Some(chunk) = body.data().await {
         let chunk = match chunk {
@@ -377,15 +387,17 @@ async fn serve_rpc(
             return Err("etcd request is too large".into());
         }
     }
-    let message = grpc_message(&raw).unwrap_or_default();
-    let response = {
-        let mut db = db.lock().await;
-        match path.as_str() {
-            "/etcdserverpb.KV/Put" => db.put(&message),
-            "/etcdserverpb.KV/Range" => db.range(&message),
-            "/etcdserverpb.KV/DeleteRange" => db.delete(&message),
-            _ => Err(format!("unknown etcd method {path}")),
+    let response = match grpc_message(&raw) {
+        Ok(message) => {
+            let mut db = db.lock().await;
+            match path.as_str() {
+                "/etcdserverpb.KV/Put" => db.put(&message),
+                "/etcdserverpb.KV/Range" => db.range(&message),
+                "/etcdserverpb.KV/DeleteRange" => db.delete(&message),
+                _ => Err(format!("unknown etcd method {path}")),
+            }
         }
+        Err(err) => Err(err),
     };
     let payload = match response {
         Ok(payload) => payload,
@@ -733,9 +745,15 @@ fn grpc_status_response(err: &str) -> http::Response<()> {
         .unwrap_or_else(|_| grpc_ok_response())
 }
 
+static EPHEMERAL_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub(crate) fn ephemeral() -> Result<(Server, Client), ApiError> {
+    // The counter keeps two stores started in the same clock tick apart. The
+    // clock can be coarser than a microsecond, and a shared directory would
+    // let one store delete the other's data.
+    let count = EPHEMERAL_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "k8s-etcd-{}-{}",
+        "k8s-etcd-{}-{}-{count}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
