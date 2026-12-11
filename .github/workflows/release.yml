@@ -1,6 +1,9 @@
 # Tag-only release. One self-hosted Linux runner builds both amd64 and arm64.
 # The matching arch is cargo build; the other arch is cargo zigbuild
-# (scripts/release-build.sh). Assets: pertisk-k8s-rusts-<tag>-linux-<arch>.tar.gz and .sha256.
+# (scripts/release-build.sh).
+# Assets: <bin>-<tag>-linux-<arch> and .sha256 for each Kubernetes binary
+# (kubectl, kubeadm, kubelet, kube-apiserver, kube-controller-manager,
+# kube-scheduler, kube-proxy).
 
 name: release
 
@@ -40,16 +43,19 @@ jobs:
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
-          asset="pertisk-k8s-rusts-${tag}-linux-${{ matrix.arch }}.tar.gz"
-          tar -czf "${asset}" -C "${{ runner.temp }}/k8s-bin" .
-          sha256sum "${asset}" | awk '{print $1}' > "${asset}.sha256"
-          echo "ASSET=${asset}" >> "$GITHUB_ENV"
+          arch="${{ matrix.arch }}"
+          mkdir -p out
+          for bin in kubectl kubeadm kubelet kube-apiserver kube-controller-manager kube-scheduler kube-proxy; do
+            asset="out/${bin}-${tag}-linux-${arch}"
+            cp "${{ runner.temp }}/k8s-bin/${bin}" "${asset}"
+            chmod 755 "${asset}"
+            sha256sum "${asset}" | awk '{print $1}' > "${asset}.sha256"
+          done
+          ls -lh out/
       - uses: actions/upload-artifact@v4
         with:
           name: k8s-linux-${{ matrix.arch }}
-          path: |
-            ${{ env.ASSET }}
-            ${{ env.ASSET }}.sha256
+          path: out/*
 
   publish:
     needs: build
@@ -60,13 +66,15 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Require both architectures
+      - name: Require all binaries for both architectures
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
           for arch in amd64 arm64; do
-            test -f "dist/pertisk-k8s-rusts-${tag}-linux-${arch}.tar.gz"
-            test -f "dist/pertisk-k8s-rusts-${tag}-linux-${arch}.tar.gz.sha256"
+            for bin in kubectl kubeadm kubelet kube-apiserver kube-controller-manager kube-scheduler kube-proxy; do
+              test -f "dist/${bin}-${tag}-linux-${arch}"
+              test -f "dist/${bin}-${tag}-linux-${arch}.sha256"
+            done
           done
           find dist -type f | sort
       - name: Create GitHub release
