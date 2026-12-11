@@ -454,6 +454,7 @@ impl Store {
         match method {
             "GET" => match self.list(resource, namespace) {
                 Ok(mut list) => {
+                    normalize_quantities(&mut list);
                     apply_list_query(&mut list, query);
                     json_response(200, &list)
                 }
@@ -474,7 +475,10 @@ impl Store {
     ) -> (u16, Vec<u8>) {
         match method {
             "GET" => match self.get(resource, namespace, name) {
-                Ok(Some(object)) => json_response(200, &object),
+                Ok(Some(mut object)) => {
+                    normalize_quantities(&mut object);
+                    json_response(200, &object)
+                }
                 Ok(None) => status(404, format!("{} {name} not found", resource.kind)),
                 Err(err) => etcd_status(err),
             },
@@ -1350,6 +1354,7 @@ fn storage_key(resource: Resource, namespace: &str, name: &str) -> String {
 }
 
 fn stamp(mut object: Value, revision: u64) -> Value {
+    normalize_quantities(&mut object);
     if object["kind"] == "Namespace" {
         if !object["status"].is_object() {
             object["status"] = json!({});
@@ -1664,6 +1669,37 @@ pub(crate) fn openapi_v3_group(subpath: &str) -> Option<Value> {
         "paths": {},
         "components": {"schemas": schemas}
     }))
+}
+
+fn normalize_quantities(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            if let Some(res) = map.get_mut("resources").and_then(|v| v.as_object_mut()) {
+                for key in ["limits", "requests"] {
+                    if let Some(qmap) = res.get_mut(key).and_then(|v| v.as_object_mut()) {
+                        for (_, qval) in qmap.iter_mut() {
+                            if let Some(n) = qval.as_i64() {
+                                *qval = json!(n.to_string());
+                            } else if let Some(n) = qval.as_u64() {
+                                *qval = json!(n.to_string());
+                            } else if let Some(f) = qval.as_f64() {
+                                *qval = json!(f.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            for (_, v) in map.iter_mut() {
+                normalize_quantities(v);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                normalize_quantities(item);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn json_response(code: u16, value: &Value) -> (u16, Vec<u8>) {
