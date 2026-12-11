@@ -823,26 +823,33 @@ fn table(list: &Value, wide: bool) -> String {
         }
     } else if kind == "PodList" {
         if wide {
-            lines.push("NAMESPACE\tNAME\tSTATUS\tIP\tNODE".to_string());
+            lines.push("NAMESPACE\tNAME\tSTATUS\tAGE\tIP\tNODE".to_string());
         } else {
-            lines.push("NAMESPACE\tNAME\tSTATUS\tNODE".to_string());
+            lines.push("NAMESPACE\tNAME\tSTATUS\tAGE\tNODE".to_string());
         }
         for item in items {
+            let age = format_age(
+                item["metadata"]["creationTimestamp"]
+                    .as_str()
+                    .unwrap_or(""),
+            );
             if wide {
                 lines.push(format!(
-                    "{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}",
                     item["metadata"]["namespace"].as_str().unwrap_or(""),
                     item["metadata"]["name"].as_str().unwrap_or(""),
                     item["status"]["phase"].as_str().unwrap_or("Pending"),
+                    age,
                     item["status"]["podIP"].as_str().unwrap_or("<none>"),
                     item["spec"]["nodeName"].as_str().unwrap_or("<none>")
                 ));
             } else {
                 lines.push(format!(
-                    "{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}",
                     item["metadata"]["namespace"].as_str().unwrap_or(""),
                     item["metadata"]["name"].as_str().unwrap_or(""),
                     item["status"]["phase"].as_str().unwrap_or("Pending"),
+                    age,
                     item["spec"]["nodeName"].as_str().unwrap_or("<none>")
                 ));
             }

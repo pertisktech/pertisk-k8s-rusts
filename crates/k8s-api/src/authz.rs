@@ -30,7 +30,7 @@ fn bootstrap_objects() -> Vec<(String, Value)> {
         json!([
             {"apiGroups": ["apps"], "resources": ["deployments", "daemonsets", "statefulsets"], "verbs": ["get", "list", "watch", "update"]},
             {"apiGroups": ["batch"], "resources": ["jobs", "cronjobs"], "verbs": ["get", "list", "watch", "update"]},
-            {"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "list", "watch", "create", "update"]},
+            {"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "list", "watch", "create", "update", "delete"]},
             {"apiGroups": [""], "resources": ["services", "nodes"], "verbs": ["get", "list", "watch"]},
             {"apiGroups": [""], "resources": ["endpoints", "events"], "verbs": ["get", "create", "update"]},
         ]),

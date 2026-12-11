@@ -176,13 +176,13 @@ enum Command {
 enum RolloutCommand {
     Restart {
         resource: String,
-        name: String,
+        name: Option<String>,
         #[arg(short = 'n', long, default_value = "default")]
         namespace: String,
     },
     Status {
         resource: String,
-        name: String,
+        name: Option<String>,
         #[arg(short = 'n', long, default_value = "default")]
         namespace: String,
     },
@@ -272,12 +272,28 @@ fn main() {
                 resource,
                 name,
                 namespace,
-            } => k8s_api::rollout_restart(&kubeconfig, &resource, &namespace, &name),
+            } => match name.or_else(|| resource.split_once('/').map(|(_, n)| n.to_string())) {
+                Some(nm) => {
+                    let res = resource.split('/').next().unwrap_or(&resource);
+                    k8s_api::rollout_restart(&kubeconfig, res, &namespace, &nm)
+                }
+                None => Err(k8s_api::ApiError::message(
+                    "expected <resource>/<name> or <resource> <name>",
+                )),
+            },
             RolloutCommand::Status {
                 resource,
                 name,
                 namespace,
-            } => k8s_api::rollout_status(&kubeconfig, &resource, &namespace, &name),
+            } => match name.or_else(|| resource.split_once('/').map(|(_, n)| n.to_string())) {
+                Some(nm) => {
+                    let res = resource.split('/').next().unwrap_or(&resource);
+                    k8s_api::rollout_status(&kubeconfig, res, &namespace, &nm)
+                }
+                None => Err(k8s_api::ApiError::message(
+                    "expected <resource>/<name> or <resource> <name>",
+                )),
+            },
         },
         Command::Label {
             resource,

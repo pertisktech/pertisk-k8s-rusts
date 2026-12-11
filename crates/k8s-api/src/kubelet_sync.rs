@@ -59,6 +59,18 @@ fn upsert_node(client: &Client, name: &str, kubelet_port: Option<u16>) -> Result
     }
     node["metadata"]["name"] = json!(name);
     node["metadata"]["labels"] = labels;
+    let mut annotations = node["metadata"]["annotations"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    let (cpu_nano, mem_used_ki, mem_avail_ki, fs_cap, fs_used, fs_avail) = detect_host_metrics();
+    annotations.insert("metrics.pertisk.io/cpu-nano".into(), json!(cpu_nano.to_string()));
+    annotations.insert("metrics.pertisk.io/mem-used-ki".into(), json!(mem_used_ki.to_string()));
+    annotations.insert("metrics.pertisk.io/mem-avail-ki".into(), json!(mem_avail_ki.to_string()));
+    annotations.insert("metrics.pertisk.io/fs-cap".into(), json!(fs_cap.to_string()));
+    annotations.insert("metrics.pertisk.io/fs-used".into(), json!(fs_used.to_string()));
+    annotations.insert("metrics.pertisk.io/fs-avail".into(), json!(fs_avail.to_string()));
+    node["metadata"]["annotations"] = serde_json::Value::Object(annotations);
     let mut status = json!({
         "conditions": [{
             "type": "Ready",
@@ -184,4 +196,47 @@ fn publish_static_pods(client: &Client, root: &Path, node_name: &str) -> Result<
     }
     names.sort();
     Ok(names)
+}
+
+fn detect_host_metrics() -> (u64, u64, u64, u64, u64, u64) {
+    let cpu_nano = std::fs::read_to_string("/proc/loadavg")
+        .ok()
+        .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
+        .map(|load| (load * 1_000_000_000.0).max(10_000_000.0) as u64)
+        .unwrap_or(50_000_000);
+    let mut total_ki = 4 * 1024 * 1024u64;
+    let mut avail_ki = 3 * 1024 * 1024u64;
+    if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                if let Some(v) = rest.split_whitespace().next().and_then(|n| n.parse::<u64>().ok()) {
+                    total_ki = v;
+                }
+            } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                if let Some(v) = rest.split_whitespace().next().and_then(|n| n.parse::<u64>().ok()) {
+                    avail_ki = v;
+                }
+            }
+        }
+    }
+    let used_ki = total_ki.saturating_sub(avail_ki);
+    let mut fs = (50 * 1024 * 1024 * 1024u64, 10 * 1024 * 1024 * 1024u64, 40 * 1024 * 1024 * 1024u64);
+    if let Ok(out) = std::process::Command::new("df").args(["-k", "/"]).output() {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(line) = text.lines().nth(1) {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() >= 4 {
+                    if let (Ok(cap), Ok(used), Ok(avail)) = (
+                        cols[1].parse::<u64>(),
+                        cols[2].parse::<u64>(),
+                        cols[3].parse::<u64>(),
+                    ) {
+                        fs = (cap * 1024, used * 1024, avail * 1024);
+                    }
+                }
+            }
+        }
+    }
+    (cpu_nano, used_ki, avail_ki, fs.0, fs.1, fs.2)
 }

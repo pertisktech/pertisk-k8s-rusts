@@ -252,25 +252,42 @@ fn ensure_deployment_pods(client: &Client, deployment: &Value) -> Result<usize, 
     let name = deployment["metadata"]["name"].as_str().unwrap_or("deploy");
     let labels = template_labels(deployment, name);
     let containers = deployment["spec"]["template"]["spec"]["containers"].clone();
+    let restarted_at = deployment["spec"]["template"]["metadata"]["annotations"]
+        ["kubectl.kubernetes.io/restartedAt"]
+        .as_str()
+        .unwrap_or("");
     let mut created = 0usize;
     let mut ready = 0u64;
     for index in 0..replicas {
         let pod_name = format!("{name}-{index}");
         let path = format!("/api/v1/namespaces/{namespace}/pods/{pod_name}");
         if let Ok(existing) = client.get_json(&path) {
-            if existing["status"]["phase"].as_str() == Some("Running") {
-                ready += 1;
+            let pod_restarted = existing["metadata"]["annotations"]
+                ["kubectl.kubernetes.io/restartedAt"]
+                .as_str()
+                .unwrap_or("");
+            if pod_restarted == restarted_at {
+                if existing["status"]["phase"].as_str() == Some("Running") {
+                    ready += 1;
+                }
+                continue;
             }
-            continue;
+            let _ = client.request("DELETE", &path, &[], std::time::Duration::from_secs(5));
+        }
+        let mut metadata = json!({
+            "name": pod_name,
+            "namespace": namespace,
+            "labels": labels
+        });
+        if !restarted_at.is_empty() {
+            metadata["annotations"] = json!({
+                "kubectl.kubernetes.io/restartedAt": restarted_at
+            });
         }
         let pod = json!({
             "apiVersion": "v1",
             "kind": "Pod",
-            "metadata": {
-                "name": pod_name,
-                "namespace": namespace,
-                "labels": labels
-            },
+            "metadata": metadata,
             "spec": {"containers": containers},
             "status": {"phase": "Pending"}
         });
