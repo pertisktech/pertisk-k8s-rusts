@@ -211,7 +211,7 @@ pub fn cluster_configuration(options: &RunOptions) -> Result<(), PhaseError> {
 }
 
 pub fn coredns(options: &RunOptions) -> Result<(), PhaseError> {
-    let image = options.image("coredns", COREDNS_VERSION);
+    let image = options.image("coredns/coredns", "v1.12.0");
     let yaml = document(&[
         "apiVersion: apps/v1".into(),
         "kind: Deployment".into(),

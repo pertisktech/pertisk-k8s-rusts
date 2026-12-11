@@ -271,7 +271,7 @@ fn start_crio(namespace: &str, pod_name: &str, pod: &Value, image: &str, cname: 
     }) else {
         return StartOutcome::CreateError("crictl runp failed".to_string());
     };
-    if !run_ok("crictl", &["pull", image]) {
+    if !run_ok("crictl", &["inspecti", "-q", image]) && !run_ok("crictl", &["pull", image]) {
         return StartOutcome::ImagePullError(format!("crictl pull failed for {image}"));
     }
 
