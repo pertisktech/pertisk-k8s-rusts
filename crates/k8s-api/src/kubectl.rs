@@ -93,7 +93,7 @@ pub fn watch_get(
         _ => table(&initial_obj, false),
     };
     println!("{initial}");
-    let stream = client.open_watch(&path)?;
+    let mut stream = client.open_watch(&path)?;
     loop {
         match stream.recv_timeout(Duration::from_secs(3600)) {
             Ok(event) => {
@@ -119,6 +119,10 @@ pub fn watch_get(
                 }
             }
             Err(err) if err.to_string().contains("timed out") => continue,
+            Err(err) if err.to_string().contains("Timeout") || err.to_string().contains("watch closed") => {
+                std::thread::sleep(Duration::from_millis(500));
+                stream = client.open_watch(&path)?;
+            }
             Err(err) => return Err(err),
         }
     }
@@ -761,7 +765,8 @@ pub fn health(kubeconfig: &Path) -> Result<(), ApiError> {
 }
 
 fn resolve_resource(resource: &str) -> Result<(&'static str, &'static str, bool), ApiError> {
-    let (plural, prefix, namespaced) = match resource {
+    let lower = resource.to_ascii_lowercase();
+    let (plural, prefix, namespaced) = match lower.as_str() {
         "nodes" | "node" | "no" => ("nodes", "/api/v1", false),
         "namespaces" | "namespace" | "ns" => ("namespaces", "/api/v1", false),
         "configmaps" | "configmap" | "cm" => ("configmaps", "/api/v1", true),
@@ -770,15 +775,45 @@ fn resolve_resource(resource: &str) -> Result<(&'static str, &'static str, bool)
         "services" | "service" | "svc" => ("services", "/api/v1", true),
         "endpoints" | "endpoint" | "ep" => ("endpoints", "/api/v1", true),
         "events" | "event" | "ev" => ("events", "/api/v1", true),
+        "serviceaccounts" | "serviceaccount" | "sa" => ("serviceaccounts", "/api/v1", true),
+        "persistentvolumes" | "persistentvolume" | "pv" => ("persistentvolumes", "/api/v1", false),
+        "persistentvolumeclaims" | "persistentvolumeclaim" | "pvc" => ("persistentvolumeclaims", "/api/v1", true),
+        "limitranges" | "limitrange" | "limits" => ("limitranges", "/api/v1", true),
+        "resourcequotas" | "resourcequota" | "quota" => ("resourcequotas", "/api/v1", true),
+        "replicationcontrollers" | "replicationcontroller" | "rc" => ("replicationcontrollers", "/api/v1", true),
+        "podtemplates" | "podtemplate" => ("podtemplates", "/api/v1", true),
+        "componentstatuses" | "componentstatus" | "cs" => ("componentstatuses", "/api/v1", false),
         "deployments" | "deployment" | "deploy" => ("deployments", "/apis/apps/v1", true),
         "daemonsets" | "daemonset" | "ds" => ("daemonsets", "/apis/apps/v1", true),
         "replicasets" | "replicaset" | "rs" => ("replicasets", "/apis/apps/v1", true),
         "statefulsets" | "statefulset" | "sts" => ("statefulsets", "/apis/apps/v1", true),
         "jobs" | "job" => ("jobs", "/apis/batch/v1", true),
         "cronjobs" | "cronjob" | "cj" => ("cronjobs", "/apis/batch/v1", true),
+        "ingresses" | "ingress" | "ing" => ("ingresses", "/apis/networking.k8s.io/v1", true),
+        "ingressclasses" | "ingressclass" => ("ingressclasses", "/apis/networking.k8s.io/v1", false),
+        "networkpolicies" | "networkpolicy" | "netpol" => ("networkpolicies", "/apis/networking.k8s.io/v1", true),
+        "endpointslices" | "endpointslice" => ("endpointslices", "/apis/discovery.k8s.io/v1", true),
+        "storageclasses" | "storageclass" | "sc" => ("storageclasses", "/apis/storage.k8s.io/v1", false),
+        "csidrivers" | "csidriver" => ("csidrivers", "/apis/storage.k8s.io/v1", false),
+        "csinodes" | "csinode" => ("csinodes", "/apis/storage.k8s.io/v1", false),
+        "csistoragecapacities" | "csistoragecapacity" => ("csistoragecapacities", "/apis/storage.k8s.io/v1", true),
+        "volumeattachments" | "volumeattachment" => ("volumeattachments", "/apis/storage.k8s.io/v1", false),
+        "clusterroles" | "clusterrole" => ("clusterroles", "/apis/rbac.authorization.k8s.io/v1", false),
+        "clusterrolebindings" | "clusterrolebinding" => ("clusterrolebindings", "/apis/rbac.authorization.k8s.io/v1", false),
+        "roles" | "role" => ("roles", "/apis/rbac.authorization.k8s.io/v1", true),
+        "rolebindings" | "rolebinding" => ("rolebindings", "/apis/rbac.authorization.k8s.io/v1", true),
+        "priorityclasses" | "priorityclass" | "pc" => ("priorityclasses", "/apis/scheduling.k8s.io/v1", false),
+        "runtimeclasses" | "runtimeclass" => ("runtimeclasses", "/apis/node.k8s.io/v1", false),
+        "horizontalpodautoscalers" | "horizontalpodautoscaler" | "hpa" => ("horizontalpodautoscalers", "/apis/autoscaling/v2", true),
+        "poddisruptionbudgets" | "poddisruptionbudget" | "pdb" => ("poddisruptionbudgets", "/apis/policy/v1", true),
+        "leases" | "lease" => ("leases", "/apis/coordination.k8s.io/v1", true),
+        "certificatesigningrequests" | "certificatesigningrequest" | "csr" => ("certificatesigningrequests", "/apis/certificates.k8s.io/v1", false),
+        "mutatingwebhookconfigurations" | "mutatingwebhookconfiguration" => ("mutatingwebhookconfigurations", "/apis/admissionregistration.k8s.io/v1", false),
+        "validatingwebhookconfigurations" | "validatingwebhookconfiguration" => ("validatingwebhookconfigurations", "/apis/admissionregistration.k8s.io/v1", false),
         "customresourcedefinitions" | "customresourcedefinition" | "crd" | "crds" => {
             ("customresourcedefinitions", "/apis/apiextensions.k8s.io/v1", false)
         }
+        "apiservices" | "apiservice" => ("apiservices", "/apis/apiregistration.k8s.io/v1", false),
         other => return Err(ApiError::message(format!("unknown resource {other}"))),
     };
     Ok((plural, prefix, namespaced))
@@ -816,9 +851,23 @@ fn table(list: &Value, wide: bool) -> String {
                 ));
             }
         }
+    } else if kind == "NamespaceList" {
+        lines.push("NAME\tSTATUS\tAGE".to_string());
+        for item in items {
+            let phase = item["status"]["phase"].as_str().filter(|s| !s.is_empty()).unwrap_or("Active");
+            let age = format_age(item["metadata"]["creationTimestamp"].as_str().unwrap_or(""));
+            lines.push(format!(
+                "{}\t{}\t{}",
+                item["metadata"]["name"].as_str().unwrap_or(""),
+                phase,
+                age
+            ));
+        }
     } else if kind == "EventList" {
         lines.push("NAMESPACE\tLAST SEEN\tTYPE\tREASON\tOBJECT\tMESSAGE".to_string());
-        for item in items {
+        let mut sorted: Vec<&Value> = items.iter().collect();
+        sorted.sort_by_key(|item| event_sort_key(item));
+        for item in sorted {
             lines.push(event_columns(item));
         }
     } else if kind == "PodList" {
@@ -870,13 +919,22 @@ fn table(list: &Value, wide: bool) -> String {
     align_columns(&lines)
 }
 
+fn event_last_seen(item: &Value) -> &str {
+    item["lastTimestamp"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| item["eventTime"].as_str().filter(|s| !s.is_empty()))
+        .or_else(|| item["metadata"]["creationTimestamp"].as_str())
+        .unwrap_or("")
+}
+
+fn event_sort_key(item: &Value) -> u64 {
+    parse_rfc3339_secs(event_last_seen(item)).unwrap_or(0)
+}
+
 fn event_columns(item: &Value) -> String {
     let ns = item["metadata"]["namespace"].as_str().unwrap_or("");
-    let ts = item["lastTimestamp"]
-        .as_str()
-        .or_else(|| item["metadata"]["creationTimestamp"].as_str())
-        .unwrap_or("");
-    let age = format_age(ts);
+    let age = format_age(event_last_seen(item));
     let typ = item["type"].as_str().unwrap_or("Normal");
     let reason = item["reason"].as_str().unwrap_or("");
     let obj_kind = item["involvedObject"]["kind"].as_str().unwrap_or("");

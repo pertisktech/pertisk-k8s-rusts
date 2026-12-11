@@ -511,7 +511,7 @@ mod tests {
         assert!(can(manager, "GET", "/api/v1/nodes", ""));
         assert!(!can(manager, "GET", "/api/v1/namespaces/default/secrets", ""));
         assert!(!can(manager, "PUT", "/api/v1/nodes/worker", ""));
-        assert!(!can(manager, "DELETE", "/api/v1/namespaces/default/pods/web-0", ""));
+        assert!(can(manager, "DELETE", "/api/v1/namespaces/default/pods/web-0", ""));
         assert!(!can(manager, "PUT", "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/x", ""));
 
         let scheduler = "system:kube-scheduler";

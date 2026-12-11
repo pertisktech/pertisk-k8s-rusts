@@ -118,7 +118,7 @@ pub struct Store {
     etcd: EtcdClient,
     server: Option<EtcdServer>,
     gate: Mutex<()>,
-    watchers: Mutex<Vec<UnboundedSender<Change>>>,
+    watchers: Mutex<Vec<(String, String, UnboundedSender<Change>)>>,
     endpoint: std::net::SocketAddr,
 }
 
@@ -134,14 +134,41 @@ impl Store {
         let server = EtcdServer::start(dir)?;
         let endpoint = server.addr();
         let etcd = EtcdClient::connect(endpoint)?;
-        Ok(Self {
+        let store = Self {
             etcd,
             server: Some(server),
             gate: Mutex::new(()),
             watchers: Mutex::new(Vec::new()),
             endpoint,
-        })
+        };
+        store.backfill_namespace_timestamps();
+        Ok(store)
     }
+
+    /// Give namespaces created before `creationTimestamp` tracking a persisted timestamp.
+    fn backfill_namespace_timestamps(&self) {
+        let Ok(found) = self.etcd.range_prefix("/registry/namespaces/") else {
+            return;
+        };
+        for item in found {
+            let Ok(mut object) = serde_json::from_slice::<Value>(&item.value) else {
+                continue;
+            };
+            if object["kind"] != "Namespace" || !object["metadata"]["creationTimestamp"].is_null() {
+                continue;
+            }
+            object["metadata"]["creationTimestamp"] = json!(now_rfc3339());
+            if object["status"]["phase"].as_str().unwrap_or("").is_empty() {
+                object["status"]["phase"] = json!("Active");
+            }
+            if let Ok(bytes) = serde_json::to_vec(&object) {
+                let name = object["metadata"]["name"].as_str().unwrap_or("");
+                let key = format!("/registry/namespaces/{name}");
+                let _ = self.etcd.put(&key, &bytes);
+            }
+        }
+    }
+
 
     #[cfg(test)]
     fn connect(addr: std::net::SocketAddr) -> Result<Self, crate::ApiError> {
@@ -453,14 +480,25 @@ impl Store {
         name: &str,
         body: &[u8],
     ) -> (u16, Vec<u8>) {
+        let patch: Value = match serde_json::from_slice(body)
+            .or_else(|_| serde_yaml::from_slice(body))
+        {
+            Ok(value) => value,
+            Err(err) => return status(400, format!("invalid patch: {err}")),
+        };
         let mut current = match self.get(resource, namespace, name) {
             Ok(Some(obj)) => obj,
-            Ok(None) => return status(404, format!("{} {name} not found", resource.kind)),
+            Ok(None) => {
+                if patch.get("kind").is_some() || patch.get("apiVersion").is_some() {
+                    let bytes = match serde_json::to_vec(&patch) {
+                        Ok(b) => b,
+                        Err(err) => return status(500, format!("encode applied object: {err}")),
+                    };
+                    return self.insert(resource, namespace, Some(name), &bytes, false);
+                }
+                return status(404, format!("{} {name} not found", resource.kind));
+            }
             Err(err) => return etcd_status(err),
-        };
-        let patch: Value = match serde_json::from_slice(body) {
-            Ok(value) => value,
-            Err(err) => return status(400, format!("invalid JSON patch: {err}")),
         };
         merge_patch(&mut current, &patch);
         let merged = match serde_json::to_vec(&current) {
@@ -478,9 +516,16 @@ impl Store {
         body: &[u8],
         create_only: bool,
     ) -> (u16, Vec<u8>) {
-        let mut object: Value = match serde_json::from_slice(body) {
-            Ok(value) => value,
-            Err(err) => return status(400, format!("invalid JSON: {err}")),
+        let mut object: Value = if body.starts_with(b"k8s\0") {
+            match decode_k8s_protobuf(body) {
+                Some(value) => value,
+                None => return status(400, "invalid protobuf payload".into()),
+            }
+        } else {
+            match serde_json::from_slice(body) {
+                Ok(value) => value,
+                Err(err) => return status(400, format!("invalid JSON: {err}")),
+            }
         };
         if !object.is_object() {
             return status(400, "object must be a JSON object".into());
@@ -516,6 +561,14 @@ impl Store {
         }
         object["apiVersion"] = json!(resource.api_version);
         object["kind"] = json!(resource.kind);
+        if resource.kind == "Namespace" {
+            if !object.get("status").map(|s| s.is_object()).unwrap_or(false) {
+                object["status"] = json!({});
+            }
+            if object["status"]["phase"].as_str().unwrap_or("").is_empty() {
+                object["status"]["phase"] = json!("Active");
+            }
+        }
         let key = storage_key(resource, &namespace, &name);
         let existing = match self.etcd.range_exact(&key) {
             Ok(value) => value,
@@ -583,7 +636,8 @@ impl Store {
         let object = json!({
             "apiVersion": "v1",
             "kind": "Namespace",
-            "metadata": {"name": namespace}
+            "metadata": {"name": namespace, "creationTimestamp": now_rfc3339()},
+            "status": {"phase": "Active"}
         });
         let bytes = serde_json::to_vec(&object).map_err(|err| err.to_string())?;
         let revision = self.etcd.put(&key, &bytes)?;
@@ -678,25 +732,35 @@ impl Store {
             None => return Err(status(404, format!("unknown path {path}"))),
         };
         let _gate = self.lock();
-        let events = self.subscribe();
+        let events = self.subscribe(resource.kind, &namespace);
         let list = self.list(resource, &namespace).map_err(etcd_status)?;
         let items = list["items"].as_array().cloned().unwrap_or_default();
         Ok((items, events))
     }
 
-    fn subscribe(&self) -> UnboundedReceiver<Change> {
+    fn subscribe(&self, kind: &str, namespace: &str) -> UnboundedReceiver<Change> {
         let (tx, rx) = unbounded_channel();
-        self.watchers.lock().expect("watchers").push(tx);
+        self.watchers
+            .lock()
+            .expect("watchers")
+            .push((kind.to_string(), namespace.to_string(), tx));
         rx
     }
 
     fn publish(&self, action: &'static str, object: &Value) {
+        let obj_kind = object["kind"].as_str().unwrap_or("");
+        let obj_ns = object["metadata"]["namespace"].as_str().unwrap_or("");
         let change = Change {
             action,
             object: object.clone(),
         };
         let mut watchers = self.watchers.lock().expect("watchers");
-        watchers.retain(|tx| tx.send(change.clone()).is_ok());
+        watchers.retain(|(kind, ns, tx)| {
+            if kind != obj_kind || (!ns.is_empty() && ns != obj_ns) {
+                return !tx.is_closed();
+            }
+            tx.send(change.clone()).is_ok()
+        });
     }
 }
 
@@ -1088,6 +1152,17 @@ fn storage_key(resource: Resource, namespace: &str, name: &str) -> String {
 }
 
 fn stamp(mut object: Value, revision: u64) -> Value {
+    if object["kind"] == "Namespace" {
+        if !object["status"].is_object() {
+            object["status"] = json!({});
+        }
+        if object["status"]["phase"].as_str().unwrap_or("").is_empty() {
+            object["status"]["phase"] = json!("Active");
+        }
+        if object["metadata"]["creationTimestamp"].is_null() {
+            object["metadata"]["creationTimestamp"] = json!(now_rfc3339());
+        }
+    }
     let meta = object
         .as_object_mut()
         .expect("object")
@@ -1160,6 +1235,151 @@ pub fn object_path(object: &Value) -> Result<String, String> {
             resource.api_version, resource.plural
         ))
     }
+}
+
+fn pb_varint(data: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    while *pos < data.len() {
+        let b = data[*pos];
+        *pos += 1;
+        val |= ((b & 0x7f) as u64) << shift;
+        if b & 0x80 == 0 {
+            return Some(val);
+        }
+        shift += 7;
+        if shift >= 64 {
+            return None;
+        }
+    }
+    None
+}
+
+fn pb_fields(data: &[u8]) -> Vec<(u32, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < data.len() {
+        let Some(tag) = pb_varint(data, &mut pos) else {
+            break;
+        };
+        let field = (tag >> 3) as u32;
+        let wire = (tag & 7) as u8;
+        match wire {
+            0 => {
+                let _ = pb_varint(data, &mut pos);
+            }
+            1 => pos = (pos + 8).min(data.len()),
+            2 => {
+                let Some(len) = pb_varint(data, &mut pos) else {
+                    break;
+                };
+                let end = (pos + len as usize).min(data.len());
+                out.push((field, data[pos..end].to_vec()));
+                pos = end;
+            }
+            5 => pos = (pos + 4).min(data.len()),
+            _ => break,
+        }
+    }
+    out
+}
+
+fn pb_map_entry(data: &[u8]) -> Option<(String, Vec<u8>)> {
+    let mut k = String::new();
+    let mut v = Vec::new();
+    for (f, bytes) in pb_fields(data) {
+        if f == 1 {
+            k = String::from_utf8_lossy(&bytes).into_owned();
+        } else if f == 2 {
+            v = bytes;
+        }
+    }
+    (!k.is_empty()).then_some((k, v))
+}
+
+fn decode_k8s_protobuf(body: &[u8]) -> Option<Value> {
+    let inner = body.strip_prefix(b"k8s\0")?;
+    let mut api_version = String::from("v1");
+    let mut kind = String::new();
+    let mut raw = Vec::new();
+    for (f, bytes) in pb_fields(inner) {
+        if f == 1 {
+            for (tf, tb) in pb_fields(&bytes) {
+                if tf == 1 {
+                    api_version = String::from_utf8_lossy(&tb).into_owned();
+                } else if tf == 2 {
+                    kind = String::from_utf8_lossy(&tb).into_owned();
+                }
+            }
+        } else if f == 2 {
+            raw = bytes;
+        }
+    }
+    let mut meta = serde_json::Map::new();
+    let mut labels = serde_json::Map::new();
+    let mut annotations = serde_json::Map::new();
+    let mut data_map = serde_json::Map::new();
+    let mut secret_type = String::new();
+    for (f, bytes) in pb_fields(&raw) {
+        match f {
+            1 => {
+                for (mf, mb) in pb_fields(&bytes) {
+                    match mf {
+                        1 => {
+                            meta.insert("name".into(), json!(String::from_utf8_lossy(&mb)));
+                        }
+                        3 => {
+                            meta.insert("namespace".into(), json!(String::from_utf8_lossy(&mb)));
+                        }
+                        11 => {
+                            if let Some((k, v)) = pb_map_entry(&mb) {
+                                labels.insert(k, json!(String::from_utf8_lossy(&v)));
+                            }
+                        }
+                        12 => {
+                            if let Some((k, v)) = pb_map_entry(&mb) {
+                                annotations.insert(k, json!(String::from_utf8_lossy(&v)));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            2 => {
+                if let Some((k, v)) = pb_map_entry(&bytes) {
+                    use base64::Engine as _;
+                    if kind == "Secret" {
+                        data_map.insert(k, json!(base64::engine::general_purpose::STANDARD.encode(v)));
+                    } else {
+                        data_map.insert(k, json!(String::from_utf8_lossy(&v)));
+                    }
+                }
+            }
+            3 if kind == "Secret" => {
+                secret_type = String::from_utf8_lossy(&bytes).into_owned();
+            }
+            _ => {}
+        }
+    }
+    if !labels.is_empty() {
+        meta.insert("labels".into(), Value::Object(labels));
+    }
+    if !annotations.is_empty() {
+        meta.insert("annotations".into(), Value::Object(annotations));
+    }
+    let mut obj = serde_json::Map::new();
+    obj.insert("apiVersion".into(), json!(api_version));
+    if !kind.is_empty() {
+        obj.insert("kind".into(), json!(kind));
+    }
+    obj.insert("metadata".into(), Value::Object(meta));
+    if !data_map.is_empty() {
+        obj.insert("data".into(), Value::Object(data_map));
+    }
+    if !secret_type.is_empty() {
+        obj.insert("type".into(), json!(secret_type));
+    }
+    Some(Value::Object(obj))
 }
 
 #[cfg(test)]

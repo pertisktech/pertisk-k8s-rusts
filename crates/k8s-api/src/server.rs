@@ -205,9 +205,13 @@ fn tls_server_config(
 fn bind(config: ServerConfig) -> impl std::future::Future<Output = Result<quinn::Endpoint, ApiError>> {
     async move {
         let tls = tls_server_config(&config, vec![b"h3".to_vec()])?;
-        let server = quinn::ServerConfig::with_crypto(Arc::new(
+        let mut server = quinn::ServerConfig::with_crypto(Arc::new(
             QuicServerConfig::try_from(tls).map_err(ApiError::message)?,
         ));
+        let mut transport = quinn::TransportConfig::default();
+        transport.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
+        transport.max_idle_timeout(None);
+        server.transport_config(Arc::new(transport));
         quinn::Endpoint::server(server, config.bind).map_err(ApiError::message)
     }
 }
@@ -503,16 +507,15 @@ async fn dispatch(
             body: serde_json::to_vec(&req).unwrap_or_default(),
         };
     }
-    if method == "GET" && (path == "/openapi/v2" || path == "/openapi/v3") {
-        let doc = if path == "/openapi/v3" {
-            serde_json::json!({ "paths": {} })
-        } else {
-            serde_json::json!({
-                "swagger": "2.0",
-                "info": { "title": "Kubernetes", "version": "v1.38.0" },
-                "paths": {}
-            })
+    if method == "GET" && path == "/openapi/v2" {
+        return Dispatch::Bytes {
+            status: 200,
+            content_type: "application/octet-stream",
+            body: Vec::new(),
         };
+    }
+    if method == "GET" && path == "/openapi/v3" {
+        let doc = serde_json::json!({ "paths": {} });
         return Dispatch::Bytes {
             status: 200,
             content_type: "application/json",
@@ -1221,10 +1224,28 @@ async fn handle_pod(
                 Err(err) => return (500, "text/plain", err.to_string().into_bytes()),
             };
             if pod["status"]["phase"].as_str() != Some("Running") {
-                return (409, "text/plain", b"pod is not running\n".to_vec());
+                let body = serde_json::to_vec(&serde_json::json!({
+                    "apiVersion": "v1",
+                    "kind": "Status",
+                    "status": "Failure",
+                    "message": "pod is not running",
+                    "reason": "BadRequest",
+                    "code": 400
+                }))
+                .unwrap_or_default();
+                return (400, "application/json", body);
             }
             let Some(node_name) = pod["spec"]["nodeName"].as_str() else {
-                return (409, "text/plain", b"pod is not scheduled\n".to_vec());
+                let body = serde_json::to_vec(&serde_json::json!({
+                    "apiVersion": "v1",
+                    "kind": "Status",
+                    "status": "Failure",
+                    "message": "pod is not scheduled",
+                    "reason": "BadRequest",
+                    "code": 400
+                }))
+                .unwrap_or_default();
+                return (400, "application/json", body);
             };
             let (status, node) = service.store.handle("GET", &format!("/api/v1/nodes/{node_name}"), b"");
             if status != 200 {

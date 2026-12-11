@@ -874,6 +874,7 @@ async fn read_watch_stream(
 fn quic_client_config(crypto: QuicClientConfig) -> quinn::ClientConfig {
     let mut transport = quinn::TransportConfig::default();
     transport.keep_alive_interval(Some(Duration::from_secs(10)));
+    transport.max_idle_timeout(None);
     let mut config = quinn::ClientConfig::new(Arc::new(crypto));
     config.transport_config(Arc::new(transport));
     config
