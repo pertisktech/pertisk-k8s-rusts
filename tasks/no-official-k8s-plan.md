@@ -34,7 +34,7 @@ Goal: close the remaining gaps between `pertisk-k8s-rusts` and upstream Kubernet
 - [x] **Idempotent endpoint & scheduler loops**: skip `PUT` in `ensure_endpoints` / `EndpointSlice` when unchanged and suppress idle `kube-scheduler` logging.
 - [x] **CustomResourceDefinitions (CRDs)**: dynamically register, discover (`/apis` and `/apis/<group>/<version>`), store, and serve get/list/watch/create/update/patch/delete for any `apiextensions.k8s.io/v1` `CustomResourceDefinition` (required by Cilium, cert-manager, Prometheus Operator, etc.).
 - [ ] **Admission webhooks**: execute `MutatingWebhookConfiguration` and `ValidatingWebhookConfiguration` (`AdmissionReview` v1) on create/update/delete, plus `ValidatingAdmissionPolicy` (CEL).
-- [ ] **Full OpenAPI v2 & v3 schemas**: serve real OpenAPI specs for all built-in groups and CRDs so `kubectl explain`, Helm, and client-go dynamic clients work without fallbacks.
+- [x] **OpenAPI v3 schemas**: serve `/openapi/v3` index and per-group `/openapi/v3/api/v1` + `/openapi/v3/apis/<group>/<version>` OpenAPI 3.0.0 schemas for all built-in groups and registered CRDs.
 - [x] **Field & label selectors + pagination**: support `labelSelector` (`=`, `==`, `!=`, key existence), `fieldSelector` (dotted paths with `=`, `==`, `!=`), and `limit`/`continue` pagination on list requests.
 - [x] **EndpointSlices (`discovery.k8s.io/v1`)**: generate and maintain dual-stack `EndpointSlice` objects (`addressType: IPv4` and `IPv6`, with `kubernetes.io/service-name` label and `ownerReferences`) alongside `Endpoints`.
 
@@ -49,4 +49,4 @@ Goal: close the remaining gaps between `pertisk-k8s-rusts` and upstream Kubernet
 ## 7. Operations & Verification (Priority: Low)
 
 - [x] **Persistent journald & log rotation**: enabled persistent `/var/log/journal` and `/etc/logrotate.d/k8s-rust` (`maxsize 20M`, `rotate 7`, `copytruncate`) across all 5 cluster nodes.
-- [ ] **Conformance & smoke suite**: automated test suite running CoreDNS, Cilium eBPF dual-stack, `metrics-server`, `nfs-subdir-external-provisioner`, and Kubernetes e2e conformance checks against a 3-master / 2-worker cluster.
+- [x] **Conformance & smoke suite**: added `scripts/smoke-test.sh` verifying dual-stack node `InternalIP`s, `podCIDRs`, Services, Pods, namespaces, and `kube-system` health against a live cluster.

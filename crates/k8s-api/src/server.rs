@@ -529,12 +529,23 @@ async fn dispatch(
         };
     }
     if method == "GET" && path == "/openapi/v3" {
-        let doc = serde_json::json!({ "paths": {} });
+        let doc = crate::store::openapi_v3_index();
         return Dispatch::Bytes {
             status: 200,
             content_type: "application/json",
             body: serde_json::to_vec(&doc).unwrap_or_default(),
         };
+    }
+    if method == "GET" {
+        if let Some(sub) = path.strip_prefix("/openapi/v3/") {
+            if let Some(doc) = crate::store::openapi_v3_group(sub) {
+                return Dispatch::Bytes {
+                    status: 200,
+                    content_type: "application/json",
+                    body: serde_json::to_vec(&doc).unwrap_or_default(),
+                };
+            }
+        }
     }
     if let Some(user) = &user {
         if let Err(body) = crate::authz::authorize(

@@ -1460,6 +1460,100 @@ fn matches_field_selector(item: &Value, selector: &str) -> bool {
     true
 }
 
+pub(crate) fn openapi_v3_index() -> Value {
+    let mut paths = serde_json::Map::new();
+    paths.insert(
+        "api/v1".into(),
+        json!({"serverRelativeURL": "/openapi/v3/api/v1"}),
+    );
+    let mut gvs: Vec<String> = RESOURCES
+        .iter()
+        .filter(|r| r.api_version.contains('/'))
+        .map(|r| r.api_version.to_string())
+        .collect();
+    for r in dynamic_crds().lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        gvs.push(r.api_version.to_string());
+    }
+    gvs.sort();
+    gvs.dedup();
+    for gv in gvs {
+        let key = format!("apis/{gv}");
+        paths.insert(
+            key.clone(),
+            json!({"serverRelativeURL": format!("/openapi/v3/{key}")}),
+        );
+    }
+    json!({"paths": paths})
+}
+
+pub(crate) fn openapi_v3_group(subpath: &str) -> Option<Value> {
+    let gv = if subpath == "api/v1" {
+        "v1"
+    } else if let Some(rest) = subpath.strip_prefix("apis/") {
+        rest
+    } else {
+        return None;
+    };
+    let mut schemas = serde_json::Map::new();
+    let mut found = false;
+    for r in RESOURCES.iter().filter(|r| r.api_version == gv) {
+        found = true;
+        schemas.insert(
+            r.kind.to_string(),
+            json!({
+                "type": "object",
+                "x-kubernetes-group-version-kind": [{
+                    "group": gv.split_once('/').map(|(g, _)| g).unwrap_or(""),
+                    "version": gv.split_once('/').map(|(_, v)| v).unwrap_or(gv),
+                    "kind": r.kind
+                }],
+                "properties": {
+                    "apiVersion": {"type": "string"},
+                    "kind": {"type": "string"},
+                    "metadata": {"type": "object"},
+                    "spec": {"type": "object"},
+                    "status": {"type": "object"}
+                }
+            }),
+        );
+    }
+    for r in dynamic_crds()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|r| r.api_version == gv)
+    {
+        found = true;
+        schemas.insert(
+            r.kind.to_string(),
+            json!({
+                "type": "object",
+                "x-kubernetes-group-version-kind": [{
+                    "group": gv.split_once('/').map(|(g, _)| g).unwrap_or(""),
+                    "version": gv.split_once('/').map(|(_, v)| v).unwrap_or(gv),
+                    "kind": r.kind
+                }],
+                "properties": {
+                    "apiVersion": {"type": "string"},
+                    "kind": {"type": "string"},
+                    "metadata": {"type": "object"},
+                    "spec": {"type": "object"},
+                    "status": {"type": "object"}
+                }
+            }),
+        );
+    }
+    if !found {
+        return None;
+    }
+    Some(json!({
+        "openapi": "3.0.0",
+        "info": {"title": format!("Kubernetes {gv}"), "version": k8s_release::Info::get().git_version},
+        "paths": {},
+        "components": {"schemas": schemas}
+    }))
+}
+
 fn json_response(code: u16, value: &Value) -> (u16, Vec<u8>) {
     (code, serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec()))
 }
