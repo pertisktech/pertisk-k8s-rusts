@@ -17,7 +17,7 @@ struct Cli {
     sync_interval: u64,
 }
 
-const WATCHES: &[&str] = &["/api/v1/nodes", "/api/v1/pods"];
+
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -60,22 +60,14 @@ fn run(cli: Cli) -> Result<(), i32> {
         std::thread::sleep(Duration::from_secs(10));
         let _ = sync(&heartbeat_root, port);
     });
-    let kubeconfig = cli.root_dir.join("kubelet.conf");
+    // Sync on a timer only. Watching our own Node/Pod objects re-triggered a
+    // sync on every write, which turned into a hot loop that pinned the CPU.
     loop {
-        match k8s_api::Client::from_kubeconfig_file(&kubeconfig) {
-            Ok(client) => {
-                eprintln!("kubelet watching the API");
-                if let Err(err) = client.follow(WATCHES, |_client| {
-                    let message = sync(&cli.root_dir, port)?;
-                    println!("{message}");
-                    Ok(())
-                }) {
-                    eprintln!("kubelet: {err}");
-                }
-            }
+        std::thread::sleep(Duration::from_secs(cli.sync_interval.max(10)));
+        match sync(&cli.root_dir, port) {
+            Ok(message) => println!("{message}"),
             Err(err) => eprintln!("kubelet: {err}"),
         }
-        std::thread::sleep(Duration::from_secs(cli.sync_interval));
     }
 }
 

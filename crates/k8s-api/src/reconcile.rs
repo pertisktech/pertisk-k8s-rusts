@@ -261,12 +261,17 @@ fn ensure_deployment_pods(client: &Client, deployment: &Value) -> Result<usize, 
     for index in 0..replicas {
         let pod_name = format!("{name}-{index}");
         let path = format!("/api/v1/namespaces/{namespace}/pods/{pod_name}");
-        if let Ok(existing) = client.get_json(&path) {
+        if let Ok(mut existing) = client.get_json(&path) {
             let pod_restarted = existing["metadata"]["annotations"]
                 ["kubectl.kubernetes.io/restartedAt"]
                 .as_str()
                 .unwrap_or("");
             if pod_restarted == restarted_at {
+                if existing["metadata"]["ownerReferences"].is_null() {
+                    existing["metadata"]["ownerReferences"] =
+                        json!([owner_ref(deployment, "apps/v1", "Deployment")]);
+                    let _ = client.put_json(&path, &existing);
+                }
                 if existing["status"]["phase"].as_str() == Some("Running") {
                     ready += 1;
                 }
@@ -277,7 +282,8 @@ fn ensure_deployment_pods(client: &Client, deployment: &Value) -> Result<usize, 
         let mut metadata = json!({
             "name": pod_name,
             "namespace": namespace,
-            "labels": labels
+            "labels": labels,
+            "ownerReferences": [owner_ref(deployment, "apps/v1", "Deployment")]
         });
         if !restarted_at.is_empty() {
             metadata["annotations"] = json!({
@@ -433,6 +439,17 @@ fn ensure_job_pods(client: &Client, job: &Value) -> Result<usize, ApiError> {
     Ok(created)
 }
 
+fn owner_ref(owner: &Value, default_api: &str, default_kind: &str) -> Value {
+    json!({
+        "apiVersion": owner["apiVersion"].as_str().unwrap_or(default_api),
+        "kind": owner["kind"].as_str().unwrap_or(default_kind),
+        "name": owner["metadata"]["name"].as_str().unwrap_or(""),
+        "uid": owner["metadata"]["uid"].as_str().unwrap_or(""),
+        "controller": true,
+        "blockOwnerDeletion": true
+    })
+}
+
 fn ensure_daemonset_pods(client: &Client, daemonset: &Value, nodes: &[String]) -> Result<usize, ApiError> {
     let namespace = namespace_of(daemonset);
     let name = daemonset["metadata"]["name"].as_str().unwrap_or("daemonset");
@@ -443,7 +460,12 @@ fn ensure_daemonset_pods(client: &Client, daemonset: &Value, nodes: &[String]) -
     for node in nodes {
         let pod_name = format!("{name}-{node}");
         let path = format!("/api/v1/namespaces/{namespace}/pods/{pod_name}");
-        if let Ok(existing) = client.get_json(&path) {
+        if let Ok(mut existing) = client.get_json(&path) {
+            if existing["metadata"]["ownerReferences"].is_null() {
+                existing["metadata"]["ownerReferences"] =
+                    json!([owner_ref(daemonset, "apps/v1", "DaemonSet")]);
+                let _ = client.put_json(&path, &existing);
+            }
             if existing["status"]["phase"].as_str() == Some("Running") {
                 ready += 1;
             }
@@ -455,7 +477,8 @@ fn ensure_daemonset_pods(client: &Client, daemonset: &Value, nodes: &[String]) -
             "metadata": {
                 "name": pod_name,
                 "namespace": namespace,
-                "labels": labels
+                "labels": labels,
+                "ownerReferences": [owner_ref(daemonset, "apps/v1", "DaemonSet")]
             },
             "spec": {
                 "containers": containers,
