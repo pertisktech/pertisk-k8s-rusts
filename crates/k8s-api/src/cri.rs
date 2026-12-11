@@ -329,9 +329,12 @@ fn prepare_pod_mounts(dir: &Path, namespace: &str, pod: &Value) -> Vec<Value> {
         } else if let Some(ca_pem) = extract_kubelet_ca_pem() {
             let _ = fs::write(sa_dir.join("ca.crt"), ca_pem);
         }
-        let token = fs::read_to_string("/etc/kubernetes/bootstrap-token")
-            .unwrap_or_else(|_| format!("pertisk-sa-{namespace}"));
-        let _ = fs::write(sa_dir.join("token"), token.trim());
+        let sa_name = pod["spec"]["serviceAccountName"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+        let token = format!("pertisk-sa:{namespace}:{sa_name}");
+        let _ = fs::write(sa_dir.join("token"), &token);
         mounts.push(json!({
             "container_path": "/var/run/secrets/kubernetes.io/serviceaccount",
             "host_path": sa_dir.to_string_lossy(),

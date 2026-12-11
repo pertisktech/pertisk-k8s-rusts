@@ -936,6 +936,32 @@ fn service_account_user(service: &Service, token: &str) -> Option<User> {
             ],
         });
     }
+    if let Some(rest) = token.strip_prefix("pertisk-sa:") {
+        if let Some((namespace, name)) = rest.split_once(':') {
+            if !namespace.is_empty() && !name.is_empty() {
+                return Some(User {
+                    username: format!("system:serviceaccount:{namespace}:{name}"),
+                    groups: vec![
+                        "system:serviceaccounts".into(),
+                        format!("system:serviceaccounts:{namespace}"),
+                        "system:authenticated".into(),
+                    ],
+                });
+            }
+        }
+    }
+    if let Some(namespace) = token.strip_prefix("pertisk-sa-") {
+        if !namespace.is_empty() {
+            return Some(User {
+                username: format!("system:serviceaccount:{namespace}:default"),
+                groups: vec![
+                    "system:serviceaccounts".into(),
+                    format!("system:serviceaccounts:{namespace}"),
+                    "system:authenticated".into(),
+                ],
+            });
+        }
+    }
     None
 }
 
