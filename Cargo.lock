@@ -703,7 +703,7 @@ dependencies = [
 
 [[package]]
 name = "k8s-api"
-version = "0.1.1"
+version = "1.38.0"
 dependencies = [
  "base64",
  "bytes",
@@ -733,7 +733,7 @@ dependencies = [
 
 [[package]]
 name = "k8s-component"
-version = "0.1.1"
+version = "1.38.0"
 dependencies = [
  "k8s-release",
  "k8s-transport",
@@ -741,22 +741,22 @@ dependencies = [
 
 [[package]]
 name = "k8s-phase"
-version = "0.1.1"
+version = "1.38.0"
 
 [[package]]
 name = "k8s-release"
-version = "0.1.1"
+version = "1.38.0"
 
 [[package]]
 name = "k8s-transport"
-version = "0.1.1"
+version = "1.38.0"
 dependencies = [
  "k8s-release",
 ]
 
 [[package]]
 name = "kubeadm"
-version = "0.1.1"
+version = "1.38.0"
 dependencies = [
  "aes-gcm",
  "base64",
