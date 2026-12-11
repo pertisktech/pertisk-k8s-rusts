@@ -14,6 +14,9 @@ struct Cli {
     /// Seconds to wait before reopening watches after the API disconnects.
     #[arg(long, default_value_t = 10)]
     sync_interval: u64,
+    /// Enable coordination.k8s.io/v1 Lease leader election for HA multi-master setups.
+    #[arg(long)]
+    leader_elect: bool,
 }
 
 const WATCHES: &[&str] = &["/api/v1/pods", "/api/v1/nodes"];
@@ -39,8 +42,16 @@ fn main() {
             Ok(client) => {
                 eprintln!("kube-scheduler watching the API");
                 if let Err(err) = client.follow(WATCHES, |client| {
+                    if cli.leader_elect {
+                        let holder = std::env::var("HOSTNAME").unwrap_or_else(|_| "kube-scheduler".into());
+                        if !k8s_api::acquire_or_renew_lease(client, "kube-system", "kube-scheduler", &holder, 15)? {
+                            return Ok(());
+                        }
+                    }
                     let message = k8s_api::sync_scheduler(client)?;
-                    println!("{message}");
+                    if message != "scheduler bound 0 pods" {
+                        println!("{message}");
+                    }
                     Ok(())
                 }) {
                     eprintln!("kube-scheduler: {err}");

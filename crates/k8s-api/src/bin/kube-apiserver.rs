@@ -16,6 +16,9 @@ struct Cli {
     /// Also serve HTTPS (HTTP/2 + HTTP/1.1) on TCP at the same address for standard clients.
     #[arg(long)]
     allow_tcp: bool,
+    /// External/shared etcd v3 gRPC endpoint (e.g. 10.1.1.39:2379) for multi-master HA.
+    #[arg(long)]
+    etcd_servers: Option<String>,
 }
 
 fn main() {
@@ -28,6 +31,9 @@ fn main() {
         return;
     }
     let cli = Cli::parse();
+    if let Some(ref servers) = cli.etcd_servers {
+        std::env::set_var("PERTISK_ETCD_SERVERS", servers);
+    }
     let config = match config_from_root(&cli.root_dir, cli.bind) {
         Ok(config) => config,
         Err(err) => {

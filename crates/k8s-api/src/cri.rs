@@ -147,52 +147,132 @@ pub fn parse_version(text: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Start the first container of a pod through the host runtime. Returns the
-/// image name on success, or `None` when no runtime is available or the start fails.
-pub fn start_container(namespace: &str, pod_name: &str, pod: &Value) -> Option<String> {
-    let host = host_runtime()?;
-    let image = pod["spec"]["containers"]
+/// Outcome of attempting to start a pod's container through the host runtime.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StartOutcome {
+    /// No external container runtime is active; caller falls back to native runner.
+    NoRuntime,
+    /// Container started successfully.
+    Started { image: String, pod_ip: Option<String> },
+    /// Image pull failed (surface as `ImagePullBackOff`).
+    ImagePullError(String),
+    /// Sandbox or container create/start failed (surface as `CreateContainerError`).
+    CreateError(String),
+}
+
+/// Start the first container of a pod through the host runtime.
+pub fn start_container(namespace: &str, pod_name: &str, pod: &Value) -> StartOutcome {
+    let Some(host) = host_runtime() else {
+        return StartOutcome::NoRuntime;
+    };
+    let Some(image) = pod["spec"]["containers"]
         .as_array()
         .and_then(|c| c.first())
-        .and_then(|c| c["image"].as_str())?;
+        .and_then(|c| c["image"].as_str())
+    else {
+        return StartOutcome::NoRuntime;
+    };
     let cname = format!("k8s-{namespace}-{pod_name}");
-    let started = match host.runtime {
-        Runtime::Podman => run_ok("podman", &["run", "-d", "--replace", "--name", &cname, image]),
+    match host.runtime {
+        Runtime::Podman => {
+            if run_ok("podman", &["run", "-d", "--replace", "--name", &cname, image]) {
+                StartOutcome::Started { image: image.to_string(), pod_ip: None }
+            } else {
+                StartOutcome::CreateError(format!("podman run failed for {image}"))
+            }
+        }
         Runtime::Containerd => {
-            run_ok("ctr", &["-n", "k8s.io", "images", "pull", image])
-                && run_ok("ctr", &["-n", "k8s.io", "run", "-d", image, &cname])
+            if !run_ok("ctr", &["-n", "k8s.io", "images", "pull", image]) {
+                return StartOutcome::ImagePullError(format!("ctr pull failed for {image}"));
+            }
+            if run_ok("ctr", &["-n", "k8s.io", "run", "-d", image, &cname]) {
+                StartOutcome::Started { image: image.to_string(), pod_ip: None }
+            } else {
+                StartOutcome::CreateError(format!("ctr run failed for {image}"))
+            }
         }
         Runtime::Docker => {
             let _ = run_ok("docker", &["rm", "-f", &cname]);
-            run_ok("docker", &["pull", image]) && run_ok("docker", &["run", "-d", "--name", &cname, image])
+            if !run_ok("docker", &["pull", image]) {
+                return StartOutcome::ImagePullError(format!("docker pull failed for {image}"));
+            }
+            if run_ok("docker", &["run", "-d", "--name", &cname, image]) {
+                StartOutcome::Started { image: image.to_string(), pod_ip: None }
+            } else {
+                StartOutcome::CreateError(format!("docker run failed for {image}"))
+            }
         }
         Runtime::CriO => start_crio(namespace, pod_name, pod, image, &cname),
+    }
+}
+
+/// Stop and remove a pod's containers and sandbox on the host runtime.
+pub fn stop_pod(namespace: &str, pod_name: &str) {
+    let Some(host) = host_runtime() else {
+        return;
     };
-    started.then(|| image.to_string())
+    let cname = format!("k8s-{namespace}-{pod_name}");
+    match host.runtime {
+        Runtime::CriO => {
+            if let Some(pod_id) = existing_sandbox(namespace, pod_name) {
+                let _ = run_ok("crictl", &["stopp", &pod_id]);
+                let _ = run_ok("crictl", &["rmp", "-f", &pod_id]);
+            }
+        }
+        Runtime::Podman => {
+            let _ = run_ok("podman", &["rm", "-f", &cname]);
+        }
+        Runtime::Docker => {
+            let _ = run_ok("docker", &["rm", "-f", &cname]);
+        }
+        Runtime::Containerd => {
+            let _ = run_ok("ctr", &["-n", "k8s.io", "tasks", "kill", "-s", "SIGTERM", &cname]);
+            let _ = run_ok("ctr", &["-n", "k8s.io", "containers", "rm", &cname]);
+        }
+    }
+}
+
+/// Returns true when `/etc/cni/net.d` contains at least one CNI configuration file.
+pub fn has_cni_config() -> bool {
+    fs::read_dir("/etc/cni/net.d")
+        .ok()
+        .map(|entries| {
+            entries.flatten().any(|e| {
+                let name = e.file_name();
+                let s = name.to_string_lossy();
+                s.ends_with(".conf") || s.ends_with(".conflist") || s.ends_with(".json")
+            })
+        })
+        .unwrap_or(false)
 }
 
 /// Start a pod on CRI-O with `crictl`: create (or reuse) a pod sandbox, pull the
 /// image, then create and start the container inside that sandbox.
-fn start_crio(namespace: &str, pod_name: &str, pod: &Value, image: &str, cname: &str) -> bool {
+fn start_crio(namespace: &str, pod_name: &str, pod: &Value, image: &str, cname: &str) -> StartOutcome {
     let dir: PathBuf = std::env::temp_dir()
         .join("pertisk-cri")
         .join(format!("{namespace}-{pod_name}"));
-    if fs::create_dir_all(&dir).is_err() {
-        return false;
+    if let Err(err) = fs::create_dir_all(&dir) {
+        return StartOutcome::CreateError(format!("create pod dir: {err}"));
     }
     let uid = pod["metadata"]["uid"].as_str().unwrap_or(pod_name);
+    let host_network = pod["spec"]["hostNetwork"].as_bool().unwrap_or(false);
+    let use_cni = !host_network && has_cni_config();
     let sandbox_path = dir.join("sandbox.json");
-    if write_json(&sandbox_path, &sandbox_config(namespace, pod_name, uid, &dir)).is_err() {
-        return false;
+    if let Err(err) = write_json(
+        &sandbox_path,
+        &sandbox_config_with_cni(namespace, pod_name, uid, &dir, use_cni),
+    ) {
+        return StartOutcome::CreateError(format!("write sandbox config: {err}"));
     }
 
     let Some(pod_id) = existing_sandbox(namespace, pod_name).or_else(|| {
         capture("crictl", &["runp", &sandbox_path.to_string_lossy()])
     }) else {
-        return false;
+        return StartOutcome::CreateError("crictl runp failed".to_string());
     };
     if !run_ok("crictl", &["pull", image]) {
-        return false;
+        return StartOutcome::ImagePullError(format!("crictl pull failed for {image}"));
     }
 
     // Replace any container left over from an earlier start of this pod.
@@ -200,9 +280,10 @@ fn start_crio(namespace: &str, pod_name: &str, pod: &Value, image: &str, cname: 
         let _ = run_ok("crictl", &["rm", "-f", &old]);
     }
 
+    let mounts = prepare_pod_mounts(&dir, namespace, pod);
     let container_path = dir.join("container.json");
-    if write_json(&container_path, &container_config(cname, image, pod)).is_err() {
-        return false;
+    if let Err(err) = write_json(&container_path, &container_config_with_mounts(cname, image, pod, &mounts)) {
+        return StartOutcome::CreateError(format!("write container config: {err}"));
     }
     let Some(container_id) = capture(
         "crictl",
@@ -213,9 +294,200 @@ fn start_crio(namespace: &str, pod_name: &str, pod: &Value, image: &str, cname: 
             &sandbox_path.to_string_lossy(),
         ],
     ) else {
-        return false;
+        return StartOutcome::CreateError(format!("crictl create failed for {image}"));
     };
-    run_ok("crictl", &["start", &container_id])
+    if !run_ok("crictl", &["start", &container_id]) {
+        return StartOutcome::CreateError(format!("crictl start failed for {image}"));
+    }
+    let pod_ip = if use_cni { inspect_sandbox_ip(&pod_id) } else { None };
+    StartOutcome::Started { image: image.to_string(), pod_ip }
+}
+
+fn inspect_sandbox_ip(pod_id: &str) -> Option<String> {
+    let out = Command::new("crictl")
+        .args(["inspectp", "-o", "json", pod_id])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let v: Value = serde_json::from_slice(&out.stdout).ok()?;
+    v["status"]["network"]["ip"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn prepare_pod_mounts(dir: &Path, namespace: &str, pod: &Value) -> Vec<Value> {
+    let mut mounts = Vec::new();
+    // Project ServiceAccount namespace file (and CA cert if present on host).
+    let sa_dir = dir.join("serviceaccount");
+    if fs::create_dir_all(&sa_dir).is_ok() {
+        let _ = fs::write(sa_dir.join("namespace"), namespace);
+        if let Ok(ca) = fs::read("/etc/kubernetes/pki/ca.crt") {
+            let _ = fs::write(sa_dir.join("ca.crt"), ca);
+        }
+        mounts.push(json!({
+            "container_path": "/var/run/secrets/kubernetes.io/serviceaccount",
+            "host_path": sa_dir.to_string_lossy(),
+            "readonly": true
+        }));
+    }
+    let volumes = pod["spec"]["volumes"].as_array().cloned().unwrap_or_default();
+    let vol_mounts = pod["spec"]["containers"]
+        .as_array()
+        .and_then(|c| c.first())
+        .and_then(|c| c["volumeMounts"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    for vm in vol_mounts {
+        let Some(vname) = vm["name"].as_str() else { continue };
+        let Some(mount_path) = vm["mountPath"].as_str() else { continue };
+        let readonly = vm["readOnly"].as_bool().unwrap_or(false);
+        let Some(vol) = volumes.iter().find(|v| v["name"].as_str() == Some(vname)) else {
+            continue;
+        };
+        if let Some(hp) = vol["hostPath"]["path"].as_str() {
+            mounts.push(json!({
+                "container_path": mount_path,
+                "host_path": hp,
+                "readonly": readonly
+            }));
+        } else if vol["emptyDir"].is_object() {
+            let ed = dir.join("volumes").join(vname);
+            if fs::create_dir_all(&ed).is_ok() {
+                mounts.push(json!({
+                    "container_path": mount_path,
+                    "host_path": ed.to_string_lossy(),
+                    "readonly": readonly
+                }));
+            }
+        } else if let Some(nfs) = vol["nfs"].as_object() {
+            if let (Some(server), Some(path)) = (
+                nfs.get("server").and_then(|v| v.as_str()),
+                nfs.get("path").and_then(|v| v.as_str()),
+            ) {
+                let target = dir.join("volumes").join(vname);
+                if fs::create_dir_all(&target).is_ok() {
+                    let src = format!("{server}:{path}");
+                    let _ = run_ok("mount", &["-t", "nfs", &src, &target.to_string_lossy()]);
+                    mounts.push(json!({
+                        "container_path": mount_path,
+                        "host_path": target.to_string_lossy(),
+                        "readonly": readonly || nfs.get("readOnly").and_then(|v| v.as_bool()).unwrap_or(false)
+                    }));
+                }
+            }
+        } else if let Some(csi) = vol["csi"].as_object() {
+            if let Some(driver) = csi.get("driver").and_then(|v| v.as_str()) {
+                let uid = pod["metadata"]["uid"].as_str().unwrap_or("pod");
+                let target = PathBuf::from(format!(
+                    "/var/lib/kubelet/pods/{uid}/volumes/kubernetes.io~csi/{vname}/mount"
+                ));
+                if fs::create_dir_all(&target).is_ok() {
+                    let sock = format!("/var/lib/kubelet/plugins/{driver}/csi.sock");
+                    if Path::new(&sock).exists() && has_binary("csc") {
+                        let endpoint = format!("unix://{sock}");
+                        let _ = run_ok(
+                            "csc",
+                            &[
+                                "node",
+                                "publish",
+                                "--endpoint",
+                                &endpoint,
+                                "--target-path",
+                                &target.to_string_lossy(),
+                                vname,
+                            ],
+                        );
+                    }
+                    mounts.push(json!({
+                        "container_path": mount_path,
+                        "host_path": target.to_string_lossy(),
+                        "readonly": readonly || csi.get("readOnly").and_then(|v| v.as_bool()).unwrap_or(false)
+                    }));
+                }
+            }
+        } else if let Some(pvc) = vol["persistentVolumeClaim"].as_object() {
+            if let Some(claim) = pvc.get("claimName").and_then(|v| v.as_str()) {
+                let uid = pod["metadata"]["uid"].as_str().unwrap_or("pod");
+                let target = PathBuf::from(format!(
+                    "/var/lib/kubelet/pods/{uid}/volumes/kubernetes.io~pvc/{claim}"
+                ));
+                if fs::create_dir_all(&target).is_ok() {
+                    mounts.push(json!({
+                        "container_path": mount_path,
+                        "host_path": target.to_string_lossy(),
+                        "readonly": readonly || pvc.get("readOnly").and_then(|v| v.as_bool()).unwrap_or(false)
+                    }));
+                }
+            }
+        }
+    }
+    mounts
+}
+
+/// Evaluate a Kubernetes `Probe` (`tcpSocket`, `httpGet`, or `exec`) against `pod_ip`.
+/// Returns `true` when the probe succeeds or is empty/unsupported.
+pub fn run_probe(probe: &Value, pod_ip: &str) -> bool {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+
+    if !probe.is_object() {
+        return true;
+    }
+    let timeout = Duration::from_secs(probe["timeoutSeconds"].as_u64().unwrap_or(2).max(1));
+    if let Some(tcp) = probe["tcpSocket"].as_object() {
+        let port = tcp.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+        if port == 0 {
+            return true;
+        }
+        let host = tcp.get("host").and_then(|v| v.as_str()).unwrap_or(pod_ip);
+        let addr_str = if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        if let Ok(addr) = addr_str.parse::<SocketAddr>() {
+            return TcpStream::connect_timeout(&addr, timeout).is_ok();
+        }
+        return false;
+    }
+    if let Some(http) = probe["httpGet"].as_object() {
+        let port = http.get("port").and_then(|v| v.as_u64()).unwrap_or(80) as u16;
+        let path = http.get("path").and_then(|v| v.as_str()).unwrap_or("/");
+        let host = http.get("host").and_then(|v| v.as_str()).unwrap_or(pod_ip);
+        let addr_str = if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        let Ok(addr) = addr_str.parse::<SocketAddr>() else {
+            return false;
+        };
+        let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
+            return false;
+        };
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        if stream.write_all(req.as_bytes()).is_err() {
+            return false;
+        }
+        let mut buf = [0u8; 64];
+        let Ok(n) = stream.read(&mut buf) else {
+            return false;
+        };
+        let line = String::from_utf8_lossy(&buf[..n]);
+        let code = line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        return (200..400).contains(&code);
+    }
+    true
 }
 
 fn existing_sandbox(namespace: &str, pod_name: &str) -> Option<String> {
@@ -225,26 +497,43 @@ fn existing_sandbox(namespace: &str, pod_name: &str) -> Option<String> {
     )
 }
 
-/// CRI `PodSandboxConfig` for a pod. The sandbox shares the node's network
-/// namespace, the same as the native runner, so CRI-O does not need a CNI plugin.
+/// CRI `PodSandboxConfig` for a pod. Uses host network when `use_cni` is false
+/// (no CNI plugin installed or `spec.hostNetwork: true`), or pod network when
+/// CNI is configured.
 pub fn sandbox_config(namespace: &str, pod_name: &str, uid: &str, log_dir: &Path) -> Value {
+    sandbox_config_with_cni(namespace, pod_name, uid, log_dir, false)
+}
+
+pub fn sandbox_config_with_cni(
+    namespace: &str,
+    pod_name: &str,
+    uid: &str,
+    log_dir: &Path,
+    use_cni: bool,
+) -> Value {
+    let net_mode = if use_cni { NAMESPACE_MODE_POD } else { NAMESPACE_MODE_NODE };
     json!({
         "metadata": {"name": pod_name, "namespace": namespace, "uid": uid, "attempt": 1},
         "hostname": pod_name,
         "log_directory": log_dir.to_string_lossy(),
         "linux": {
             "security_context": {
-                "namespace_options": {"network": NAMESPACE_MODE_NODE}
+                "namespace_options": {"network": net_mode}
             }
         }
     })
 }
 
-/// CRI `NamespaceMode::NODE`.
+/// CRI `NamespaceMode::POD` and `NamespaceMode::NODE`.
+const NAMESPACE_MODE_POD: u32 = 0;
 const NAMESPACE_MODE_NODE: u32 = 2;
 
 /// CRI `ContainerConfig` for the first container of a pod.
 pub fn container_config(cname: &str, image: &str, pod: &Value) -> Value {
+    container_config_with_mounts(cname, image, pod, &[])
+}
+
+pub fn container_config_with_mounts(cname: &str, image: &str, pod: &Value, mounts: &[Value]) -> Value {
     let first = pod["spec"]["containers"].as_array().and_then(|c| c.first());
     let strings = |key: &str| -> Vec<Value> {
         first
@@ -252,11 +541,25 @@ pub fn container_config(cname: &str, image: &str, pod: &Value) -> Value {
             .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| json!(s))).collect())
             .unwrap_or_default()
     };
+    let envs: Vec<Value> = first
+        .and_then(|c| c["env"].as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|e| {
+                    let key = e["name"].as_str()?;
+                    let value = e["value"].as_str().unwrap_or("");
+                    Some(json!({"key": key, "value": value}))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     json!({
         "metadata": {"name": cname, "attempt": 1},
         "image": {"image": image},
         "command": strings("command"),
         "args": strings("args"),
+        "envs": envs,
+        "mounts": mounts,
         "log_path": "0.log",
         "linux": {}
     })

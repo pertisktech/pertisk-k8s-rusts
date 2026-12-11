@@ -170,8 +170,7 @@ impl Store {
     }
 
 
-    #[cfg(test)]
-    fn connect(addr: std::net::SocketAddr) -> Result<Self, crate::ApiError> {
+    pub(crate) fn connect(addr: std::net::SocketAddr) -> Result<Self, crate::ApiError> {
         let etcd = EtcdClient::connect(addr)?;
         Ok(Self {
             etcd,
@@ -798,7 +797,13 @@ fn route(path: &str) -> Option<Target> {
         }
         ["apis", group, version] => {
             let gv = format!("{group}/{version}");
-            if RESOURCES.iter().any(|r| r.api_version == gv) {
+            let known = RESOURCES.iter().any(|r| r.api_version == gv)
+                || dynamic_crds()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .any(|r| r.api_version == gv);
+            if known {
                 Some(Target::ApiResourceList(gv))
             } else {
                 None
@@ -892,8 +897,51 @@ fn merge_patch(target: &mut Value, patch: &Value) {
     }
 }
 
+fn dynamic_crds() -> &'static Mutex<Vec<Resource>> {
+    static CRDS: std::sync::OnceLock<Mutex<Vec<Resource>>> = std::sync::OnceLock::new();
+    CRDS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn register_crd(crd: &Value) {
+    let Some(group) = crd["spec"]["group"].as_str() else { return };
+    let Some(plural) = crd["spec"]["names"]["plural"].as_str() else { return };
+    let Some(kind) = crd["spec"]["names"]["kind"].as_str() else { return };
+    let namespaced = crd["spec"]["scope"].as_str().unwrap_or("Namespaced") == "Namespaced";
+    let versions: Vec<&str> = crd["spec"]["versions"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter(|v| v["served"].as_bool().unwrap_or(true))
+                .filter_map(|v| v["name"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut reg = dynamic_crds().lock().unwrap_or_else(|e| e.into_inner());
+    for ver in versions {
+        let gv = format!("{group}/{ver}");
+        if reg.iter().any(|r| r.plural == plural && r.api_version == gv) {
+            continue;
+        }
+        reg.push(Resource {
+            plural: Box::leak(plural.to_string().into_boxed_str()),
+            kind: Box::leak(kind.to_string().into_boxed_str()),
+            api_version: Box::leak(gv.into_boxed_str()),
+            namespaced,
+        });
+    }
+}
+
 fn find(plural: &str, api_version: &str) -> Option<Resource> {
-    RESOURCES
+    if let Some(res) = RESOURCES
+        .iter()
+        .copied()
+        .find(|resource| resource.plural == plural && resource.api_version == api_version)
+    {
+        return Some(res);
+    }
+    dynamic_crds()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .iter()
         .copied()
         .find(|resource| resource.plural == plural && resource.api_version == api_version)
@@ -942,6 +990,13 @@ fn api_group_list_body() -> Value {
             }
         }
     }
+    for resource in dynamic_crds().lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        if let Some((group, version)) = resource.api_version.split_once('/') {
+            if !seen.iter().any(|(g, _)| *g == group) {
+                seen.push((group, version));
+            }
+        }
+    }
     seen.push(("metrics.k8s.io", "v1beta1"));
     let groups: Vec<Value> = seen
         .into_iter()
@@ -973,7 +1028,7 @@ fn api_resource_list_body(group_version: &str) -> Value {
             ]
         });
     }
-    let resources: Vec<Value> = RESOURCES
+    let mut resources: Vec<Value> = RESOURCES
         .iter()
         .filter(|r| r.api_version == group_version)
         .map(|r| {
@@ -986,6 +1041,20 @@ fn api_resource_list_body(group_version: &str) -> Value {
             })
         })
         .collect();
+    for r in dynamic_crds()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|r| r.api_version == group_version)
+    {
+        resources.push(json!({
+            "name": r.plural,
+            "singularName": "",
+            "namespaced": r.namespaced,
+            "kind": r.kind,
+            "verbs": ["get", "list", "watch", "create", "update", "patch", "delete"]
+        }));
+    }
     json!({
         "kind": "APIResourceList",
         "apiVersion": "v1",
@@ -1170,6 +1239,9 @@ fn stamp(mut object: Value, revision: u64) -> Value {
     if object["kind"] == "Service" {
         ensure_service_dual_stack(&mut object);
     }
+    if object["kind"] == "CustomResourceDefinition" {
+        register_crd(&object);
+    }
     let meta = object
         .as_object_mut()
         .expect("object")
@@ -1272,9 +1344,23 @@ pub fn object_path(object: &Value) -> Result<String, String> {
         .filter(|name| !name.is_empty())
         .ok_or_else(|| "metadata.name is required".to_string())?;
     let namespace = object["metadata"]["namespace"].as_str().unwrap_or("default");
-    let resource = RESOURCES.iter().copied().find(|resource| {
-        resource.kind == kind && (api_version == resource.api_version || api_version.is_empty())
-    });
+    let resource = RESOURCES
+        .iter()
+        .copied()
+        .find(|resource| {
+            resource.kind == kind && (api_version == resource.api_version || api_version.is_empty())
+        })
+        .or_else(|| {
+            dynamic_crds()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .copied()
+                .find(|resource| {
+                    resource.kind == kind
+                        && (api_version == resource.api_version || api_version.is_empty())
+                })
+        });
     let Some(resource) = resource else {
         return Err(format!("unsupported kind {kind}"));
     };

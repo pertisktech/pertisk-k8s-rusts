@@ -136,9 +136,23 @@ pub fn spawn_background_with_tcp(
         } else {
             None
         };
-        let store = match etcd_dir {
-            Some(dir) => Store::open(&dir),
-            None => Store::ephemeral(),
+        let store = if let Ok(raw) = std::env::var("PERTISK_ETCD_SERVERS") {
+            let first = raw
+                .split(',')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_start_matches("http://")
+                .trim_start_matches("https://");
+            match first.parse::<SocketAddr>() {
+                Ok(addr) => Store::connect(addr),
+                Err(err) => Err(ApiError::message(format!("invalid PERTISK_ETCD_SERVERS '{raw}': {err}"))),
+            }
+        } else {
+            match etcd_dir {
+                Some(dir) => Store::open(&dir),
+                None => Store::ephemeral(),
+            }
         };
         let store = match store {
             Ok(store) => store,

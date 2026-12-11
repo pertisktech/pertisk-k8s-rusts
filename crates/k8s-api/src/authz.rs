@@ -32,7 +32,9 @@ fn bootstrap_objects() -> Vec<(String, Value)> {
             {"apiGroups": ["batch"], "resources": ["jobs", "cronjobs"], "verbs": ["get", "list", "watch", "update"]},
             {"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "list", "watch", "create", "update", "delete"]},
             {"apiGroups": [""], "resources": ["services", "nodes"], "verbs": ["get", "list", "watch"]},
-            {"apiGroups": [""], "resources": ["endpoints", "events"], "verbs": ["get", "create", "update"]},
+            {"apiGroups": [""], "resources": ["endpoints", "events", "persistentvolumes", "persistentvolumeclaims"], "verbs": ["get", "list", "watch", "create", "update"]},
+            {"apiGroups": ["discovery.k8s.io"], "resources": ["endpointslices"], "verbs": ["get", "list", "watch", "create", "update", "delete"]},
+            {"apiGroups": ["coordination.k8s.io"], "resources": ["leases"], "verbs": ["get", "create", "update"]},
         ]),
     ));
     objects.extend(bootstrap_role(

@@ -17,6 +17,9 @@ struct Cli {
     /// Seconds to wait before reopening watches after the API disconnects.
     #[arg(long, default_value_t = 10)]
     sync_interval: u64,
+    /// Enable coordination.k8s.io/v1 Lease leader election for HA multi-master setups.
+    #[arg(long)]
+    leader_elect: bool,
 }
 
 const WATCHES: &[&str] = &[
@@ -51,6 +54,12 @@ fn main() {
             Ok(client) => {
                 eprintln!("kube-controller-manager watching the API");
                 if let Err(err) = client.follow(WATCHES, |client| {
+                    if cli.leader_elect {
+                        let holder = std::env::var("HOSTNAME").unwrap_or_else(|_| "controller-manager".into());
+                        if !k8s_api::acquire_or_renew_lease(client, "kube-system", "kube-controller-manager", &holder, 15)? {
+                            return Ok(());
+                        }
+                    }
                     let message = k8s_api::sync_controllers(client)?;
                     println!("{message}");
                     Ok(())
