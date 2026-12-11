@@ -128,11 +128,23 @@ fn detect_capacity() -> Value {
                 .and_then(|val| val.parse::<u64>().ok())
         })
         .unwrap_or(4 * 1024 * 1024);
+    let fs_ki = std::process::Command::new("df")
+        .args(["-k", "/"])
+        .output()
+        .ok()
+        .and_then(|out| {
+            let text = String::from_utf8_lossy(&out.stdout);
+            text.lines()
+                .nth(1)
+                .and_then(|line| line.split_whitespace().nth(1))
+                .and_then(|val| val.parse::<u64>().ok())
+        })
+        .unwrap_or(20 * 1024 * 1024);
     json!({
         "cpu": cpus,
         "memory": format!("{mem_ki}Ki"),
         "pods": "110",
-        "ephemeral-storage": "20Gi"
+        "ephemeral-storage": format!("{fs_ki}Ki")
     })
 }
 
