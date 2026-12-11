@@ -4,6 +4,7 @@
 //! the static pods kubeadm wrote. `kubectl` reads and applies those objects.
 //! This is the native API surface, not a proxy in front of the Go apiserver.
 
+mod authz;
 mod client;
 mod etcd;
 mod exec;

@@ -46,6 +46,145 @@ fn healthz_and_node_over_http3() {
 }
 
 #[test]
+fn certificate_and_service_account_token_are_users() {
+    let material = certs();
+    let server = k8s_api::spawn_background(ServerConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        cert_pem: material.server_cert,
+        key_pem: material.server_key,
+        client_ca_pem: material.ca_cert.clone(),
+        role: ExecRole::Terminate,
+        pod_dir: None,
+        ca_key_pem: None,
+        etcd_dir: None,
+    })
+    .unwrap();
+    let client = Client {
+        addr: server.addr,
+        server_name: "localhost".into(),
+        ca_pem: material.ca_cert,
+        cert_pem: material.client_cert,
+        key_pem: material.client_key,
+    };
+    let (status, body) = client
+        .request(
+            "POST",
+            "/apis/authentication.k8s.io/v1/selfsubjectreviews",
+            b"{}",
+            Duration::from_secs(3),
+        )
+        .unwrap();
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let review: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(review["status"]["userInfo"]["username"], "kubernetes-admin");
+    assert!(review["status"]["userInfo"]["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|group| group == "system:authenticated"));
+
+    client
+        .put_json(
+            "/api/v1/namespaces/default/secrets/default-token",
+            &serde_json::json!({
+                "metadata": {
+                    "name": "default-token",
+                    "namespace": "default",
+                    "annotations": {"kubernetes.io/service-account.name": "default"}
+                },
+                "type": "kubernetes.io/service-account-token",
+                "data": {"token": "c2EtdG9rZW4="}
+            }),
+        )
+        .unwrap();
+    let (status, body) = client
+        .request_bearer(
+            "sa-token",
+            "POST",
+            "/apis/authentication.k8s.io/v1/selfsubjectreviews",
+            b"{}",
+        )
+        .unwrap();
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let review: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        review["status"]["userInfo"]["username"],
+        "system:serviceaccount:default:default"
+    );
+    let groups = review["status"]["userInfo"]["groups"].to_string();
+    assert!(groups.contains("system:serviceaccounts:default"), "{groups}");
+
+    let (status, body) = client
+        .request_bearer(
+            "wrong-token",
+            "GET",
+            "/api/v1/nodes",
+            b"",
+        )
+        .unwrap();
+    assert_eq!(status, 401, "{}", String::from_utf8_lossy(&body));
+    assert!(String::from_utf8_lossy(&body).contains("invalid bearer token"));
+    let (status, body) = client
+        .request_bearer("", "GET", "/api/v1/nodes", b"")
+        .unwrap();
+    assert_eq!(status, 401, "{}", String::from_utf8_lossy(&body));
+    assert!(String::from_utf8_lossy(&body).contains("client certificate required"));
+
+    let (status, body) = client
+        .request_bearer("sa-token", "GET", "/api/v1/namespaces/default/pods", b"")
+        .unwrap();
+    assert_eq!(status, 403, "{}", String::from_utf8_lossy(&body));
+    assert!(String::from_utf8_lossy(&body).contains("forbidden"));
+    client
+        .put_json(
+            "/apis/rbac.authorization.k8s.io/v1/clusterroles/pod-reader",
+            &serde_json::json!({
+                "metadata": {"name": "pod-reader"},
+                "rules": [{
+                    "apiGroups": [""],
+                    "resources": ["pods"],
+                    "verbs": ["get", "list"]
+                }]
+            }),
+        )
+        .unwrap();
+    client
+        .put_json(
+            "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/read-pods",
+            &serde_json::json!({
+                "metadata": {"name": "read-pods"},
+                "subjects": [{
+                    "kind": "ServiceAccount",
+                    "name": "default",
+                    "namespace": "default"
+                }],
+                "roleRef": {"kind": "ClusterRole", "name": "pod-reader"}
+            }),
+        )
+        .unwrap();
+    let (status, _) = client
+        .request_bearer("sa-token", "GET", "/api/v1/namespaces/default/pods", b"")
+        .unwrap();
+    assert_eq!(status, 200);
+    let (status, body) = client
+        .request_bearer(
+            "sa-token",
+            "PUT",
+            "/api/v1/nodes/edge",
+            br#"{"metadata":{"name":"edge"}}"#,
+        )
+        .unwrap();
+    assert_eq!(status, 403, "{}", String::from_utf8_lossy(&body));
+    let (status, _) = client
+        .put_json(
+            "/api/v1/nodes/edge",
+            &serde_json::json!({"metadata":{"name":"edge"}}),
+        )
+        .unwrap();
+    assert_eq!(status, 201);
+}
+
+#[test]
 fn deployment_is_scheduled_and_proxied() {
     let material = certs();
     let server = k8s_api::spawn_background(ServerConfig {
@@ -462,12 +601,117 @@ fn scheduler_binds_a_pod_when_its_watch_fires() {
     let _ = thread.join();
 }
 
+#[test]
+fn a_kubelet_sees_only_its_node_and_pods() {
+    let material = certs();
+    let server = k8s_api::spawn_background(ServerConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        cert_pem: material.server_cert,
+        key_pem: material.server_key,
+        client_ca_pem: material.ca_cert.clone(),
+        role: ExecRole::Terminate,
+        pod_dir: None,
+        ca_key_pem: None,
+        etcd_dir: None,
+    })
+    .unwrap();
+    let admin = Client {
+        addr: server.addr,
+        server_name: "localhost".into(),
+        ca_pem: material.ca_cert.clone(),
+        cert_pem: material.client_cert,
+        key_pem: material.client_key,
+    };
+    let kubelet = Client {
+        addr: server.addr,
+        server_name: "localhost".into(),
+        ca_pem: material.ca_cert,
+        cert_pem: material.node_cert,
+        key_pem: material.node_key,
+    };
+    admin
+        .put_json(
+            "/api/v1/nodes/worker",
+            &serde_json::json!({"metadata": {"name": "worker"}}),
+        )
+        .unwrap();
+    admin
+        .put_json(
+            "/api/v1/nodes/edge",
+            &serde_json::json!({"metadata": {"name": "edge"}}),
+        )
+        .unwrap();
+    admin
+        .put_json(
+            "/api/v1/namespaces/default/pods/own",
+            &serde_json::json!({
+                "metadata": {"name": "own", "namespace": "default"},
+                "spec": {"nodeName": "worker", "containers": [{"name": "app"}]}
+            }),
+        )
+        .unwrap();
+    admin
+        .put_json(
+            "/api/v1/namespaces/default/pods/other",
+            &serde_json::json!({
+                "metadata": {"name": "other", "namespace": "default"},
+                "spec": {"nodeName": "edge", "containers": [{"name": "app"}]}
+            }),
+        )
+        .unwrap();
+
+    let pods = kubelet.get_json("/api/v1/pods").unwrap();
+    let names: Vec<&str> = pods["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|pod| pod["metadata"]["name"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(names, ["own"]);
+    let nodes = kubelet.get_json("/api/v1/nodes").unwrap();
+    let names: Vec<&str> = nodes["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|node| node["metadata"]["name"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(names, ["worker"]);
+
+    let (status, body) = kubelet
+        .request(
+            "PUT",
+            "/api/v1/nodes/edge",
+            br#"{"metadata":{"name":"edge"}}"#,
+            Duration::from_secs(3),
+        )
+        .unwrap();
+    assert_eq!(status, 403, "{}", String::from_utf8_lossy(&body));
+    let (status, _) = kubelet
+        .put_json(
+            "/api/v1/nodes/worker",
+            &serde_json::json!({"metadata": {"name": "worker"}}),
+        )
+        .unwrap();
+    assert!(status == 200 || status == 201, "{status}");
+    let (status, body) = kubelet
+        .request(
+            "PUT",
+            "/api/v1/namespaces/default/pods/other",
+            br#"{"metadata":{"name":"other","namespace":"default"},"spec":{"nodeName":"edge"}}"#,
+            Duration::from_secs(3),
+        )
+        .unwrap();
+    assert_eq!(status, 403, "{}", String::from_utf8_lossy(&body));
+}
+
 struct Material {
     ca_cert: String,
     server_cert: String,
     server_key: String,
     client_cert: String,
     client_key: String,
+    node_cert: String,
+    node_key: String,
 }
 
 fn certs() -> Material {
@@ -505,11 +749,22 @@ fn certs() -> Material {
         .signed_by(&client_key, &ca, &ca_key)
         .unwrap();
 
+    let node_key = KeyPair::generate().unwrap();
+    let mut node_name = DistinguishedName::new();
+    node_name.push(DnType::CommonName, "system:node:worker");
+    node_name.push(DnType::OrganizationName, "system:nodes");
+    let mut node_params = CertificateParams::default();
+    node_params.distinguished_name = node_name;
+    node_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    let node = node_params.signed_by(&node_key, &ca, &ca_key).unwrap();
+
     Material {
         ca_cert: ca.pem(),
         server_cert: server.pem(),
         server_key: server_key.serialize_pem(),
         client_cert: client.pem(),
         client_key: client_key.serialize_pem(),
+        node_cert: node.pem(),
+        node_key: node_key.serialize_pem(),
     }
 }

@@ -1,0 +1,508 @@
+//! Request authorization.
+//!
+//! `kubernetes-admin`, `system:masters`, `kubeadm:cluster-admins`, the
+//! controller-manager, and the scheduler may do anything. A kubelet
+//! (`system:node:<name>` in `system:nodes`) may read and change that node and
+//! the pods assigned to it. Every other user needs a RoleBinding or
+//! ClusterRoleBinding.
+
+use serde_json::Value;
+
+use crate::store::Store;
+
+struct Attrs {
+    verb: String,
+    group: String,
+    resource: String,
+    namespace: String,
+    name: String,
+}
+
+pub fn authorize(
+    store: &Store,
+    username: &str,
+    groups: &[String],
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &[u8],
+) -> Result<(), Vec<u8>> {
+    if allowed(store, username, groups, method, path, query, body) {
+        Ok(())
+    } else {
+        let verb = attributes(method, path, query)
+            .map(|attrs| format!("{} {}", attrs.verb, attrs.resource))
+            .unwrap_or_else(|| method.to_string());
+        Err(forbidden(format!(
+            "forbidden: User \"{username}\" cannot {verb}"
+        )))
+    }
+}
+
+fn allowed(
+    store: &Store,
+    username: &str,
+    groups: &[String],
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &[u8],
+) -> bool {
+    if non_resource(path) || cluster_admin(username, groups) {
+        return true;
+    }
+    let Some(attrs) = attributes(method, path, query) else {
+        return false;
+    };
+    if let Some(node) = node_identity(username, groups) {
+        if node_builtin(store, node, &attrs, path, body) {
+            return true;
+        }
+    }
+    bindings_allow(store, username, groups, &attrs)
+}
+
+/// Node name from a kubelet certificate, `system:node:<name>` in `system:nodes`.
+pub fn node_identity<'a>(username: &'a str, groups: &[String]) -> Option<&'a str> {
+    if !groups.iter().any(|group| group == "system:nodes") {
+        return None;
+    }
+    username
+        .strip_prefix("system:node:")
+        .filter(|name| !name.is_empty())
+}
+
+/// Drop pods and nodes that are not this kubelet's from a list response.
+pub fn limit_node_view(bytes: &[u8], node: &str) -> Vec<u8> {
+    let Ok(mut value) = serde_json::from_slice::<Value>(bytes) else {
+        return bytes.to_vec();
+    };
+    let Some(items) = value.get_mut("items").and_then(|item| item.as_array_mut()) else {
+        return bytes.to_vec();
+    };
+    items.retain(|object| node_sees(object, node));
+    serde_json::to_vec(&value).unwrap_or_else(|_| bytes.to_vec())
+}
+
+pub fn node_sees(object: &Value, node: &str) -> bool {
+    match object["kind"].as_str() {
+        Some("Node") => object["metadata"]["name"].as_str() == Some(node),
+        Some("Pod") => object["spec"]["nodeName"].as_str() == Some(node),
+        _ => true,
+    }
+}
+
+fn node_builtin(store: &Store, node: &str, attrs: &Attrs, path: &str, body: &[u8]) -> bool {
+    match (attrs.group.as_str(), attrs.resource.as_str(), attrs.verb.as_str()) {
+        ("", "nodes", "list" | "watch") => true,
+        ("", "nodes", "get" | "update" | "patch" | "delete") => attrs.name == node,
+        ("", "pods", "list" | "watch") => true,
+        ("", "pods", "get") => pod_visible(store, path, node),
+        ("", "pods", "update" | "patch" | "create") => pod_write(store, path, body, node),
+        ("", "pods", "delete") => pod_bound(store, path, node),
+        ("", "secrets" | "configmaps", "get") => {
+            node_uses(store, node, &attrs.namespace, &attrs.resource, &attrs.name)
+        }
+        _ => false,
+    }
+}
+
+/// A kubelet may read a secret or configmap only when a pod on its node names it.
+fn node_uses(store: &Store, node: &str, namespace: &str, resource: &str, name: &str) -> bool {
+    if namespace.is_empty() || name.is_empty() {
+        return false;
+    }
+    let (status, body) = store.handle("GET", &format!("/api/v1/namespaces/{namespace}/pods"), b"");
+    if status != 200 {
+        return false;
+    }
+    let Ok(list) = serde_json::from_slice::<Value>(&body) else {
+        return false;
+    };
+    list["items"].as_array().is_some_and(|pods| {
+        pods.iter().any(|pod| {
+            pod["spec"]["nodeName"].as_str() == Some(node) && pod_references(pod, resource, name)
+        })
+    })
+}
+
+/// Whether a pod names this secret or configmap in a volume, an env var, an
+/// envFrom source, or an imagePullSecrets entry.
+fn pod_references(pod: &Value, resource: &str, name: &str) -> bool {
+    let spec = &pod["spec"];
+    let secret = resource == "secrets";
+    let volume_hit = spec["volumes"].as_array().is_some_and(|volumes| {
+        volumes.iter().any(|volume| {
+            if secret {
+                volume["secret"]["secretName"].as_str() == Some(name)
+            } else {
+                volume["configMap"]["name"].as_str() == Some(name)
+            }
+        })
+    });
+    if volume_hit {
+        return true;
+    }
+    if secret && spec["imagePullSecrets"].as_array().is_some_and(|secrets| {
+        secrets.iter().any(|secret| secret["name"].as_str() == Some(name))
+    }) {
+        return true;
+    }
+    let (key_ref, from_ref) = if secret {
+        ("secretKeyRef", "secretRef")
+    } else {
+        ("configMapKeyRef", "configMapRef")
+    };
+    ["containers", "initContainers"]
+        .iter()
+        .filter_map(|key| spec[*key].as_array())
+        .flatten()
+        .any(|container| {
+            container["envFrom"].as_array().is_some_and(|sources| {
+                sources.iter().any(|source| source[from_ref]["name"].as_str() == Some(name))
+            }) || container["env"].as_array().is_some_and(|vars| {
+                vars.iter().any(|var| var["valueFrom"][key_ref]["name"].as_str() == Some(name))
+            })
+        })
+}
+
+fn pod_visible(store: &Store, path: &str, node: &str) -> bool {
+    let (status, body) = store.handle("GET", path, b"");
+    if status == 404 {
+        return true;
+    }
+    status == 200 && pod_assigned(&body, node)
+}
+
+fn pod_write(store: &Store, path: &str, body: &[u8], node: &str) -> bool {
+    if !pod_assigned(body, node) {
+        return false;
+    }
+    let (status, existing) = store.handle("GET", path, b"");
+    if status == 404 {
+        return true;
+    }
+    status == 200 && pod_assigned(&existing, node)
+}
+
+fn pod_bound(store: &Store, path: &str, node: &str) -> bool {
+    let (status, body) = store.handle("GET", path, b"");
+    status == 200 && pod_assigned(&body, node)
+}
+
+fn pod_assigned(body: &[u8], node: &str) -> bool {
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .is_some_and(|pod| pod["spec"]["nodeName"].as_str() == Some(node))
+}
+
+fn non_resource(path: &str) -> bool {
+    matches!(path, "/healthz" | "/readyz" | "/livez" | "/version")
+}
+
+fn cluster_admin(username: &str, groups: &[String]) -> bool {
+    matches!(
+        username,
+        "kubernetes-admin" | "system:kube-controller-manager" | "system:kube-scheduler"
+    ) || groups
+        .iter()
+        .any(|group| matches!(group.as_str(), "system:masters" | "kubeadm:cluster-admins"))
+}
+
+fn bindings_allow(store: &Store, username: &str, groups: &[String], attrs: &Attrs) -> bool {
+    if list_allows(
+        store,
+        "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings",
+        username,
+        groups,
+        attrs,
+        None,
+    ) {
+        return true;
+    }
+    list_allows(
+        store,
+        "/apis/rbac.authorization.k8s.io/v1/rolebindings",
+        username,
+        groups,
+        attrs,
+        Some(attrs.namespace.as_str()),
+    )
+}
+
+fn list_allows(
+    store: &Store,
+    path: &str,
+    username: &str,
+    groups: &[String],
+    attrs: &Attrs,
+    only_namespace: Option<&str>,
+) -> bool {
+    let (status, body) = store.handle("GET", path, b"");
+    if status != 200 {
+        return false;
+    }
+    let Ok(list) = serde_json::from_slice::<Value>(&body) else {
+        return false;
+    };
+    let Some(items) = list["items"].as_array() else {
+        return false;
+    };
+    items.iter().any(|binding| {
+        if let Some(namespace) = only_namespace {
+            if namespace.is_empty() || binding["metadata"]["namespace"].as_str() != Some(namespace) {
+                return false;
+            }
+        }
+        let subjects = binding["subjects"].as_array();
+        let Some(subjects) = subjects else {
+            return false;
+        };
+        if !subjects
+            .iter()
+            .any(|subject| subject_matches(subject, username, groups))
+        {
+            return false;
+        }
+        let binding_namespace = binding["metadata"]["namespace"].as_str().unwrap_or("");
+        role_allows(store, &binding["roleRef"], binding_namespace, attrs)
+    })
+}
+
+fn subject_matches(subject: &Value, username: &str, groups: &[String]) -> bool {
+    let name = subject["name"].as_str().unwrap_or("");
+    match subject["kind"].as_str() {
+        Some("User") => name == username,
+        Some("Group") => groups.iter().any(|group| group == name),
+        Some("ServiceAccount") => {
+            let namespace = subject["namespace"].as_str().unwrap_or("default");
+            username == format!("system:serviceaccount:{namespace}:{name}")
+        }
+        _ => false,
+    }
+}
+
+fn role_allows(store: &Store, role_ref: &Value, binding_namespace: &str, attrs: &Attrs) -> bool {
+    let name = role_ref["name"].as_str().unwrap_or("");
+    if name.is_empty() {
+        return false;
+    }
+    let path = match role_ref["kind"].as_str() {
+        Some("ClusterRole") => {
+            format!("/apis/rbac.authorization.k8s.io/v1/clusterroles/{name}")
+        }
+        Some("Role") if !binding_namespace.is_empty() => {
+            format!("/apis/rbac.authorization.k8s.io/v1/namespaces/{binding_namespace}/roles/{name}")
+        }
+        _ => return false,
+    };
+    let (status, body) = store.handle("GET", &path, b"");
+    if status != 200 {
+        return false;
+    }
+    let Ok(role) = serde_json::from_slice::<Value>(&body) else {
+        return false;
+    };
+    role["rules"].as_array().is_some_and(|rules| {
+        rules.iter().any(|rule| rule_matches(rule, attrs))
+    })
+}
+
+fn rule_matches(rule: &Value, attrs: &Attrs) -> bool {
+    covers(rule["verbs"].as_array(), &attrs.verb)
+        && covers(rule["resources"].as_array(), &attrs.resource)
+        && covers(rule["apiGroups"].as_array(), &attrs.group)
+}
+
+fn covers(values: Option<&Vec<Value>>, want: &str) -> bool {
+    let Some(values) = values else {
+        return false;
+    };
+    values.iter().any(|value| {
+        let text = value.as_str().unwrap_or("");
+        text == "*" || text == want || resource_wildcard(text, want)
+    })
+}
+
+fn resource_wildcard(pattern: &str, resource: &str) -> bool {
+    pattern
+        .strip_suffix("/*")
+        .is_some_and(|prefix| resource == prefix || resource.starts_with(&format!("{prefix}/")))
+}
+
+fn attributes(method: &str, path: &str, query: &str) -> Option<Attrs> {
+    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+    let (group, rest) = match parts.as_slice() {
+        ["api", "v1", rest @ ..] => ("", rest),
+        ["apis", group, _version, rest @ ..] => (*group, rest),
+        _ => return None,
+    };
+    let (namespace, resource, collection, name) = match rest {
+        ["namespaces", namespace, plural] => (*namespace, (*plural).to_string(), true, ""),
+        ["namespaces", namespace, plural, name] => (*namespace, (*plural).to_string(), false, *name),
+        ["namespaces", namespace, plural, name, sub] => {
+            (*namespace, format!("{plural}/{sub}"), false, *name)
+        }
+        [plural] => ("", (*plural).to_string(), true, ""),
+        [plural, name] => ("", (*plural).to_string(), false, *name),
+        _ => return None,
+    };
+    Some(Attrs {
+        verb: verb(method, collection, query).to_string(),
+        group: group.to_string(),
+        resource,
+        namespace: namespace.to_string(),
+        name: name.to_string(),
+    })
+}
+
+fn verb(method: &str, collection: bool, query: &str) -> &'static str {
+    if method == "GET" && query.split('&').any(|pair| pair == "watch=1" || pair.starts_with("watch=")) {
+        return "watch";
+    }
+    match (method, collection) {
+        ("GET", true) => "list",
+        ("GET", false) => "get",
+        ("POST", _) => "create",
+        ("PUT", _) => "update",
+        ("PATCH", _) => "patch",
+        ("DELETE", _) => "delete",
+        _ => "unknown",
+    }
+}
+
+fn forbidden(message: String) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "kind": "Status",
+        "apiVersion": "v1",
+        "status": "Failure",
+        "reason": "Forbidden",
+        "message": message,
+        "code": 403
+    }))
+    .unwrap_or_else(|_| b"{}".to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_service_account_needs_a_binding_and_admin_does_not() {
+        let store = Store::default();
+        let groups = vec!["system:serviceaccounts".into(), "system:authenticated".into()];
+        let user = "system:serviceaccount:default:default";
+        assert!(!allowed(
+            &store,
+            user,
+            &groups,
+            "GET",
+            "/api/v1/namespaces/default/pods",
+            "",
+            b""
+        ));
+        assert!(allowed(
+            &store,
+            "kubernetes-admin",
+            &["system:authenticated".into()],
+            "PUT",
+            "/api/v1/nodes/edge",
+            "",
+            b""
+        ));
+        store.handle(
+            "PUT",
+            "/apis/rbac.authorization.k8s.io/v1/clusterroles/pod-reader",
+            br#"{"metadata":{"name":"pod-reader"},"rules":[{"apiGroups":[""],"resources":["pods"],"verbs":["get","list"]}]}"#,
+        );
+        store.handle(
+            "PUT",
+            "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/read-pods",
+            br#"{"metadata":{"name":"read-pods"},"subjects":[{"kind":"ServiceAccount","name":"default","namespace":"default"}],"roleRef":{"kind":"ClusterRole","name":"pod-reader"}}"#,
+        );
+        assert!(allowed(
+            &store,
+            user,
+            &groups,
+            "GET",
+            "/api/v1/namespaces/default/pods",
+            "",
+            b""
+        ));
+        assert!(!allowed(&store, user, &groups, "PUT", "/api/v1/nodes/edge", "", b""));
+        let err = authorize(&store, user, &groups, "PUT", "/api/v1/nodes/edge", "", b"").unwrap_err();
+        let text = String::from_utf8(err).unwrap();
+        assert!(text.contains("forbidden"), "{text}");
+        assert!(text.contains("cannot update nodes"), "{text}");
+    }
+
+    #[test]
+    fn a_kubelet_reads_only_the_secrets_and_configmaps_its_pods_use() {
+        let store = Store::default();
+        let groups = vec!["system:nodes".into(), "system:authenticated".into()];
+        let worker = "system:node:worker";
+        let pod = br#"{"metadata":{"name":"app","namespace":"default"},"spec":{"nodeName":"worker","containers":[{"name":"app","env":[{"name":"TOKEN","valueFrom":{"secretKeyRef":{"name":"app-token","key":"token"}}}],"envFrom":[{"configMapRef":{"name":"app-config"}}]}],"volumes":[{"name":"certs","secret":{"secretName":"app-certs"}}]}}"#;
+        store.handle("PUT", "/api/v1/namespaces/default/pods/app", pod);
+        let other = br#"{"metadata":{"name":"other","namespace":"default"},"spec":{"nodeName":"edge","containers":[{"name":"x","env":[{"name":"T","valueFrom":{"secretKeyRef":{"name":"edge-token","key":"t"}}}]}]}}"#;
+        store.handle("PUT", "/api/v1/namespaces/default/pods/other", other);
+
+        let read = |path: &str| allowed(&store, worker, &groups, "GET", path, "", b"");
+        assert!(read("/api/v1/namespaces/default/secrets/app-token"));
+        assert!(read("/api/v1/namespaces/default/secrets/app-certs"));
+        assert!(read("/api/v1/namespaces/default/configmaps/app-config"));
+        assert!(!read("/api/v1/namespaces/default/secrets/edge-token"));
+        assert!(!read("/api/v1/namespaces/default/secrets/unused"));
+        assert!(!read("/api/v1/namespaces/default/configmaps/app-certs"));
+        assert!(!read("/api/v1/namespaces/other/secrets/app-token"));
+        assert!(!allowed(&store, worker, &groups, "GET", "/api/v1/namespaces/default/secrets", "", b""));
+        assert!(!allowed(
+            &store,
+            worker,
+            &groups,
+            "PUT",
+            "/api/v1/namespaces/default/secrets/app-token",
+            "",
+            br#"{"metadata":{"name":"app-token"}}"#
+        ));
+    }
+
+    #[test]
+    fn a_kubelet_can_change_only_its_node_and_pods() {
+        let store = Store::default();
+        let groups = vec!["system:nodes".into(), "system:authenticated".into()];
+        let worker = "system:node:worker";
+        store.handle("PUT", "/api/v1/nodes/worker", br#"{"metadata":{"name":"worker"}}"#);
+        store.handle("PUT", "/api/v1/nodes/edge", br#"{"metadata":{"name":"edge"}}"#);
+        let own = br#"{"metadata":{"name":"own","namespace":"default"},"spec":{"nodeName":"worker"}}"#;
+        let other = br#"{"metadata":{"name":"other","namespace":"default"},"spec":{"nodeName":"edge"}}"#;
+        store.handle("PUT", "/api/v1/namespaces/default/pods/own", own);
+        store.handle("PUT", "/api/v1/namespaces/default/pods/other", other);
+
+        assert!(allowed(&store, worker, &groups, "GET", "/api/v1/nodes/worker", "", b""));
+        assert!(!allowed(&store, worker, &groups, "GET", "/api/v1/nodes/edge", "", b""));
+        assert!(allowed(&store, worker, &groups, "PUT", "/api/v1/nodes/worker", "", br#"{"metadata":{"name":"worker"}}"#));
+        assert!(!allowed(&store, worker, &groups, "PUT", "/api/v1/nodes/edge", "", br#"{"metadata":{"name":"edge"}}"#));
+        assert!(allowed(&store, worker, &groups, "GET", "/api/v1/pods", "", b""));
+        assert!(allowed(&store, worker, &groups, "GET", "/api/v1/namespaces/default/pods/own", "", b""));
+        assert!(!allowed(&store, worker, &groups, "GET", "/api/v1/namespaces/default/pods/other", "", b""));
+        assert!(allowed(&store, worker, &groups, "PUT", "/api/v1/namespaces/default/pods/own", "", own));
+        assert!(!allowed(&store, worker, &groups, "PUT", "/api/v1/namespaces/default/pods/other", "", other));
+        assert!(!allowed(
+            &store,
+            worker,
+            &groups,
+            "PUT",
+            "/api/v1/namespaces/default/secrets/token",
+            "",
+            br#"{"metadata":{"name":"token"}}"#
+        ));
+        assert!(node_sees(
+            &serde_json::json!({"kind":"Pod","spec":{"nodeName":"worker"}}),
+            "worker"
+        ));
+        assert!(!node_sees(
+            &serde_json::json!({"kind":"Pod","spec":{"nodeName":"edge"}}),
+            "worker"
+        ));
+    }
+}

@@ -64,6 +64,32 @@ impl Client {
         Ok(body)
     }
 
+    /// Call the API with a bearer token and no client certificate.
+    pub fn request_bearer(
+        &self,
+        token: &str,
+        method: &str,
+        path: &str,
+        body: &[u8],
+    ) -> Result<(u16, Vec<u8>), ApiError> {
+        let tls = anonymous_client_config(&self.ca_pem)?;
+        let authorization = format!("Bearer {token}");
+        let headers: &[(&str, &str)] = if token.is_empty() {
+            &[]
+        } else {
+            &[("authorization", authorization.as_str())]
+        };
+        block_round_trip(
+            self.addr,
+            &self.server_name,
+            tls,
+            method,
+            path,
+            body,
+            headers,
+        )
+    }
+
     pub fn port_forward(
         &self,
         namespace: &str,

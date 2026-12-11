@@ -7,6 +7,7 @@ use std::thread::JoinHandle;
 use bytes::Bytes;
 use h3::server::RequestResolver;
 use h3_quinn::quinn::{self, crypto::rustls::QuicServerConfig};
+use rustls::pki_types::CertificateDer;
 use tokio::sync::watch;
 
 use crate::client::{install_crypto, load_certs, load_key};
@@ -187,8 +188,8 @@ async fn accept_loop(
                 let service = service.clone();
                 tokio::spawn(async move {
                 if let Ok(connection) = incoming.await {
-                    let authenticated = connection.peer_identity().is_some();
-                    let _ = serve_connection(service, connection, authenticated).await;
+                    let user = cert_user(&connection);
+                    let _ = serve_connection(service, connection, user).await;
                 }
                 });
             }
@@ -199,15 +200,16 @@ async fn accept_loop(
 async fn serve_connection(
     service: Arc<Service>,
     connection: quinn::Connection,
-    authenticated: bool,
+    user: Option<User>,
 ) -> Result<(), ApiError> {
     let mut h3_conn = h3::server::Connection::new(h3_quinn::Connection::new(connection))
         .await
         .map_err(ApiError::message)?;
     while let Ok(Some(resolver)) = h3_conn.accept().await {
         let service = service.clone();
+        let user = user.clone();
         tokio::spawn(async move {
-            let _ = handle_resolver(service, resolver, authenticated).await;
+            let _ = handle_resolver(service, resolver, user).await;
         });
     }
     Ok(())
@@ -216,7 +218,7 @@ async fn serve_connection(
 async fn handle_resolver<C>(
     service: Arc<Service>,
     resolver: RequestResolver<C, Bytes>,
-    authenticated: bool,
+    cert_user: Option<User>,
 ) -> Result<(), ApiError>
 where
     C: h3::quic::Connection<Bytes>,
@@ -239,9 +241,6 @@ where
         .get("authorization")
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
-    if !authenticated && !public_request(&method, &path) {
-        return send_bytes::<C>(&mut stream, 401, "text/plain", b"client certificate required\n").await;
-    }
     if method == "POST" && path == "/api/v1/bootstrap/kubelet" {
         let (status, payload) = bootstrap_kubelet(&service, authorization.as_deref(), &body);
         return send_bytes::<C>(&mut stream, status, "application/json", &payload).await;
@@ -250,8 +249,60 @@ where
         let (status, payload) = bootstrap_certs(&service, authorization.as_deref());
         return send_bytes::<C>(&mut stream, status, "application/json", &payload).await;
     }
+    let user = if cert_user.is_some() {
+        cert_user
+    } else if let Some(token) = bearer(authorization.as_deref()) {
+        match service_account_user(&service, token) {
+            Some(user) => Some(user),
+            None if public_request(&method, &path) => None,
+            None => {
+                return send_bytes::<C>(
+                    &mut stream,
+                    401,
+                    "text/plain",
+                    b"invalid bearer token\n",
+                )
+                .await;
+            }
+        }
+    } else {
+        None
+    };
+    if user.is_none() && !public_request(&method, &path) {
+        return send_bytes::<C>(&mut stream, 401, "text/plain", b"client certificate required\n").await;
+    }
+    if (method == "POST" || method == "GET")
+        && path == "/apis/authentication.k8s.io/v1/selfsubjectreviews"
+    {
+        let Some(user) = user else {
+            return send_bytes::<C>(&mut stream, 401, "text/plain", b"client certificate required\n").await;
+        };
+        return send_bytes::<C>(
+            &mut stream,
+            200,
+            "application/json",
+            &self_subject_review(&user),
+        )
+        .await;
+    }
+    if let Some(user) = &user {
+        if let Err(body) = crate::authz::authorize(
+            &service.store,
+            &user.username,
+            &user.groups,
+            &method,
+            &path,
+            &query,
+            &body,
+        ) {
+            return send_bytes::<C>(&mut stream, 403, "application/json", &body).await;
+        }
+    }
     if method == "GET" && exec::pod_action(&path).is_none() && watch_requested(&query) {
-        return serve_watch::<C>(service, stream, &path).await;
+        let node = user.as_ref().and_then(|user| {
+            crate::authz::node_identity(&user.username, &user.groups).map(str::to_string)
+        });
+        return serve_watch::<C>(service, stream, &path, node).await;
     }
     let protocol = request
         .headers()
@@ -261,7 +312,14 @@ where
     let (status, content_type, payload) = if exec::pod_action(&path).is_some() {
         handle_pod(&service, &method, &path, &query, protocol.as_deref(), &body).await
     } else {
-        let (status, payload) = service.store.handle(&method, &path, &body);
+        let (status, mut payload) = service.store.handle(&method, &path, &body);
+        if status == 200 {
+            if let Some(user) = &user {
+                if let Some(node) = crate::authz::node_identity(&user.username, &user.groups) {
+                    payload = crate::authz::limit_node_view(&payload, node);
+                }
+            }
+        }
         let content_type = if path == "/healthz" || path == "/readyz" || path == "/livez" {
             "text/plain"
         } else {
@@ -287,6 +345,79 @@ fn public_request(method: &str, path: &str) -> bool {
     (method == "GET" && path == "/api/v1/namespaces/kube-public/configmaps/cluster-info")
         || (method == "POST" && path == "/api/v1/bootstrap/kubelet")
         || (method == "GET" && path == "/api/v1/bootstrap/certs")
+}
+
+#[derive(Clone, Debug)]
+struct User {
+    username: String,
+    groups: Vec<String>,
+}
+
+fn cert_user(connection: &quinn::Connection) -> Option<User> {
+    let identity = connection.peer_identity()?;
+    let certs = identity.downcast_ref::<Vec<CertificateDer<'static>>>()?;
+    let der = certs.first()?;
+    let (_, cert) = x509_parser::parse_x509_certificate(der.as_ref()).ok()?;
+    let username = cert
+        .subject()
+        .iter_common_name()
+        .next()
+        .and_then(|name| name.as_str().ok())
+        .unwrap_or("")
+        .to_string();
+    if username.is_empty() {
+        return None;
+    }
+    let mut groups: Vec<String> = cert
+        .subject()
+        .iter_organization()
+        .filter_map(|name| name.as_str().ok().map(str::to_string))
+        .collect();
+    groups.push("system:authenticated".into());
+    Some(User { username, groups })
+}
+
+fn service_account_user(service: &Service, token: &str) -> Option<User> {
+    let (status, body) = service.store.handle("GET", "/api/v1/secrets", b"");
+    if status != 200 {
+        return None;
+    }
+    let list: serde_json::Value = serde_json::from_slice(&body).ok()?;
+    for item in list["items"].as_array()? {
+        if item["type"].as_str() != Some("kubernetes.io/service-account-token") {
+            continue;
+        }
+        let encoded = item["data"]["token"].as_str()?;
+        let stored = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded).ok()?;
+        if stored != token.as_bytes() {
+            continue;
+        }
+        let namespace = item["metadata"]["namespace"].as_str().unwrap_or("default");
+        let name = item["metadata"]["annotations"]["kubernetes.io/service-account.name"].as_str()?;
+        return Some(User {
+            username: format!("system:serviceaccount:{namespace}:{name}"),
+            groups: vec![
+                "system:serviceaccounts".into(),
+                format!("system:serviceaccounts:{namespace}"),
+                "system:authenticated".into(),
+            ],
+        });
+    }
+    None
+}
+
+fn self_subject_review(user: &User) -> Vec<u8> {
+    let body = serde_json::json!({
+        "apiVersion": "authentication.k8s.io/v1",
+        "kind": "SelfSubjectReview",
+        "status": {
+            "userInfo": {
+                "username": user.username,
+                "groups": user.groups
+            }
+        }
+    });
+    serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec())
 }
 
 fn bootstrap_kubelet(service: &Service, authorization: Option<&str>, body: &[u8]) -> (u16, Vec<u8>) {
@@ -458,6 +589,7 @@ async fn serve_watch<C>(
     service: Arc<Service>,
     mut stream: h3::server::RequestStream<C::BidiStream, Bytes>,
     path: &str,
+    node: Option<String>,
 ) -> Result<(), ApiError>
 where
     C: h3::quic::Connection<Bytes>,
@@ -485,6 +617,9 @@ where
         .map_err(ApiError::message)?;
     stream.send_response(response).await.map_err(ApiError::message)?;
     for object in items {
+        if node.as_deref().is_some_and(|name| !crate::authz::node_sees(&object, name)) {
+            continue;
+        }
         let line = crate::store::Change {
             action: "ADDED",
             object,
@@ -504,6 +639,12 @@ where
             event = events.recv() => {
                 let Some(event) = event else { break };
                 if !event.matches(path) {
+                    continue;
+                }
+                if node
+                    .as_deref()
+                    .is_some_and(|name| !crate::authz::node_sees(&event.object, name))
+                {
                     continue;
                 }
                 if stream.send_data(Bytes::from(event.line())).await.is_err() {

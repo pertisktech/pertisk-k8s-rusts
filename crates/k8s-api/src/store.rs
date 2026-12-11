@@ -24,6 +24,10 @@ const RESOURCES: &[Resource] = &[
     Resource { plural: "endpoints", kind: "Endpoints", api_version: "v1", namespaced: true },
     Resource { plural: "deployments", kind: "Deployment", api_version: "apps/v1", namespaced: true },
     Resource { plural: "daemonsets", kind: "DaemonSet", api_version: "apps/v1", namespaced: true },
+    Resource { plural: "clusterroles", kind: "ClusterRole", api_version: "rbac.authorization.k8s.io/v1", namespaced: false },
+    Resource { plural: "clusterrolebindings", kind: "ClusterRoleBinding", api_version: "rbac.authorization.k8s.io/v1", namespaced: false },
+    Resource { plural: "roles", kind: "Role", api_version: "rbac.authorization.k8s.io/v1", namespaced: true },
+    Resource { plural: "rolebindings", kind: "RoleBinding", api_version: "rbac.authorization.k8s.io/v1", namespaced: true },
 ];
 
 #[derive(Clone)]
@@ -423,6 +427,35 @@ fn route(path: &str) -> Option<Target> {
                 (*name).to_string(),
             ))
         }
+        ["apis", "rbac.authorization.k8s.io", "v1", plural] => {
+            let resource = find(plural, "rbac.authorization.k8s.io/v1")?;
+            Some(Target::List(resource, String::new()))
+        }
+        ["apis", "rbac.authorization.k8s.io", "v1", plural, name] => {
+            let resource = find(plural, "rbac.authorization.k8s.io/v1")?;
+            if resource.namespaced {
+                return None;
+            }
+            Some(Target::One(resource, String::new(), (*name).to_string()))
+        }
+        ["apis", "rbac.authorization.k8s.io", "v1", "namespaces", namespace, plural] => {
+            let resource = find(plural, "rbac.authorization.k8s.io/v1")?;
+            if !resource.namespaced {
+                return None;
+            }
+            Some(Target::List(resource, (*namespace).to_string()))
+        }
+        ["apis", "rbac.authorization.k8s.io", "v1", "namespaces", namespace, plural, name] => {
+            let resource = find(plural, "rbac.authorization.k8s.io/v1")?;
+            if !resource.namespaced {
+                return None;
+            }
+            Some(Target::One(
+                resource,
+                (*namespace).to_string(),
+                (*name).to_string(),
+            ))
+        }
         _ => None,
     }
 }
@@ -517,8 +550,13 @@ pub fn object_path(object: &Value) -> Result<String, String> {
             format!("/apis/{}/namespaces/{namespace}", resource.api_version)
         };
         Ok(format!("{prefix}/{}/{name}", resource.plural))
-    } else {
+    } else if resource.api_version == "v1" {
         Ok(format!("/api/v1/{}/{name}", resource.plural))
+    } else {
+        Ok(format!(
+            "/apis/{}/{}/{name}",
+            resource.api_version, resource.plural
+        ))
     }
 }
 
