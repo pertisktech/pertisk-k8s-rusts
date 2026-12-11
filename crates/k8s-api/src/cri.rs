@@ -320,13 +320,18 @@ fn inspect_sandbox_ip(pod_id: &str) -> Option<String> {
 
 fn prepare_pod_mounts(dir: &Path, namespace: &str, pod: &Value) -> Vec<Value> {
     let mut mounts = Vec::new();
-    // Project ServiceAccount namespace file (and CA cert if present on host).
+    // Project ServiceAccount namespace, ca.crt, and token files for in-cluster clients.
     let sa_dir = dir.join("serviceaccount");
     if fs::create_dir_all(&sa_dir).is_ok() {
         let _ = fs::write(sa_dir.join("namespace"), namespace);
         if let Ok(ca) = fs::read("/etc/kubernetes/pki/ca.crt") {
             let _ = fs::write(sa_dir.join("ca.crt"), ca);
+        } else if let Some(ca_pem) = extract_kubelet_ca_pem() {
+            let _ = fs::write(sa_dir.join("ca.crt"), ca_pem);
         }
+        let token = fs::read_to_string("/etc/kubernetes/bootstrap-token")
+            .unwrap_or_else(|_| format!("pertisk-sa-{namespace}"));
+        let _ = fs::write(sa_dir.join("token"), token.trim());
         mounts.push(json!({
             "container_path": "/var/run/secrets/kubernetes.io/serviceaccount",
             "host_path": sa_dir.to_string_lossy(),
@@ -590,6 +595,28 @@ pub fn container_config_with_mounts(cname: &str, image: &str, pod: &Value, mount
         "log_path": "0.log",
         "linux": linux
     })
+}
+
+fn extract_kubelet_ca_pem() -> Option<Vec<u8>> {
+    let text = fs::read_to_string("/etc/kubernetes/kubelet.conf").ok()?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("certificate-authority-data:") {
+            let b64 = rest.trim().trim_matches('"');
+            if let Ok(out) = Command::new("base64").args(["-d"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().and_then(|mut child| {
+                use std::io::Write;
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(b64.as_bytes());
+                }
+                child.wait_with_output()
+            }) {
+                if out.status.success() && !out.stdout.is_empty() {
+                    return Some(out.stdout);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn detect_apiserver_endpoint() -> Option<(String, String)> {
