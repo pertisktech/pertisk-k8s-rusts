@@ -263,12 +263,48 @@ fn publish_static_pods(client: &Client, root: &Path, node_name: &str) -> Result<
     Ok(names)
 }
 
+fn sample_proc_stat() -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string("/proc/stat").ok()?;
+    let line = text.lines().find(|l| l.starts_with("cpu "))?;
+    let vals: Vec<u64> = line
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|s| s.parse::<u64>().ok())
+        .collect();
+    if vals.len() < 4 {
+        return None;
+    }
+    let idle = vals[3].saturating_add(*vals.get(4).unwrap_or(&0));
+    let total: u64 = vals.iter().copied().sum();
+    let busy = total.saturating_sub(idle);
+    Some((busy, total))
+}
+
+fn detect_cpu_nano() -> u64 {
+    static PREV: std::sync::OnceLock<std::sync::Mutex<Option<(u64, u64)>>> =
+        std::sync::OnceLock::new();
+    let lock = PREV.get_or_init(|| std::sync::Mutex::new(None));
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get() as u64)
+        .unwrap_or(1);
+    if let Some((busy, total)) = sample_proc_stat() {
+        let mut prev = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_sample = *prev;
+        *prev = Some((busy, total));
+        if let Some((p_busy, p_total)) = prev_sample {
+            let d_busy = busy.saturating_sub(p_busy);
+            let d_total = total.saturating_sub(p_total);
+            if d_total > 0 {
+                let nano = ((d_busy as f64 / d_total as f64) * (cpus as f64) * 1_000_000_000.0) as u64;
+                return nano.max(1_000_000);
+            }
+        }
+    }
+    10_000_000
+}
+
 fn detect_host_metrics() -> (u64, u64, u64, u64, u64, u64) {
-    let cpu_nano = std::fs::read_to_string("/proc/loadavg")
-        .ok()
-        .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
-        .map(|load| (load * 1_000_000_000.0).max(10_000_000.0) as u64)
-        .unwrap_or(50_000_000);
+    let cpu_nano = detect_cpu_nano();
     let mut total_ki = 4 * 1024 * 1024u64;
     let mut avail_ki = 3 * 1024 * 1024u64;
     if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
