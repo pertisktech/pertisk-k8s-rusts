@@ -330,7 +330,8 @@ fn prepare_pod_mounts(dir: &Path, namespace: &str, pod: &Value) -> Vec<Value> {
         mounts.push(json!({
             "container_path": "/var/run/secrets/kubernetes.io/serviceaccount",
             "host_path": sa_dir.to_string_lossy(),
-            "readonly": true
+            "readonly": true,
+            "selinux_relabel": true
         }));
     }
     let volumes = pod["spec"]["volumes"].as_array().cloned().unwrap_or_default();
@@ -351,7 +352,8 @@ fn prepare_pod_mounts(dir: &Path, namespace: &str, pod: &Value) -> Vec<Value> {
             mounts.push(json!({
                 "container_path": mount_path,
                 "host_path": hp,
-                "readonly": readonly
+                "readonly": readonly,
+                "selinux_relabel": false
             }));
         } else if vol["emptyDir"].is_object() {
             let ed = dir.join("volumes").join(vname);
@@ -359,7 +361,8 @@ fn prepare_pod_mounts(dir: &Path, namespace: &str, pod: &Value) -> Vec<Value> {
                 mounts.push(json!({
                     "container_path": mount_path,
                     "host_path": ed.to_string_lossy(),
-                    "readonly": readonly
+                    "readonly": readonly,
+                    "selinux_relabel": true
                 }));
             }
         } else if let Some(nfs) = vol["nfs"].as_object() {
@@ -374,7 +377,8 @@ fn prepare_pod_mounts(dir: &Path, namespace: &str, pod: &Value) -> Vec<Value> {
                     mounts.push(json!({
                         "container_path": mount_path,
                         "host_path": target.to_string_lossy(),
-                        "readonly": readonly || nfs.get("readOnly").and_then(|v| v.as_bool()).unwrap_or(false)
+                        "readonly": readonly || nfs.get("readOnly").and_then(|v| v.as_bool()).unwrap_or(false),
+                        "selinux_relabel": false
                     }));
                 }
             }
@@ -404,7 +408,8 @@ fn prepare_pod_mounts(dir: &Path, namespace: &str, pod: &Value) -> Vec<Value> {
                     mounts.push(json!({
                         "container_path": mount_path,
                         "host_path": target.to_string_lossy(),
-                        "readonly": readonly || csi.get("readOnly").and_then(|v| v.as_bool()).unwrap_or(false)
+                        "readonly": readonly || csi.get("readOnly").and_then(|v| v.as_bool()).unwrap_or(false),
+                        "selinux_relabel": false
                     }));
                 }
             }
@@ -418,7 +423,8 @@ fn prepare_pod_mounts(dir: &Path, namespace: &str, pod: &Value) -> Vec<Value> {
                     mounts.push(json!({
                         "container_path": mount_path,
                         "host_path": target.to_string_lossy(),
-                        "readonly": readonly || pvc.get("readOnly").and_then(|v| v.as_bool()).unwrap_or(false)
+                        "readonly": readonly || pvc.get("readOnly").and_then(|v| v.as_bool()).unwrap_or(false),
+                        "selinux_relabel": false
                     }));
                 }
             }
