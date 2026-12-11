@@ -93,5 +93,9 @@ mod tests {
             ..alpha.clone()
         };
         assert_eq!(ga.help(true), "");
+        assert_eq!(PreRelease::PreAlpha.as_str(), "PRE-ALPHA");
+        assert_eq!(PreRelease::Beta.as_str(), "BETA");
+        assert_eq!(PreRelease::Ga.as_str(), "");
+        assert_eq!(PreRelease::Deprecated.as_str(), "DEPRECATED");
     }
 }

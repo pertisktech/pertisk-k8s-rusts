@@ -141,4 +141,34 @@ mod tests {
         assert!(Component::KubeApiserver.transport().datastore.is_some());
         assert!(Component::Kubelet.transport().datastore.is_none());
     }
+
+    #[test]
+    fn all_components_have_names_summaries_and_dispatch_paths() {
+        let all = [
+            Component::KubeApiserver,
+            Component::KubeControllerManager,
+            Component::KubeScheduler,
+            Component::Kubelet,
+            Component::KubeProxy,
+            Component::Kubectl,
+            Component::Kubeadm,
+        ];
+        for component in all {
+            assert!(!component.name().is_empty());
+            assert!(!component.summary().is_empty());
+            let _ = component.transport();
+            assert!(version_text(component).contains(component.name()));
+            assert!(status(component).contains(component.summary()));
+            assert!(help(component).contains("Usage:"));
+        }
+
+        assert_eq!(dispatch(Component::Kubectl, std::iter::empty::<String>()), 0);
+        assert_eq!(dispatch(Component::Kubectl, ["--version".into()]), 0);
+        assert_eq!(dispatch(Component::Kubectl, ["-V".into()]), 0);
+        assert_eq!(dispatch(Component::Kubectl, ["version".into()]), 0);
+        assert_eq!(dispatch(Component::Kubectl, ["--help".into()]), 0);
+        assert_eq!(dispatch(Component::Kubectl, ["-h".into()]), 0);
+        assert_eq!(dispatch(Component::Kubectl, ["help".into()]), 0);
+        assert_eq!(dispatch(Component::Kubectl, ["--bogus".into()]), 2);
+    }
 }

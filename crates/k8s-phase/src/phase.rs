@@ -93,3 +93,20 @@ pub fn clean_name(name: &str) -> String {
         None => lower,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn append_phase_adds_child() {
+        let mut parent = Phase::new("parent", "Parent phase");
+        parent.append_phase(Phase::new("child", "Child phase"));
+        assert_eq!(parent.phases.len(), 1);
+        assert_eq!(parent.phases[0].name, "child");
+
+        let data = RunData::new(42u32);
+        assert_eq!(data.downcast_ref::<u32>(), Some(&42));
+        assert_eq!(data.downcast_ref::<String>(), None);
+    }
+}

@@ -224,4 +224,49 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(help.iter().all(|line| line.contains("ALPHA")));
     }
+
+    #[test]
+    fn command_stream_v5_and_all_stream_ops() {
+        assert_eq!(
+            CommandStream::v5(),
+            &[
+                CommandStream::StdIn,
+                CommandStream::StdOut,
+                CommandStream::StdErr,
+                CommandStream::Error,
+                CommandStream::Resize,
+                CommandStream::Close,
+            ]
+        );
+
+        let attach = SessionRequest {
+            op: StreamOp::Attach,
+            namespace: "kube-system".into(),
+            name: "coredns".into(),
+            container: None,
+            protocols: vec![],
+        };
+        assert_eq!(attach.path(), "/api/v1/namespaces/kube-system/pods/coredns/attach");
+        assert!(attach.negotiate().unwrap_err().contains("no supported"));
+
+        let pf_missing = SessionRequest {
+            op: StreamOp::PortForward,
+            namespace: "default".into(),
+            name: "web".into(),
+            container: None,
+            protocols: vec![],
+        };
+        assert_eq!(pf_missing.path(), "/api/v1/namespaces/default/pods/web/portforward");
+        assert!(pf_missing.negotiate().unwrap_err().contains(PORT_FORWARD_V1));
+
+        let log = SessionRequest {
+            op: StreamOp::Log,
+            namespace: "default".into(),
+            name: "web".into(),
+            container: None,
+            protocols: vec![],
+        };
+        assert_eq!(log.path(), "/api/v1/namespaces/default/pods/web/log");
+        assert_eq!(log.negotiate().unwrap(), WEBTRANSPORT_PROTOCOL);
+    }
 }

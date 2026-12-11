@@ -3,7 +3,7 @@
 PREFIX ?= $(HOME)/.local/bin
 BINS := kubeadm kube-apiserver kube-controller-manager kube-scheduler kubelet kube-proxy kubectl
 
-.PHONY: build build-debug install test create-tag retag clean-tag
+.PHONY: build build-debug install test test-coverage create-tag retag clean-tag
 
 # Build all Kubernetes binaries in release mode.
 build:
@@ -26,6 +26,10 @@ install: build
 # Run all workspace tests.
 test:
 	cargo test --workspace
+
+# Run library unit tests with 100% line coverage (see tarpaulin.toml).
+test-coverage:
+	cargo tarpaulin --config tarpaulin.toml --lib
 
 # Create a new tag.
 create-tag:

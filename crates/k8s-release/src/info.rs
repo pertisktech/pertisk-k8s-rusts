@@ -119,5 +119,10 @@ mod tests {
             "v0.0.0-master+$Format:%H$"
         )
         .is_ok());
+
+        let info = Info::get();
+        assert_eq!(info.to_string(), DEFAULT_GIT_VERSION);
+        assert_eq!(default_build_binary_version().to_string(), "1.38.0");
+        set_dynamic_version(DEFAULT_GIT_VERSION).unwrap();
     }
 }
