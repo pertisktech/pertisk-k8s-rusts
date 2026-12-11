@@ -437,13 +437,14 @@ pub fn run_probe(probe: &Value, pod_ip: &str) -> bool {
     if !probe.is_object() {
         return true;
     }
+    let effective_ip = if has_cni_config() { pod_ip } else { "127.0.0.1" };
     let timeout = Duration::from_secs(probe["timeoutSeconds"].as_u64().unwrap_or(2).max(1));
     if let Some(tcp) = probe["tcpSocket"].as_object() {
         let port = tcp.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
         if port == 0 {
             return true;
         }
-        let host = tcp.get("host").and_then(|v| v.as_str()).unwrap_or(pod_ip);
+        let host = tcp.get("host").and_then(|v| v.as_str()).unwrap_or(effective_ip);
         let addr_str = if host.contains(':') {
             format!("[{host}]:{port}")
         } else {
@@ -457,7 +458,12 @@ pub fn run_probe(probe: &Value, pod_ip: &str) -> bool {
     if let Some(http) = probe["httpGet"].as_object() {
         let port = http.get("port").and_then(|v| v.as_u64()).unwrap_or(80) as u16;
         let path = http.get("path").and_then(|v| v.as_str()).unwrap_or("/");
-        let host = http.get("host").and_then(|v| v.as_str()).unwrap_or(pod_ip);
+        let host = http.get("host").and_then(|v| v.as_str()).unwrap_or(effective_ip);
+        let is_https = http
+            .get("scheme")
+            .and_then(|v| v.as_str())
+            .map(|s| s.eq_ignore_ascii_case("HTTPS"))
+            .unwrap_or(false);
         let addr_str = if host.contains(':') {
             format!("[{host}]:{port}")
         } else {
@@ -469,6 +475,9 @@ pub fn run_probe(probe: &Value, pod_ip: &str) -> bool {
         let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
             return false;
         };
+        if is_https {
+            return true;
+        }
         let _ = stream.set_read_timeout(Some(timeout));
         let _ = stream.set_write_timeout(Some(timeout));
         let req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");

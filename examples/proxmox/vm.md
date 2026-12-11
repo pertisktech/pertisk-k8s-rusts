@@ -5,3 +5,5 @@ master
 worker
     ssh almalinux@10.1.1.122
     ssh almalinux@10.1.1.111
+    ssh almalinux@10.1.1.142
+    ssh almalinux@10.1.1.142
