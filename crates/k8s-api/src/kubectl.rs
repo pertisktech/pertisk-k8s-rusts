@@ -828,19 +828,24 @@ fn table(list: &Value, wide: bool) -> String {
     let mut lines = Vec::new();
     if kind == "NodeList" {
         if wide {
-            lines.push("NAME\tSTATUS\tROLES\tVERSION\tINTERNAL-IP".to_string());
+            lines.push("NAME\tSTATUS\tROLES\tAGE\tVERSION\tINTERNAL-IP\tOS-IMAGE\tKERNEL-VERSION\tCONTAINER-RUNTIME".to_string());
         } else {
             lines.push("NAME\tSTATUS\tROLES".to_string());
         }
         for item in items {
             if wide {
+                let info = &item["status"]["nodeInfo"];
                 lines.push(format!(
-                    "{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     item["metadata"]["name"].as_str().unwrap_or(""),
                     node_status(item),
                     node_roles(item),
-                    item["status"]["nodeInfo"]["kubeletVersion"].as_str().unwrap_or("<none>"),
+                    format_age(item["metadata"]["creationTimestamp"].as_str().unwrap_or("")),
+                    info["kubeletVersion"].as_str().unwrap_or("<none>"),
                     node_internal_ip(item),
+                    info["osImage"].as_str().unwrap_or("<unknown>"),
+                    info["kernelVersion"].as_str().unwrap_or("<unknown>"),
+                    info["containerRuntimeVersion"].as_str().unwrap_or("<unknown>"),
                 ));
             } else {
                 lines.push(format!(

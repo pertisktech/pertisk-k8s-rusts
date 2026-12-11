@@ -55,6 +55,11 @@ fn run(cli: Cli) -> Result<(), i32> {
     if cli.once {
         return report(sync(&cli.root_dir, port));
     }
+    let heartbeat_root = cli.root_dir.clone();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(10));
+        let _ = sync(&heartbeat_root, port);
+    });
     let kubeconfig = cli.root_dir.join("kubelet.conf");
     loop {
         match k8s_api::Client::from_kubeconfig_file(&kubeconfig) {

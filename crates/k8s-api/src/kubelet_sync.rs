@@ -94,7 +94,7 @@ fn upsert_node(client: &Client, name: &str, kubelet_port: Option<u16>) -> Result
         "architecture": std::env::consts::ARCH,
         "osImage": detect_os_image(),
         "kernelVersion": detect_kernel_version(),
-        "containerRuntimeVersion": format!("pertisk-rust://{}", k8s_release::Info::get().git_version),
+        "containerRuntimeVersion": crate::cri::node_runtime_version(),
     });
     if let Some(port) = kubelet_port {
         status["daemonEndpoints"] = json!({"kubeletEndpoint": {"Port": port}});

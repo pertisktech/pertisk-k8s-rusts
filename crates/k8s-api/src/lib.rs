@@ -7,6 +7,7 @@
 mod alias;
 mod authz;
 mod client;
+mod cri;
 mod etcd;
 mod exec;
 mod forward;

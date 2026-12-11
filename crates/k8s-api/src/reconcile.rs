@@ -575,34 +575,7 @@ fn detect_host_ip(apiserver: std::net::SocketAddr) -> String {
 }
 
 fn maybe_start_container(namespace: &str, pod_name: &str, pod: &Value) -> Option<String> {
-    if std::env::var("PERTISK_CRI").ok().as_deref() == Some("off") {
-        return None;
-    }
-    let image = pod["spec"]["containers"]
-        .as_array()
-        .and_then(|c| c.first())
-        .and_then(|c| c["image"].as_str())?;
-    let cname = format!("k8s-{namespace}-{pod_name}");
-    if std::process::Command::new("podman")
-        .args(["run", "-d", "--replace", "--name", &cname, image])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-    {
-        return Some(image.to_string());
-    }
-    if std::process::Command::new("ctr")
-        .args(["-n", "k8s.io", "images", "pull", image])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-    {
-        let _ = std::process::Command::new("ctr")
-            .args(["-n", "k8s.io", "run", "-d", image, &cname])
-            .output();
-        return Some(image.to_string());
-    }
-    None
+    crate::cri::start_container(namespace, pod_name, pod)
 }
 
 fn emit_event(

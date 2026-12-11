@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use serde_json::{json, Value};
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{Receiver, Sender, channel};
 
 use crate::etcd::{self, Client as EtcdClient, Server as EtcdServer};
 
@@ -118,7 +118,7 @@ pub struct Store {
     etcd: EtcdClient,
     server: Option<EtcdServer>,
     gate: Mutex<()>,
-    watchers: Mutex<Vec<(String, String, UnboundedSender<Change>)>>,
+    watchers: Mutex<Vec<(String, String, Sender<Change>)>>,
     endpoint: std::net::SocketAddr,
 }
 
@@ -725,7 +725,7 @@ impl Store {
     pub(crate) fn open_watch(
         &self,
         path: &str,
-    ) -> Result<(Vec<Value>, UnboundedReceiver<Change>), (u16, Vec<u8>)> {
+    ) -> Result<(Vec<Value>, Receiver<Change>), (u16, Vec<u8>)> {
         let (resource, namespace) = match route(path) {
             Some(Target::List(resource, namespace)) => (resource, namespace),
             Some(_) => return Err(status(400, "watch requires a collection".into())),
@@ -738,8 +738,8 @@ impl Store {
         Ok((items, events))
     }
 
-    fn subscribe(&self, kind: &str, namespace: &str) -> UnboundedReceiver<Change> {
-        let (tx, rx) = unbounded_channel();
+    fn subscribe(&self, kind: &str, namespace: &str) -> Receiver<Change> {
+        let (tx, rx) = channel(256);
         self.watchers
             .lock()
             .expect("watchers")
@@ -759,7 +759,11 @@ impl Store {
             if kind != obj_kind || (!ns.is_empty() && ns != obj_ns) {
                 return !tx.is_closed();
             }
-            tx.send(change.clone()).is_ok()
+            match tx.try_send(change.clone()) {
+                Ok(()) => true,
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => true,
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
+            }
         });
     }
 }
