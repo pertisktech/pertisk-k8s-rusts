@@ -49,6 +49,21 @@ fn main() {
         }
         return;
     }
+    let resync_kubeconfig = cli.kubeconfig.clone();
+    let resync_leader = cli.leader_elect;
+    let resync_secs = cli.sync_interval.max(10);
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(resync_secs));
+        if let Ok(client) = k8s_api::Client::from_kubeconfig_file(&resync_kubeconfig) {
+            if resync_leader {
+                let holder = std::env::var("HOSTNAME").unwrap_or_else(|_| "controller-manager".into());
+                if !k8s_api::acquire_or_renew_lease(&client, "kube-system", "kube-controller-manager", &holder, 15).unwrap_or(false) {
+                    continue;
+                }
+            }
+            let _ = k8s_api::sync_controllers(&client);
+        }
+    });
     loop {
         match k8s_api::Client::from_kubeconfig_file(&cli.kubeconfig) {
             Ok(client) => {

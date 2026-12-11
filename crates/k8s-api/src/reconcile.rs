@@ -1222,6 +1222,12 @@ fn emit_event(
     component: &str,
 ) {
     let event_name = format!("{name}.{}", reason.to_lowercase());
+    let now = crate::store::now_rfc3339();
+    let event_type = if matches!(reason, "Failed" | "Unhealthy" | "FailedScheduling") {
+        "Warning"
+    } else {
+        "Normal"
+    };
     let event = json!({
         "apiVersion": "v1",
         "kind": "Event",
@@ -1234,9 +1240,11 @@ fn emit_event(
             "name": name,
             "namespace": namespace
         },
-        "type": "Normal",
+        "type": event_type,
         "reason": reason,
         "message": message,
+        "firstTimestamp": now,
+        "lastTimestamp": now,
         "source": { "component": component }
     });
     let _ = client.put_json(
