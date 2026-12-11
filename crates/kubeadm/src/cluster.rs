@@ -276,7 +276,7 @@ pub fn bootstrap_worker(options: &RunOptions) -> Result<(), PhaseError> {
         return Ok(());
     }
     let (addr, server_name, ca) = discover_verified_ca(options)?;
-    let (cert, key) = Client::bootstrap_kubelet_cert(
+    let (cert, key, serving) = Client::bootstrap_kubelet_cert(
         addr,
         &server_name,
         &ca,
@@ -285,6 +285,10 @@ pub fn bootstrap_worker(options: &RunOptions) -> Result<(), PhaseError> {
     )
     .map_err(phase)?;
     crate::layout::write_text(&options.pki("ca.crt"), &ca, false)?;
+    if let Some((serving_cert, serving_key)) = serving {
+        crate::layout::write_text(&options.pki("kubelet-serving.crt"), &serving_cert, false)?;
+        crate::layout::write_text(&options.pki("kubelet-serving.key"), &serving_key, true)?;
+    }
     crate::kubeconfig::kubelet_material(options, &ca, &cert, &key)
 }
 

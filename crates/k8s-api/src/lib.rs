@@ -4,6 +4,7 @@
 //! the static pods kubeadm wrote. `kubectl` reads and applies those objects.
 //! This is the native API surface, not a proxy in front of the Go apiserver.
 
+mod alias;
 mod authz;
 mod client;
 mod etcd;
@@ -26,11 +27,15 @@ pub use forward::program as program_service_forwarding;
 pub use kubelet_sync::sync_once as kubelet_sync_once;
 pub use kubelet_sync::sync_once_serving as kubelet_sync_serving;
 pub use runtime::supervise as supervise_pods;
+pub use alias::remove_all as remove_cluster_ip_aliases;
 pub use reconcile::{
     controller_sync_once, mark_pods_running, proxy_sync_once, scheduler_sync_once, sync_controllers,
-    sync_proxy, sync_scheduler,
+    sync_proxy, sync_scheduler, ProxyOptions,
 };
-pub use kubectl::{apply_file, get, health};
+pub use kubectl::{
+    apply_file, create_configmap, create_namespace, create_secret, delete, delete_file, describe,
+    get, get_with_output, health,
+};
 pub use server::{
     config_from_root, kubelet_server_config, spawn_background, ExecRole, ServerConfig, ServerHandle,
 };

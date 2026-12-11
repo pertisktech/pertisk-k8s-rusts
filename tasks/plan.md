@@ -28,7 +28,7 @@ Target release is Kubernetes 1.38. The API is HTTP/3. Exec, logs, and port-forwa
 - [x] Watches as long-lived HTTP/3 streams
 - [x] Replace the in-memory store with etcd over gRPC
 - [x] Authentication: a client certificate is the user named by its subject, and a service-account token secret is `system:serviceaccount:<namespace>:<name>`. `SelfSubjectReview` reports the caller
-- [x] Authorization: Role and ClusterRole bindings allow or deny the caller. `kubernetes-admin`, `system:masters`, `kubeadm:cluster-admins`, the controller-manager, and the scheduler may do anything. `system:node:<name>` may change that node and the pods assigned to it, and read only the secrets and configmaps those pods name
+- [x] Authorization: Role and ClusterRole bindings allow or deny the caller. `kubernetes-admin`, `system:masters`, and `kubeadm:cluster-admins` may do anything. The controller-manager and scheduler have bootstrap ClusterRoles that allow only what their loops use. `system:node:<name>` may change that node and the pods assigned to it, and read only the secrets and configmaps those pods name
 
 ## 4. Control plane loops
 

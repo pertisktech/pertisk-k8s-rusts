@@ -704,6 +704,109 @@ fn a_kubelet_sees_only_its_node_and_pods() {
     assert_eq!(status, 403, "{}", String::from_utf8_lossy(&body));
 }
 
+#[test]
+fn control_plane_loops_run_under_their_own_identities() {
+    let material = certs();
+    let server = k8s_api::spawn_background(ServerConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        cert_pem: material.server_cert,
+        key_pem: material.server_key,
+        client_ca_pem: material.ca_cert.clone(),
+        role: ExecRole::Terminate,
+        pod_dir: None,
+        ca_key_pem: None,
+        etcd_dir: None,
+    })
+    .unwrap();
+    let as_user = |cert: &str, key: &str| Client {
+        addr: server.addr,
+        server_name: "localhost".into(),
+        ca_pem: material.ca_cert.clone(),
+        cert_pem: cert.into(),
+        key_pem: key.into(),
+    };
+    let admin = as_user(&material.client_cert, &material.client_key);
+    let manager = as_user(&material.manager_cert, &material.manager_key);
+    let scheduler = as_user(&material.scheduler_cert, &material.scheduler_key);
+
+    admin
+        .put_json(
+            "/api/v1/nodes/control-plane",
+            &serde_json::json!({
+                "metadata": {"name": "control-plane"},
+                "status": {"conditions": [{"type": "Ready", "status": "True"}]}
+            }),
+        )
+        .unwrap();
+    admin
+        .put_json(
+            "/apis/apps/v1/namespaces/kube-system/deployments/coredns",
+            &serde_json::json!({
+                "metadata": {"name": "coredns", "namespace": "kube-system"},
+                "spec": {
+                    "replicas": 1,
+                    "selector": {"matchLabels": {"k8s-app": "kube-dns"}},
+                    "template": {
+                        "metadata": {"labels": {"k8s-app": "kube-dns"}},
+                        "spec": {"containers": [{"name": "coredns", "image": "registry.k8s.io/coredns:v1.15.0"}]}
+                    }
+                }
+            }),
+        )
+        .unwrap();
+    admin
+        .put_json(
+            "/api/v1/namespaces/kube-system/services/kube-dns",
+            &serde_json::json!({
+                "metadata": {"name": "kube-dns", "namespace": "kube-system"},
+                "spec": {
+                    "clusterIP": "10.96.0.10",
+                    "selector": {"k8s-app": "kube-dns"},
+                    "ports": [{"port": 53, "protocol": "TCP"}]
+                }
+            }),
+        )
+        .unwrap();
+
+    let created = k8s_api::sync_controllers(&manager).unwrap();
+    assert!(created.contains("1 deployment"), "{created}");
+    let bound = k8s_api::sync_scheduler(&scheduler).unwrap();
+    assert!(bound.contains("coredns-0 -> control-plane"), "{bound}");
+    assert_eq!(k8s_api::mark_pods_running(&admin, "control-plane").unwrap(), 1);
+    k8s_api::sync_controllers(&manager).unwrap();
+    let endpoints = admin
+        .get_json("/api/v1/namespaces/kube-system/endpoints/kube-dns")
+        .unwrap();
+    assert!(endpoints["subsets"][0]["addresses"][0]["ip"].as_str().is_some(), "{endpoints}");
+
+    let denied = |result: Result<serde_json::Value, k8s_api::ApiError>| match result {
+        Ok(_) => 200,
+        Err(k8s_api::ApiError::Status { code, .. }) => code,
+        Err(err) => panic!("{err}"),
+    };
+    let put_denied = |result: Result<(u16, serde_json::Value), k8s_api::ApiError>| match result {
+        Ok((status, _)) => status,
+        Err(k8s_api::ApiError::Status { code, .. }) => code,
+        Err(err) => panic!("{err}"),
+    };
+    assert_eq!(
+        put_denied(manager.put_json(
+            "/api/v1/nodes/control-plane",
+            &serde_json::json!({"metadata": {"name": "control-plane"}, "spec": {"unschedulable": true}}),
+        )),
+        403
+    );
+    assert_eq!(denied(manager.get_json("/api/v1/namespaces/kube-system/secrets")), 403);
+    assert_eq!(
+        put_denied(scheduler.put_json(
+            "/api/v1/namespaces/kube-system/endpoints/kube-dns",
+            &serde_json::json!({"metadata": {"name": "kube-dns", "namespace": "kube-system"}}),
+        )),
+        403
+    );
+    assert_eq!(denied(scheduler.get_json("/api/v1/namespaces/kube-system/secrets")), 403);
+}
+
 struct Material {
     ca_cert: String,
     server_cert: String,
@@ -712,6 +815,10 @@ struct Material {
     client_key: String,
     node_cert: String,
     node_key: String,
+    manager_cert: String,
+    manager_key: String,
+    scheduler_cert: String,
+    scheduler_key: String,
 }
 
 fn certs() -> Material {
@@ -758,6 +865,19 @@ fn certs() -> Material {
     node_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
     let node = node_params.signed_by(&node_key, &ca, &ca_key).unwrap();
 
+    let sign_client = |common_name: &str| {
+        let key = KeyPair::generate().unwrap();
+        let mut name = DistinguishedName::new();
+        name.push(DnType::CommonName, common_name);
+        let mut params = CertificateParams::default();
+        params.distinguished_name = name;
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let cert = params.signed_by(&key, &ca, &ca_key).unwrap();
+        (cert.pem(), key.serialize_pem())
+    };
+    let (manager_cert, manager_key) = sign_client("system:kube-controller-manager");
+    let (scheduler_cert, scheduler_key) = sign_client("system:kube-scheduler");
+
     Material {
         ca_cert: ca.pem(),
         server_cert: server.pem(),
@@ -766,5 +886,9 @@ fn certs() -> Material {
         client_key: client_key.serialize_pem(),
         node_cert: node.pem(),
         node_key: node_key.serialize_pem(),
+        manager_cert,
+        manager_key,
+        scheduler_cert,
+        scheduler_key,
     }
 }

@@ -1,14 +1,72 @@
 //! Request authorization.
 //!
-//! `kubernetes-admin`, `system:masters`, `kubeadm:cluster-admins`, the
-//! controller-manager, and the scheduler may do anything. A kubelet
-//! (`system:node:<name>` in `system:nodes`) may read and change that node and
-//! the pods assigned to it. Every other user needs a RoleBinding or
+//! `kubernetes-admin`, `system:masters`, and `kubeadm:cluster-admins` may do
+//! anything. The controller-manager and the scheduler get the bootstrap roles
+//! from [`seed_bootstrap_roles`], which allow only what their loops use. A
+//! kubelet (`system:node:<name>` in `system:nodes`) may read and change that
+//! node and the pods assigned to it. Every other user needs a RoleBinding or
 //! ClusterRoleBinding.
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::store::Store;
+
+const RBAC: &str = "/apis/rbac.authorization.k8s.io/v1";
+
+/// Write the controller-manager and scheduler roles and their bindings when they are
+/// missing. An existing object is left alone, so an edit by an operator survives a restart.
+pub fn seed_bootstrap_roles(store: &Store) {
+    for (path, object) in bootstrap_objects() {
+        if store.handle("GET", &path, b"").0 == 404 {
+            store.handle("PUT", &path, object.to_string().as_bytes());
+        }
+    }
+}
+
+fn bootstrap_objects() -> Vec<(String, Value)> {
+    let mut objects = Vec::new();
+    objects.extend(bootstrap_role(
+        "system:kube-controller-manager",
+        json!([
+            {"apiGroups": ["apps"], "resources": ["deployments", "daemonsets"], "verbs": ["get", "list", "watch"]},
+            {"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "list", "watch", "create", "update"]},
+            {"apiGroups": [""], "resources": ["services", "nodes"], "verbs": ["get", "list", "watch"]},
+            {"apiGroups": [""], "resources": ["endpoints"], "verbs": ["get", "create", "update"]},
+        ]),
+    ));
+    objects.extend(bootstrap_role(
+        "system:kube-scheduler",
+        json!([
+            {"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "list", "watch", "update"]},
+            {"apiGroups": [""], "resources": ["nodes"], "verbs": ["get", "list", "watch"]},
+        ]),
+    ));
+    objects
+}
+
+fn bootstrap_role(name: &str, rules: Value) -> Vec<(String, Value)> {
+    vec![
+        (
+            format!("{RBAC}/clusterroles/{name}"),
+            json!({
+                "apiVersion": "rbac.authorization.k8s.io/v1",
+                "kind": "ClusterRole",
+                "metadata": {"name": name},
+                "rules": rules
+            }),
+        ),
+        (
+            format!("{RBAC}/clusterrolebindings/{name}"),
+            json!({
+                "apiVersion": "rbac.authorization.k8s.io/v1",
+                "kind": "ClusterRoleBinding",
+                "metadata": {"name": name},
+                "subjects": [{"kind": "User", "name": name}],
+                "roleRef": {"kind": "ClusterRole", "name": name}
+            }),
+        ),
+    ]
+}
 
 struct Attrs {
     verb: String,
@@ -201,10 +259,8 @@ fn non_resource(path: &str) -> bool {
 }
 
 fn cluster_admin(username: &str, groups: &[String]) -> bool {
-    matches!(
-        username,
-        "kubernetes-admin" | "system:kube-controller-manager" | "system:kube-scheduler"
-    ) || groups
+    matches!(username, "kubernetes-admin" | "kube-apiserver-kubelet-client")
+        || groups
         .iter()
         .any(|group| matches!(group.as_str(), "system:masters" | "kubeadm:cluster-admins"))
 }
@@ -434,6 +490,55 @@ mod tests {
         let text = String::from_utf8(err).unwrap();
         assert!(text.contains("forbidden"), "{text}");
         assert!(text.contains("cannot update nodes"), "{text}");
+    }
+
+    #[test]
+    fn control_plane_loops_get_only_their_bootstrap_roles() {
+        let store = Store::default();
+        seed_bootstrap_roles(&store);
+        let groups = vec!["system:authenticated".into()];
+        let can = |user: &str, method: &str, path: &str, query: &str| {
+            allowed(&store, user, &groups, method, path, query, b"")
+        };
+        let manager = "system:kube-controller-manager";
+        assert!(can(manager, "GET", "/apis/apps/v1/deployments", "watch=1"));
+        assert!(can(manager, "GET", "/api/v1/pods", ""));
+        assert!(can(manager, "PUT", "/api/v1/namespaces/default/pods/web-0", ""));
+        assert!(can(manager, "PUT", "/api/v1/namespaces/default/endpoints/web", ""));
+        assert!(can(manager, "GET", "/api/v1/nodes", ""));
+        assert!(!can(manager, "GET", "/api/v1/namespaces/default/secrets", ""));
+        assert!(!can(manager, "PUT", "/api/v1/nodes/worker", ""));
+        assert!(!can(manager, "DELETE", "/api/v1/namespaces/default/pods/web-0", ""));
+        assert!(!can(manager, "PUT", "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/x", ""));
+
+        let scheduler = "system:kube-scheduler";
+        assert!(can(scheduler, "GET", "/api/v1/pods", "watch=1"));
+        assert!(can(scheduler, "GET", "/api/v1/nodes", ""));
+        assert!(can(scheduler, "PUT", "/api/v1/namespaces/default/pods/web-0", ""));
+        assert!(!can(scheduler, "PUT", "/api/v1/namespaces/default/endpoints/web", ""));
+        assert!(!can(scheduler, "PUT", "/apis/apps/v1/namespaces/default/deployments/web", ""));
+        assert!(!can(scheduler, "GET", "/api/v1/namespaces/default/secrets/token", ""));
+    }
+
+    #[test]
+    fn seeding_does_not_overwrite_an_operator_edit() {
+        let store = Store::default();
+        seed_bootstrap_roles(&store);
+        store.handle(
+            "PUT",
+            "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/system:kube-scheduler",
+            br#"{"metadata":{"name":"system:kube-scheduler"},"subjects":[],"roleRef":{"kind":"ClusterRole","name":"system:kube-scheduler"}}"#,
+        );
+        seed_bootstrap_roles(&store);
+        assert!(!allowed(
+            &store,
+            "system:kube-scheduler",
+            &["system:authenticated".into()],
+            "GET",
+            "/api/v1/pods",
+            "",
+            b""
+        ));
     }
 
     #[test]

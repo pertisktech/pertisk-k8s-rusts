@@ -284,7 +284,7 @@ impl Client {
         ca_pem: &str,
         token: &str,
         node_name: &str,
-    ) -> Result<(String, String), ApiError> {
+    ) -> Result<(String, String, Option<(String, String)>), ApiError> {
         let body = serde_json::to_vec(&serde_json::json!({"nodeName": node_name})).map_err(ApiError::message)?;
         let authorization = format!("Bearer {token}");
         let (status, response) = block_round_trip(
@@ -311,7 +311,13 @@ impl Client {
             .as_str()
             .ok_or_else(|| ApiError::message("bootstrap response has no key"))?
             .to_string();
-        Ok((cert, key))
+        let serving = match (parsed["servingCert"].as_str(), parsed["servingKey"].as_str()) {
+            (Some(serving_cert), Some(serving_key)) => {
+                Some((serving_cert.to_string(), serving_key.to_string()))
+            }
+            _ => None,
+        };
+        Ok((cert, key, serving))
     }
 
     /// Download the sealed control-plane certificate bundle with a bootstrap token.

@@ -8,9 +8,9 @@ use clap::{Parser, Subcommand};
 #[derive(Parser)]
 #[command(name = "kubectl", about = "Talk to the native HTTP/3 Kubernetes API")]
 struct Cli {
-    /// kubeconfig written by kubeadm. Defaults to kubernetes/admin.conf.
-    #[arg(long, default_value = "kubernetes/admin.conf")]
-    kubeconfig: PathBuf,
+    /// kubeconfig written by kubeadm. Uses $KUBECONFIG or kubernetes/admin.conf.
+    #[arg(long)]
+    kubeconfig: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -25,11 +25,37 @@ enum Command {
         name: Option<String>,
         #[arg(short = 'n', long, default_value = "default")]
         namespace: String,
+        /// List namespaced objects in every namespace.
+        #[arg(short = 'A', long)]
+        all_namespaces: bool,
+        #[arg(short = 'o', long)]
+        output: Option<String>,
     },
     /// Create or replace an object from a YAML file.
     Apply {
         #[arg(short = 'f', long)]
         filename: PathBuf,
+    },
+    /// Delete an object by resource/name or from a YAML file.
+    Delete {
+        resource: Option<String>,
+        name: Option<String>,
+        #[arg(short = 'n', long, default_value = "default")]
+        namespace: String,
+        #[arg(short = 'f', long)]
+        filename: Option<PathBuf>,
+    },
+    /// Show details of a specific resource.
+    Describe {
+        resource: String,
+        name: String,
+        #[arg(short = 'n', long, default_value = "default")]
+        namespace: String,
+    },
+    /// Create a namespace, configmap, or secret.
+    Create {
+        #[command(subcommand)]
+        target: CreateCommand,
     },
     /// Print the log kubelet recorded for a pod.
     Logs {
@@ -55,6 +81,32 @@ enum Command {
     },
 }
 
+#[derive(Subcommand)]
+enum CreateCommand {
+    /// Create a namespace.
+    #[command(alias = "ns")]
+    Namespace { name: String },
+    /// Create a configmap from literal key=value pairs.
+    #[command(alias = "cm")]
+    Configmap {
+        name: String,
+        #[arg(short = 'n', long, default_value = "default")]
+        namespace: String,
+        #[arg(long = "from-literal")]
+        from_literal: Vec<String>,
+    },
+    /// Create a secret from literal key=value pairs.
+    Secret {
+        /// Secret type (e.g. generic).
+        kind: String,
+        name: String,
+        #[arg(short = 'n', long, default_value = "default")]
+        namespace: String,
+        #[arg(long = "from-literal")]
+        from_literal: Vec<String>,
+    },
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--version") || args.first().map(String::as_str) == Some("-V")
@@ -63,6 +115,10 @@ fn main() {
         return;
     }
     let cli = Cli::parse();
+    let kubeconfig = cli
+        .kubeconfig
+        .or_else(|| std::env::var_os("KUBECONFIG").filter(|v| !v.is_empty()).map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("kubernetes/admin.conf"));
     let result = match cli.command {
         Command::Version => {
             println!(
@@ -75,10 +131,50 @@ fn main() {
             resource,
             name,
             namespace,
-        } => k8s_api::get(&cli.kubeconfig, &resource, &namespace, name.as_deref()),
-        Command::Apply { filename } => k8s_api::apply_file(&cli.kubeconfig, &filename),
+            all_namespaces,
+            output,
+        } => {
+            let namespace = if all_namespaces { "" } else { namespace.as_str() };
+            k8s_api::get_with_output(&kubeconfig, &resource, namespace, name.as_deref(), output.as_deref())
+        }
+        Command::Apply { filename } => k8s_api::apply_file(&kubeconfig, &filename),
+        Command::Delete {
+            resource,
+            name,
+            namespace,
+            filename,
+        } => match (filename, resource, name) {
+            (Some(file), _, _) => k8s_api::delete_file(&kubeconfig, &file),
+            (None, Some(resource), Some(name)) => {
+                k8s_api::delete(&kubeconfig, &resource, &namespace, &name)
+            }
+            _ => Err(k8s_api::ApiError::message(
+                "delete requires either -f <file> or <resource> <name>",
+            )),
+        },
+        Command::Describe {
+            resource,
+            name,
+            namespace,
+        } => k8s_api::describe(&kubeconfig, &resource, &namespace, &name),
+        Command::Create { target } => match target {
+            CreateCommand::Namespace { name } => k8s_api::create_namespace(&kubeconfig, &name),
+            CreateCommand::Configmap {
+                name,
+                namespace,
+                from_literal,
+            } => parse_literals(&from_literal)
+                .and_then(|pairs| k8s_api::create_configmap(&kubeconfig, &namespace, &name, &pairs)),
+            CreateCommand::Secret {
+                kind: _,
+                name,
+                namespace,
+                from_literal,
+            } => parse_literals(&from_literal)
+                .and_then(|pairs| k8s_api::create_secret(&kubeconfig, &namespace, &name, &pairs)),
+        },
         Command::Logs { namespace, pod } => {
-            let client = match k8s_api::Client::from_kubeconfig_file(&cli.kubeconfig) {
+            let client = match k8s_api::Client::from_kubeconfig_file(&kubeconfig) {
                 Ok(client) => client,
                 Err(err) => {
                     eprintln!("kubectl: {err}");
@@ -108,7 +204,7 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-            if let Err(err) = listen_forward(&cli.kubeconfig, &namespace, &pod, local, remote) {
+            if let Err(err) = listen_forward(&kubeconfig, &namespace, &pod, local, remote) {
                 eprintln!("kubectl: {err}");
                 std::process::exit(1);
             }
@@ -119,7 +215,7 @@ fn main() {
             pod,
             command,
         } => {
-            let client = match k8s_api::Client::from_kubeconfig_file(&cli.kubeconfig) {
+            let client = match k8s_api::Client::from_kubeconfig_file(&kubeconfig) {
                 Ok(client) => client,
                 Err(err) => {
                     eprintln!("kubectl: {err}");
@@ -149,6 +245,18 @@ fn main() {
             std::process::exit(1);
         }
     }
+}
+
+fn parse_literals(items: &[String]) -> Result<Vec<(String, String)>, k8s_api::ApiError> {
+    items
+        .iter()
+        .map(|item| {
+            let (k, v) = item
+                .split_once('=')
+                .ok_or_else(|| k8s_api::ApiError::message(format!("invalid --from-literal {item}; expected key=value")))?;
+            Ok((k.to_string(), v.to_string()))
+        })
+        .collect()
 }
 
 fn parse_forward(spec: &str) -> Result<(u16, u16), String> {

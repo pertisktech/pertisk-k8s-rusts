@@ -118,6 +118,7 @@ pub fn spawn_background(config: ServerConfig) -> Result<ServerHandle, ApiError> 
                 return;
             }
         };
+        crate::authz::seed_bootstrap_roles(&store);
         let etcd_addr = store.etcd_addr();
         let _ = ready_tx.send(Ok((addr, etcd_addr)));
         runtime.block_on(accept_loop(
@@ -434,15 +435,23 @@ fn bootstrap_kubelet(service: &Service, authorization: Option<&str>, body: &[u8]
     let Some(ca_key) = service.ca_key_pem.as_deref() else {
         return status_bytes(500, "apiserver has no CA key");
     };
-    match issue_kubelet_client(&service.ca_pem, ca_key, node_name) {
-        Ok((cert, key)) => {
-            let body = serde_json::json!({"cert": cert, "key": key});
+    match (
+        issue_kubelet_client(&service.ca_pem, ca_key, node_name),
+        issue_kubelet_serving(&service.ca_pem, ca_key),
+    ) {
+        (Ok((cert, key)), Ok((serving_cert, serving_key))) => {
+            let body = serde_json::json!({
+                "cert": cert,
+                "key": key,
+                "servingCert": serving_cert,
+                "servingKey": serving_key,
+            });
             (
                 200,
                 serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec()),
             )
         }
-        Err(err) => status_bytes(500, &err.to_string()),
+        (Err(err), _) | (_, Err(err)) => status_bytes(500, &err.to_string()),
     }
 }
 
@@ -991,7 +1000,10 @@ pub fn kubelet_server_config(root: &std::path::Path, bind: SocketAddr) -> Result
             .map_err(|err| ApiError::message(format!("read {}: {err}", path.display())))
     };
     let ca = read("pki/ca.crt")?;
-    let (cert_pem, key_pem) = issue_kubelet_serving(&ca, &read("pki/ca.key")?)?;
+    let (cert_pem, key_pem) = match (read("pki/kubelet-serving.crt"), read("pki/kubelet-serving.key")) {
+        (Ok(cert), Ok(key)) => (cert, key),
+        _ => issue_kubelet_serving(&ca, &read("pki/ca.key")?)?,
+    };
     Ok(ServerConfig {
         bind,
         cert_pem,

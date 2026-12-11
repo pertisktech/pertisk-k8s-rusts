@@ -16,15 +16,30 @@ pub fn scheduler_sync_once(kubeconfig: &Path) -> Result<String, ApiError> {
     sync_scheduler(&client)
 }
 
-pub fn proxy_sync_once(kubeconfig: &Path, root: &Path) -> Result<String, ApiError> {
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProxyOptions {
+    /// Add each ClusterIP to the loopback interface and listen on ClusterIP:port.
+    /// Needs root. Off by default, which keeps listeners on `127.0.0.1`.
+    pub cluster_ip_alias: bool,
+}
+
+pub fn proxy_sync_once(kubeconfig: &Path, root: &Path, options: ProxyOptions) -> Result<String, ApiError> {
     let client = Client::from_kubeconfig_file(kubeconfig)?;
     let rules = sync_proxy(&client)?;
     let mut text = rules;
     if !text.ends_with('\n') {
         text.push('\n');
     }
-    for forward in crate::forward::program(&text) {
-        text.push_str(&format!("FORWARD {} -> {}\n", forward.local, forward.backend));
+    if options.cluster_ip_alias {
+        crate::alias::sync(root, &crate::forward::cluster_ips(&text))?;
+    }
+    for forward in crate::forward::program(&text, options.cluster_ip_alias) {
+        text.push_str(&format!(
+            "FORWARD {} {} -> {}\n",
+            forward.protocol.name(),
+            forward.local,
+            forward.backend
+        ));
     }
     let path = root.join("kube-proxy-rules");
     if let Some(parent) = path.parent() {

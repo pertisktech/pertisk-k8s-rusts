@@ -65,7 +65,7 @@ pub fn apiserver_kubelet_client(options: &RunOptions) -> Result<(), PhaseError> 
         "ca.crt",
         "ca.key",
         "kube-apiserver-kubelet-client",
-        &[],
+        &["system:masters"],
         &[ExtendedKeyUsagePurpose::ClientAuth],
         Vec::new(),
     )
