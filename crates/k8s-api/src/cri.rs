@@ -438,9 +438,31 @@ fn prepare_pod_mounts(dir: &Path, namespace: &str, pod: &Value) -> Vec<Value> {
     mounts
 }
 
+fn resolve_probe_port(port_val: Option<&Value>, container: &Value) -> Option<u16> {
+    let val = port_val?;
+    if let Some(n) = val.as_u64() {
+        return (n > 0 && n <= 65535).then_some(n as u16);
+    }
+    if let Some(name) = val.as_str() {
+        if let Ok(n) = name.parse::<u16>() {
+            return (n > 0).then_some(n);
+        }
+        if let Some(ports) = container["ports"].as_array() {
+            for p in ports {
+                if p["name"].as_str() == Some(name) {
+                    if let Some(cp) = p["containerPort"].as_u64() {
+                        return (cp > 0 && cp <= 65535).then_some(cp as u16);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Evaluate a Kubernetes `Probe` (`tcpSocket`, `httpGet`, or `exec`) against `pod_ip`.
 /// Returns `true` when the probe succeeds or is empty/unsupported.
-pub fn run_probe(probe: &Value, pod_ip: &str) -> bool {
+pub fn run_probe(probe: &Value, container: &Value, pod_ip: &str) -> bool {
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpStream};
     use std::time::Duration;
@@ -451,10 +473,9 @@ pub fn run_probe(probe: &Value, pod_ip: &str) -> bool {
     let effective_ip = if has_cni_config() { pod_ip } else { "127.0.0.1" };
     let timeout = Duration::from_secs(probe["timeoutSeconds"].as_u64().unwrap_or(2).max(1));
     if let Some(tcp) = probe["tcpSocket"].as_object() {
-        let port = tcp.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
-        if port == 0 {
+        let Some(port) = resolve_probe_port(tcp.get("port"), container) else {
             return true;
-        }
+        };
         let host = tcp.get("host").and_then(|v| v.as_str()).unwrap_or(effective_ip);
         let addr_str = if host.contains(':') {
             format!("[{host}]:{port}")
@@ -467,7 +488,9 @@ pub fn run_probe(probe: &Value, pod_ip: &str) -> bool {
         return false;
     }
     if let Some(http) = probe["httpGet"].as_object() {
-        let port = http.get("port").and_then(|v| v.as_u64()).unwrap_or(80) as u16;
+        let Some(port) = resolve_probe_port(http.get("port"), container) else {
+            return true;
+        };
         let path = http.get("path").and_then(|v| v.as_str()).unwrap_or("/");
         let host = http.get("host").and_then(|v| v.as_str()).unwrap_or(effective_ip);
         let is_https = http

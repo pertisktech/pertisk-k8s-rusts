@@ -55,19 +55,14 @@ fn run(cli: Cli) -> Result<(), i32> {
     if cli.once {
         return report(sync(&cli.root_dir, port));
     }
-    let heartbeat_root = cli.root_dir.clone();
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(10));
-        let _ = sync(&heartbeat_root, port);
-    });
-    // Sync on a timer only. Watching our own Node/Pod objects re-triggered a
-    // sync on every write, which turned into a hot loop that pinned the CPU.
+    // Sync on a single timer loop (10s minimum) to keep CPU metrics deltas
+    // accurate and avoid concurrent syncs or self-triggering watch loops.
     loop {
-        std::thread::sleep(Duration::from_secs(cli.sync_interval.max(10)));
         match sync(&cli.root_dir, port) {
             Ok(message) => println!("{message}"),
             Err(err) => eprintln!("kubelet: {err}"),
         }
+        std::thread::sleep(Duration::from_secs(cli.sync_interval.max(10)));
     }
 }
 

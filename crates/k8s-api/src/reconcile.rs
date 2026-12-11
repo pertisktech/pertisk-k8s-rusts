@@ -369,24 +369,8 @@ pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiE
             .unwrap_or(0);
         let probe_ready = if already && start_error.is_none() {
             let first = pod["spec"]["containers"].as_array().and_then(|c| c.first());
-            let live_ok = first
-                .map(|c| crate::cri::run_probe(&c["livenessProbe"], &ip))
-                .unwrap_or(true);
-            if !live_ok && pod["spec"]["restartPolicy"].as_str().unwrap_or("Always") != "Never" {
-                let _ = crate::cri::start_container(&ns, &name, &pod);
-                restart_count += 1;
-                emit_event(
-                    client,
-                    &ns,
-                    "Pod",
-                    &name,
-                    "Unhealthy",
-                    "Liveness probe failed; restarting container",
-                    "kubelet",
-                );
-            }
             first
-                .map(|c| crate::cri::run_probe(&c["readinessProbe"], &ip))
+                .map(|c| crate::cri::run_probe(&c["readinessProbe"], c, &ip))
                 .unwrap_or(true)
         } else {
             start_error.is_none()
