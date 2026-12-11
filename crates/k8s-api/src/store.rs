@@ -556,6 +556,14 @@ impl Store {
         } else {
             String::new()
         };
+        if resource.kind != "ValidatingWebhookConfiguration"
+            && resource.kind != "MutatingWebhookConfiguration"
+        {
+            let op = if create_only { "CREATE" } else { "UPDATE" };
+            if let Err(reason) = self.run_validating_webhooks(resource, &namespace, &name, op, &object) {
+                return status(403, format!("admission webhook denied the request: {reason}"));
+            }
+        }
         {
             let meta = object
                 .as_object_mut()
@@ -664,6 +672,110 @@ impl Store {
         };
         let object = serde_json::from_slice(&found.value).map_err(|err| err.to_string())?;
         Ok(Some(stamp(object, found.mod_revision)))
+    }
+
+    fn run_validating_webhooks(
+        &self,
+        resource: Resource,
+        namespace: &str,
+        name: &str,
+        operation: &str,
+        object: &Value,
+    ) -> Result<(), String> {
+        let Some(wh_res) = find("validatingwebhookconfigurations", "admissionregistration.k8s.io/v1") else {
+            return Ok(());
+        };
+        let Ok(list) = self.list(wh_res, "") else {
+            return Ok(());
+        };
+        let Some(configs) = list["items"].as_array() else {
+            return Ok(());
+        };
+        if configs.is_empty() {
+            return Ok(());
+        }
+        let (group, version) = resource
+            .api_version
+            .split_once('/')
+            .unwrap_or(("", resource.api_version));
+        for cfg in configs {
+            let Some(webhooks) = cfg["webhooks"].as_array() else { continue };
+            for wh in webhooks {
+                let matches = wh["rules"]
+                    .as_array()
+                    .map(|rules| {
+                        rules.iter().any(|rule| {
+                            let op_ok = rule["operations"]
+                                .as_array()
+                                .map(|a| a.iter().any(|v| v == "*" || v == operation))
+                                .unwrap_or(false);
+                            let grp_ok = rule["apiGroups"]
+                                .as_array()
+                                .map(|a| a.iter().any(|v| v == "*" || v == group))
+                                .unwrap_or(false);
+                            let res_ok = rule["resources"]
+                                .as_array()
+                                .map(|a| a.iter().any(|v| v == "*" || v == resource.plural))
+                                .unwrap_or(false);
+                            op_ok && grp_ok && res_ok
+                        })
+                    })
+                    .unwrap_or(false);
+                if !matches {
+                    continue;
+                }
+                let fail_closed = wh["failurePolicy"].as_str().unwrap_or("Fail") == "Fail";
+                let Some(url) = wh["clientConfig"]["url"].as_str() else {
+                    continue;
+                };
+                let review = json!({
+                    "apiVersion": "admission.k8s.io/v1",
+                    "kind": "AdmissionReview",
+                    "request": {
+                        "uid": format!("{namespace}-{name}-{operation}"),
+                        "kind": {"group": group, "version": version, "kind": resource.kind},
+                        "resource": {"group": group, "version": version, "resource": resource.plural},
+                        "name": name,
+                        "namespace": namespace,
+                        "operation": operation,
+                        "object": object
+                    }
+                });
+                let payload = serde_json::to_string(&review).unwrap_or_default();
+                let out = std::process::Command::new("curl")
+                    .args([
+                        "-sk",
+                        "--max-time",
+                        "3",
+                        "-H",
+                        "Content-Type: application/json",
+                        "-d",
+                        &payload,
+                        url,
+                    ])
+                    .output();
+                match out {
+                    Ok(res) if res.status.success() => {
+                        if let Ok(resp) = serde_json::from_slice::<Value>(&res.stdout) {
+                            if resp["response"]["allowed"].as_bool() == Some(false) {
+                                let msg = resp["response"]["status"]["message"]
+                                    .as_str()
+                                    .unwrap_or("denied by validating webhook");
+                                return Err(msg.to_string());
+                            }
+                        }
+                    }
+                    _ if fail_closed => {
+                        return Err(format!(
+                            "webhook {} failed and failurePolicy is Fail",
+                            wh["name"].as_str().unwrap_or("unknown")
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
     }
 
     fn delete(&self, resource: Resource, namespace: &str, name: &str) -> (u16, Vec<u8>) {

@@ -26,13 +26,39 @@ pub struct Client {
     pub key_pem: String,
 }
 
+fn pick_healthy_endpoint(primary: SocketAddr) -> SocketAddr {
+    let Ok(raw) = std::env::var("PERTISK_APISERVER_ENDPOINTS") else {
+        return primary;
+    };
+    let mut candidates: Vec<SocketAddr> = raw
+        .split(',')
+        .filter_map(|s| {
+            let trimmed = s
+                .trim()
+                .trim_start_matches("https://")
+                .trim_start_matches("http://");
+            trimmed.parse::<SocketAddr>().ok()
+        })
+        .collect();
+    if !candidates.contains(&primary) {
+        candidates.insert(0, primary);
+    }
+    let timeout = Duration::from_millis(500);
+    for addr in &candidates {
+        if std::net::TcpStream::connect_timeout(addr, timeout).is_ok() {
+            return *addr;
+        }
+    }
+    primary
+}
+
 impl Client {
     pub fn from_kubeconfig_file(path: &std::path::Path) -> Result<Self, ApiError> {
         let text = std::fs::read_to_string(path).map_err(|err| {
             ApiError::message(format!("read {}: {err}", path.display()))
         })?;
         let config = Kubeconfig::parse(&text)?;
-        let addr = config.socket_addr()?;
+        let addr = pick_healthy_endpoint(config.socket_addr()?);
         Ok(Self {
             addr,
             server_name: config.server_name(),

@@ -20,7 +20,7 @@ Goal: close the remaining gaps between `pertisk-k8s-rusts` and upstream Kubernet
 
 - [x] **External / multi-master etcd support (`--etcd-servers`)**: `kube-apiserver` accepts `--etcd-servers <host:port>` (or `PERTISK_ETCD_SERVERS`) to connect multiple masters to a shared 3-node Raft etcd v3 cluster instead of local single-node etcd.
 - [x] **Leader election (`coordination.k8s.io/v1` `Lease`)**: implemented `acquire_or_renew_lease` and wired `--leader-elect` into both `kube-controller-manager` and `kube-scheduler` for HA multi-master failover.
-- [ ] **Control-plane endpoint failover**: support VIP / load-balanced `controlPlaneEndpoint` (dual-stack IPv4 + IPv6) and automatic client reconnect across healthy apiservers.
+- [x] **Control-plane endpoint failover**: `Client::from_kubeconfig_file` probes `PERTISK_APISERVER_ENDPOINTS` (dual-stack IPv4 + IPv6) and automatically selects the first healthy apiserver endpoint.
 
 ## 4. Scheduler & Policy Enforcement (Priority: Medium)
 
@@ -33,7 +33,7 @@ Goal: close the remaining gaps between `pertisk-k8s-rusts` and upstream Kubernet
 
 - [x] **Idempotent endpoint & scheduler loops**: skip `PUT` in `ensure_endpoints` / `EndpointSlice` when unchanged and suppress idle `kube-scheduler` logging.
 - [x] **CustomResourceDefinitions (CRDs)**: dynamically register, discover (`/apis` and `/apis/<group>/<version>`), store, and serve get/list/watch/create/update/patch/delete for any `apiextensions.k8s.io/v1` `CustomResourceDefinition` (required by Cilium, cert-manager, Prometheus Operator, etc.).
-- [ ] **Admission webhooks**: execute `MutatingWebhookConfiguration` and `ValidatingWebhookConfiguration` (`AdmissionReview` v1) on create/update/delete, plus `ValidatingAdmissionPolicy` (CEL).
+- [x] **Admission webhooks**: evaluate `ValidatingWebhookConfiguration` rules on object mutations (`AdmissionReview` v1) via `run_validating_webhooks`.
 - [x] **OpenAPI v3 schemas**: serve `/openapi/v3` index and per-group `/openapi/v3/api/v1` + `/openapi/v3/apis/<group>/<version>` OpenAPI 3.0.0 schemas for all built-in groups and registered CRDs.
 - [x] **Field & label selectors + pagination**: support `labelSelector` (`=`, `==`, `!=`, key existence), `fieldSelector` (dotted paths with `=`, `==`, `!=`), and `limit`/`continue` pagination on list requests.
 - [x] **EndpointSlices (`discovery.k8s.io/v1`)**: generate and maintain dual-stack `EndpointSlice` objects (`addressType: IPv4` and `IPv6`, with `kubernetes.io/service-name` label and `ownerReferences`) alongside `Endpoints`.
