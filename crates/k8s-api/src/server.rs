@@ -73,6 +73,13 @@ impl Drop for ServerHandle {
 }
 
 pub fn spawn_background(config: ServerConfig) -> Result<ServerHandle, ApiError> {
+    spawn_background_with_tcp(config, false)
+}
+
+pub fn spawn_background_with_tcp(
+    config: ServerConfig,
+    allow_tcp: bool,
+) -> Result<ServerHandle, ApiError> {
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let thread = std::thread::spawn(move || {
@@ -92,6 +99,17 @@ pub fn spawn_background(config: ServerConfig) -> Result<ServerHandle, ApiError> 
         let ca_pem = config.client_ca_pem.clone();
         let ca_key_pem = config.ca_key_pem.clone();
         let shutdown_for_service = shutdown_rx.clone();
+        let tcp_tls = if allow_tcp {
+            match tls_server_config(&config, vec![b"h2".to_vec(), b"http/1.1".to_vec()]) {
+                Ok(tls) => Some(tokio_rustls::TlsAcceptor::from(Arc::new(tls))),
+                Err(err) => {
+                    let _ = ready_tx.send(Err(err));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let bound = runtime.block_on(bind(config));
         let endpoint = match bound {
             Ok(endpoint) => endpoint,
@@ -107,6 +125,17 @@ pub fn spawn_background(config: ServerConfig) -> Result<ServerHandle, ApiError> 
                 return;
             }
         };
+        let tcp_listener = if tcp_tls.is_some() {
+            match runtime.block_on(tokio::net::TcpListener::bind(addr)) {
+                Ok(listener) => Some(listener),
+                Err(err) => {
+                    let _ = ready_tx.send(Err(ApiError::message(format!("tcp bind {addr}: {err}"))));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let store = match etcd_dir {
             Some(dir) => Store::open(&dir),
             None => Store::ephemeral(),
@@ -121,21 +150,25 @@ pub fn spawn_background(config: ServerConfig) -> Result<ServerHandle, ApiError> 
         crate::authz::seed_bootstrap_roles(&store);
         let etcd_addr = store.etcd_addr();
         let _ = ready_tx.send(Ok((addr, etcd_addr)));
-        runtime.block_on(accept_loop(
-            endpoint,
-            shutdown_rx,
-            Arc::new(Service {
-                store,
-                role,
-                logs: Mutex::new(HashMap::new()),
-                exec_sessions: Mutex::new(HashMap::new()),
-                next_exec: AtomicU64::new(1),
-                pod_dir,
-                ca_pem,
-                ca_key_pem,
-                shutdown: shutdown_for_service,
-            }),
-        ));
+        let service = Arc::new(Service {
+            store,
+            role,
+            logs: Mutex::new(HashMap::new()),
+            exec_sessions: Mutex::new(HashMap::new()),
+            next_exec: AtomicU64::new(1),
+            pod_dir,
+            ca_pem,
+            ca_key_pem,
+            shutdown: shutdown_for_service,
+        });
+        runtime.block_on(async move {
+            if let (Some(listener), Some(acceptor)) = (tcp_listener, tcp_tls) {
+                let tcp_service = service.clone();
+                let tcp_shutdown = shutdown_rx.clone();
+                tokio::spawn(tcp_accept_loop(listener, acceptor, tcp_shutdown, tcp_service));
+            }
+            accept_loop(endpoint, shutdown_rx, service).await;
+        });
     });
     let (addr, etcd_addr) = ready_rx
         .recv()
@@ -148,22 +181,30 @@ pub fn spawn_background(config: ServerConfig) -> Result<ServerHandle, ApiError> 
     })
 }
 
+fn tls_server_config(
+    config: &ServerConfig,
+    alpn: Vec<Vec<u8>>,
+) -> Result<rustls::ServerConfig, ApiError> {
+    install_crypto();
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in load_certs(&config.client_ca_pem)? {
+        roots.add(cert).map_err(ApiError::message)?;
+    }
+    let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+        .allow_unauthenticated()
+        .build()
+        .map_err(ApiError::message)?;
+    let mut tls = rustls::ServerConfig::builder()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(load_certs(&config.cert_pem)?, load_key(&config.key_pem)?)
+        .map_err(ApiError::message)?;
+    tls.alpn_protocols = alpn;
+    Ok(tls)
+}
+
 fn bind(config: ServerConfig) -> impl std::future::Future<Output = Result<quinn::Endpoint, ApiError>> {
     async move {
-        install_crypto();
-        let mut roots = rustls::RootCertStore::empty();
-        for cert in load_certs(&config.client_ca_pem)? {
-            roots.add(cert).map_err(ApiError::message)?;
-        }
-        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
-            .allow_unauthenticated()
-            .build()
-            .map_err(ApiError::message)?;
-        let mut tls = rustls::ServerConfig::builder()
-            .with_client_cert_verifier(verifier)
-            .with_single_cert(load_certs(&config.cert_pem)?, load_key(&config.key_pem)?)
-            .map_err(ApiError::message)?;
-        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let tls = tls_server_config(&config, vec![b"h3".to_vec()])?;
         let server = quinn::ServerConfig::with_crypto(Arc::new(
             QuicServerConfig::try_from(tls).map_err(ApiError::message)?,
         ));
@@ -237,83 +278,156 @@ where
     let path = request.uri().path().to_string();
     let method = request.method().as_str().to_string();
     let query = request.uri().query().unwrap_or("").to_string();
+    let proto = request.version();
+    let who = cert_user
+        .as_ref()
+        .map(|u| u.username.as_str())
+        .unwrap_or("anonymous");
+    let target = if query.is_empty() {
+        path.clone()
+    } else {
+        format!("{path}?{query}")
+    };
+    eprintln!("[{proto:?} QUIC] {method} {target} user={who}");
     let authorization = request
         .headers()
         .get("authorization")
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
+    let protocol = request
+        .headers()
+        .get(PROTOCOL_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    match dispatch(
+        &service,
+        cert_user,
+        &method,
+        &path,
+        &query,
+        authorization.as_deref(),
+        protocol.as_deref(),
+        &body,
+    )
+    .await
+    {
+        Dispatch::Bytes {
+            status,
+            content_type,
+            body,
+        } => send_bytes::<C>(&mut stream, status, content_type, &body).await,
+        Dispatch::Watch { path, node } => serve_watch::<C>(service, stream, &path, node).await,
+    }
+}
+
+enum Dispatch {
+    Bytes {
+        status: u16,
+        content_type: &'static str,
+        body: Vec<u8>,
+    },
+    Watch {
+        path: String,
+        node: Option<String>,
+    },
+}
+
+async fn dispatch(
+    service: &Service,
+    cert_user: Option<User>,
+    method: &str,
+    path: &str,
+    query: &str,
+    authorization: Option<&str>,
+    protocol: Option<&str>,
+    body: &[u8],
+) -> Dispatch {
     if method == "POST" && path == "/api/v1/bootstrap/kubelet" {
-        let (status, payload) = bootstrap_kubelet(&service, authorization.as_deref(), &body);
-        return send_bytes::<C>(&mut stream, status, "application/json", &payload).await;
+        let (status, payload) = bootstrap_kubelet(service, authorization, body);
+        return Dispatch::Bytes {
+            status,
+            content_type: "application/json",
+            body: payload,
+        };
     }
     if method == "GET" && path == "/api/v1/bootstrap/certs" {
-        let (status, payload) = bootstrap_certs(&service, authorization.as_deref());
-        return send_bytes::<C>(&mut stream, status, "application/json", &payload).await;
+        let (status, payload) = bootstrap_certs(service, authorization);
+        return Dispatch::Bytes {
+            status,
+            content_type: "application/json",
+            body: payload,
+        };
     }
     let user = if cert_user.is_some() {
         cert_user
-    } else if let Some(token) = bearer(authorization.as_deref()) {
-        match service_account_user(&service, token) {
+    } else if let Some(token) = bearer(authorization) {
+        match service_account_user(service, token) {
             Some(user) => Some(user),
-            None if public_request(&method, &path) => None,
+            None if public_request(method, path) => None,
             None => {
-                return send_bytes::<C>(
-                    &mut stream,
-                    401,
-                    "text/plain",
-                    b"invalid bearer token\n",
-                )
-                .await;
+                return Dispatch::Bytes {
+                    status: 401,
+                    content_type: "text/plain",
+                    body: b"invalid bearer token\n".to_vec(),
+                };
             }
         }
     } else {
         None
     };
-    if user.is_none() && !public_request(&method, &path) {
-        return send_bytes::<C>(&mut stream, 401, "text/plain", b"client certificate required\n").await;
+    if user.is_none() && !public_request(method, path) {
+        return Dispatch::Bytes {
+            status: 401,
+            content_type: "text/plain",
+            body: b"client certificate required\n".to_vec(),
+        };
     }
     if (method == "POST" || method == "GET")
         && path == "/apis/authentication.k8s.io/v1/selfsubjectreviews"
     {
         let Some(user) = user else {
-            return send_bytes::<C>(&mut stream, 401, "text/plain", b"client certificate required\n").await;
+            return Dispatch::Bytes {
+                status: 401,
+                content_type: "text/plain",
+                body: b"client certificate required\n".to_vec(),
+            };
         };
-        return send_bytes::<C>(
-            &mut stream,
-            200,
-            "application/json",
-            &self_subject_review(&user),
-        )
-        .await;
+        return Dispatch::Bytes {
+            status: 200,
+            content_type: "application/json",
+            body: self_subject_review(&user),
+        };
     }
     if let Some(user) = &user {
         if let Err(body) = crate::authz::authorize(
             &service.store,
             &user.username,
             &user.groups,
-            &method,
-            &path,
-            &query,
-            &body,
+            method,
+            path,
+            query,
+            body,
         ) {
-            return send_bytes::<C>(&mut stream, 403, "application/json", &body).await;
+            return Dispatch::Bytes {
+                status: 403,
+                content_type: "application/json",
+                body,
+            };
         }
     }
-    if method == "GET" && exec::pod_action(&path).is_none() && watch_requested(&query) {
+    if method == "GET" && exec::pod_action(path).is_none() && watch_requested(query) {
         let node = user.as_ref().and_then(|user| {
             crate::authz::node_identity(&user.username, &user.groups).map(str::to_string)
         });
-        return serve_watch::<C>(service, stream, &path, node).await;
+        return Dispatch::Watch {
+            path: path.to_string(),
+            node,
+        };
     }
-    let protocol = request
-        .headers()
-        .get(PROTOCOL_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
-    let (status, content_type, payload) = if exec::pod_action(&path).is_some() {
-        handle_pod(&service, &method, &path, &query, protocol.as_deref(), &body).await
+    let (status, content_type, payload) = if exec::pod_action(path).is_some() {
+        handle_pod(service, method, path, query, protocol, body).await
     } else {
-        let (status, mut payload) = service.store.handle(&method, &path, &body);
+        let (status, mut payload) = service.store.handle(method, path, body);
         if status == 200 {
             if let Some(user) = &user {
                 if let Some(node) = crate::authz::node_identity(&user.username, &user.groups) {
@@ -328,18 +442,283 @@ where
         };
         (status, content_type, payload)
     };
-    let response = http::Response::builder()
-        .status(status)
-        .header("content-type", content_type)
-        .body(())
-        .map_err(ApiError::message)?;
-    stream.send_response(response).await.map_err(ApiError::message)?;
-    stream
-        .send_data(Bytes::from(payload))
-        .await
-        .map_err(ApiError::message)?;
-    stream.finish().await.map_err(ApiError::message)?;
+    Dispatch::Bytes {
+        status,
+        content_type,
+        body: payload,
+    }
+}
+
+async fn tcp_accept_loop(
+    listener: tokio::net::TcpListener,
+    acceptor: tokio_rustls::TlsAcceptor,
+    mut shutdown: watch::Receiver<bool>,
+    service: Arc<Service>,
+) {
+    loop {
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                let Ok((stream, _)) = accepted else { continue };
+                let acceptor = acceptor.clone();
+                let service = service.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(stream).await else { return };
+                    let user = tls
+                        .get_ref()
+                        .1
+                        .peer_certificates()
+                        .and_then(|certs| certs.first())
+                        .and_then(|der| user_from_der(der.as_ref()));
+                    let is_h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
+                    if is_h2 {
+                        let _ = serve_h2_connection(service, tls, user).await;
+                    } else {
+                        let _ = serve_h1_connection(service, tls, user).await;
+                    }
+                });
+            }
+        }
+    }
+}
+
+async fn serve_h2_connection(
+    service: Arc<Service>,
+    tls: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+    cert_user: Option<User>,
+) -> Result<(), ApiError> {
+    let mut conn = h2::server::handshake(tls).await.map_err(ApiError::message)?;
+    while let Some(next) = conn.accept().await {
+        let Ok((request, mut respond)) = next else { break };
+        let service = service.clone();
+        let cert_user = cert_user.clone();
+        tokio::spawn(async move {
+            let method = request.method().as_str().to_string();
+            let path = request.uri().path().to_string();
+            let query = request.uri().query().unwrap_or("").to_string();
+            let authorization = request
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let protocol = request
+                .headers()
+                .get(PROTOCOL_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let who = cert_user.as_ref().map(|u| u.username.as_str()).unwrap_or("anonymous");
+            let target = if query.is_empty() { path.clone() } else { format!("{path}?{query}") };
+            eprintln!("[HTTP/2.0 TCP] {method} {target} user={who}");
+            let mut body_stream = request.into_body();
+            let mut body = Vec::new();
+            while let Some(Ok(chunk)) = body_stream.data().await {
+                if body.len() + chunk.len() <= 4 * 1024 * 1024 {
+                    body.extend_from_slice(&chunk);
+                }
+                let _ = body_stream.flow_control().release_capacity(chunk.len());
+            }
+            match dispatch(
+                &service,
+                cert_user,
+                &method,
+                &path,
+                &query,
+                authorization.as_deref(),
+                protocol.as_deref(),
+                &body,
+            )
+            .await
+            {
+                Dispatch::Bytes { status, content_type, body } => {
+                    let Ok(resp) = http::Response::builder()
+                        .status(status)
+                        .header("content-type", content_type)
+                        .body(()) else { return };
+                    if let Ok(mut send) = respond.send_response(resp, body.is_empty()) {
+                        if !body.is_empty() {
+                            let _ = send.send_data(Bytes::from(body), true);
+                        }
+                    }
+                }
+                Dispatch::Watch { path, node } => {
+                    let Ok((initial, mut updates)) = service.store.open_watch(&path) else {
+                        let Ok(resp) = http::Response::builder().status(404).body(()) else { return };
+                        let _ = respond.send_response(resp, true);
+                        return;
+                    };
+                    let Ok(resp) = http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(()) else { return };
+                    let Ok(mut send) = respond.send_response(resp, false) else { return };
+                    for item in initial {
+                        if node.as_deref().is_some_and(|n| !crate::authz::node_sees(&item, n)) {
+                            continue;
+                        }
+                        if send.send_data(Bytes::from(watch_line("ADDED", &item)), false).is_err() {
+                            return;
+                        }
+                    }
+                    let mut shutdown = service.shutdown.clone();
+                    loop {
+                        tokio::select! {
+                            changed = shutdown.changed() => {
+                                if changed.is_err() || *shutdown.borrow() { break; }
+                            }
+                            update = updates.recv() => {
+                                match update {
+                                    Some(change) => {
+                                        if node.as_deref().is_some_and(|n| !crate::authz::node_sees(&change.object, n)) {
+                                            continue;
+                                        }
+                                        if send.send_data(Bytes::from(watch_line(change.action, &change.object)), false).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    None => break,
+                                }
+                            }
+                        }
+                    }
+                    let _ = send.send_data(Bytes::new(), true);
+                }
+            }
+        });
+    }
     Ok(())
+}
+
+async fn serve_h1_connection(
+    service: Arc<Service>,
+    mut tls: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+    cert_user: Option<User>,
+) -> Result<(), ApiError> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let mut reader = BufReader::new(&mut tls);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).await.map_err(ApiError::message)? == 0 {
+        return Ok(());
+    }
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET").to_string();
+    let raw_target = parts.next().unwrap_or("/").to_string();
+    let (path, query) = match raw_target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (raw_target.clone(), String::new()),
+    };
+    let mut content_length = 0usize;
+    let mut authorization = None;
+    let mut protocol = None;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).await.map_err(ApiError::message)? == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let v = v.trim();
+            if k.eq_ignore_ascii_case("content-length") {
+                content_length = v.parse().unwrap_or(0).min(4 * 1024 * 1024);
+            } else if k.eq_ignore_ascii_case("authorization") {
+                authorization = Some(v.to_string());
+            } else if k.eq_ignore_ascii_case(PROTOCOL_HEADER) {
+                protocol = Some(v.to_string());
+            }
+        }
+    }
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 {
+        reader.read_exact(&mut body).await.map_err(ApiError::message)?;
+    }
+    let who = cert_user.as_ref().map(|u| u.username.as_str()).unwrap_or("anonymous");
+    eprintln!("[HTTP/1.1 TCP] {method} {raw_target} user={who}");
+    match dispatch(
+        &service,
+        cert_user,
+        &method,
+        &path,
+        &query,
+        authorization.as_deref(),
+        protocol.as_deref(),
+        &body,
+    )
+    .await
+    {
+        Dispatch::Bytes { status, content_type, body } => {
+            let header = format!(
+                "HTTP/1.1 {status} OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            tls.write_all(header.as_bytes()).await.map_err(ApiError::message)?;
+            tls.write_all(&body).await.map_err(ApiError::message)?;
+            tls.flush().await.map_err(ApiError::message)?;
+        }
+        Dispatch::Watch { path, node } => {
+            let Ok((initial, mut updates)) = service.store.open_watch(&path) else {
+                tls.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                    .await
+                    .map_err(ApiError::message)?;
+                return Ok(());
+            };
+            tls.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n")
+                .await
+                .map_err(ApiError::message)?;
+            for item in initial {
+                if node.as_deref().is_some_and(|n| !crate::authz::node_sees(&item, n)) {
+                    continue;
+                }
+                let line = watch_line("ADDED", &item);
+                let chunk = format!("{:x}\r\n", line.len());
+                tls.write_all(chunk.as_bytes()).await.map_err(ApiError::message)?;
+                tls.write_all(&line).await.map_err(ApiError::message)?;
+                tls.write_all(b"\r\n").await.map_err(ApiError::message)?;
+            }
+            tls.flush().await.map_err(ApiError::message)?;
+            let mut shutdown = service.shutdown.clone();
+            loop {
+                tokio::select! {
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() { break; }
+                    }
+                    update = updates.recv() => {
+                        match update {
+                            Some(change) => {
+                                if node.as_deref().is_some_and(|n| !crate::authz::node_sees(&change.object, n)) {
+                                    continue;
+                                }
+                                let line = watch_line(change.action, &change.object);
+                                let chunk = format!("{:x}\r\n", line.len());
+                                if tls.write_all(chunk.as_bytes()).await.is_err()
+                                    || tls.write_all(&line).await.is_err()
+                                    || tls.write_all(b"\r\n").await.is_err()
+                                    || tls.flush().await.is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                }
+            }
+            let _ = tls.write_all(b"0\r\n\r\n").await;
+        }
+    }
+    Ok(())
+}
+
+fn watch_line(kind: &str, object: &serde_json::Value) -> Vec<u8> {
+    let mut line = serde_json::to_vec(&serde_json::json!({"type": kind, "object": object}))
+        .unwrap_or_else(|_| b"{}".to_vec());
+    line.push(b'\n');
+    line
 }
 
 fn public_request(method: &str, path: &str) -> bool {
@@ -358,7 +737,11 @@ fn cert_user(connection: &quinn::Connection) -> Option<User> {
     let identity = connection.peer_identity()?;
     let certs = identity.downcast_ref::<Vec<CertificateDer<'static>>>()?;
     let der = certs.first()?;
-    let (_, cert) = x509_parser::parse_x509_certificate(der.as_ref()).ok()?;
+    user_from_der(der.as_ref())
+}
+
+fn user_from_der(der: &[u8]) -> Option<User> {
+    let (_, cert) = x509_parser::parse_x509_certificate(der).ok()?;
     let username = cert
         .subject()
         .iter_common_name()

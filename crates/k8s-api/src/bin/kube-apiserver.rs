@@ -10,9 +10,12 @@ struct Cli {
     /// Directory written by kubeadm init. Certificates are read from pki/.
     #[arg(long, default_value = "kubernetes")]
     root_dir: PathBuf,
-    /// UDP address for the HTTP/3 listener.
+    /// UDP address for the HTTP/3 listener (and TCP when --allow-tcp is set).
     #[arg(long, default_value = "127.0.0.1:6443")]
     bind: SocketAddr,
+    /// Also serve HTTPS (HTTP/2 + HTTP/1.1) on TCP at the same address for standard clients.
+    #[arg(long)]
+    allow_tcp: bool,
 }
 
 fn main() {
@@ -33,21 +36,24 @@ fn main() {
             std::process::exit(1);
         }
     };
-    if let Err(err) = serve(config) {
+    if let Err(err) = serve(config, cli.allow_tcp) {
         eprintln!("kube-apiserver: {err}");
         std::process::exit(1);
     }
 }
 
-fn serve(config: ServerConfig) -> Result<(), k8s_api::ApiError> {
+fn serve(config: ServerConfig, allow_tcp: bool) -> Result<(), k8s_api::ApiError> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(k8s_api::ApiError::message)?;
     runtime.block_on(async move {
         let bind = config.bind;
-        let handle = k8s_api::spawn_background(config)?;
+        let handle = k8s_api::spawn_background_with_tcp(config, allow_tcp)?;
         eprintln!("kube-apiserver listening on {} (HTTP/3)", handle.addr);
+        if allow_tcp {
+            eprintln!("kube-apiserver listening on {} (TCP HTTP/2 + HTTP/1.1)", handle.addr);
+        }
         eprintln!("etcd listening on {} (gRPC)", handle.etcd_addr);
         if handle.addr != bind && bind.port() != 0 {
             eprintln!("kube-apiserver: bound {} instead of {bind}", handle.addr);

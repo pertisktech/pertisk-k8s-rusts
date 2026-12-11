@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand};
 #[derive(Parser)]
 #[command(name = "kubectl", about = "Talk to the native HTTP/3 Kubernetes API")]
 struct Cli {
-    /// kubeconfig written by kubeadm. Uses $KUBECONFIG or kubernetes/admin.conf.
+    /// kubeconfig path. Defaults to $KUBECONFIG, then ~/.kube/config, then kubernetes/admin.conf.
     #[arg(long)]
     kubeconfig: Option<PathBuf>,
     #[command(subcommand)]
@@ -28,13 +28,27 @@ enum Command {
         /// List namespaced objects in every namespace.
         #[arg(short = 'A', long)]
         all_namespaces: bool,
+        /// Watch for changes over an HTTP/3 watch stream.
+        #[arg(short = 'w', long)]
+        watch: bool,
         #[arg(short = 'o', long)]
         output: Option<String>,
     },
-    /// Create or replace an object from a YAML file.
+    /// Create or replace an object from a YAML file or HTTP/HTTPS URL.
     Apply {
         #[arg(short = 'f', long)]
         filename: PathBuf,
+    },
+    /// Patch a resource using JSON Patch, merge patch, or strategic merge patch.
+    Patch {
+        resource: String,
+        name: String,
+        #[arg(short = 'n', long, default_value = "default")]
+        namespace: String,
+        #[arg(long = "type", default_value = "strategic")]
+        patch_type: String,
+        #[arg(short = 'p', long = "patch")]
+        patch: String,
     },
     /// Delete an object by resource/name or from a YAML file.
     Delete {
@@ -117,7 +131,8 @@ fn main() {
     let cli = Cli::parse();
     let kubeconfig = cli
         .kubeconfig
-        .or_else(|| std::env::var_os("KUBECONFIG").filter(|v| !v.is_empty()).map(PathBuf::from))
+        .or_else(resolve_kubeconfig_env)
+        .or_else(default_kubeconfig)
         .unwrap_or_else(|| PathBuf::from("kubernetes/admin.conf"));
     let result = match cli.command {
         Command::Version => {
@@ -132,12 +147,27 @@ fn main() {
             name,
             namespace,
             all_namespaces,
+            watch,
             output,
         } => {
             let namespace = if all_namespaces { "" } else { namespace.as_str() };
+            if watch {
+                if let Err(err) = k8s_api::watch_get(&kubeconfig, &resource, namespace, output.as_deref()) {
+                    eprintln!("kubectl: {err}");
+                    std::process::exit(1);
+                }
+                return;
+            }
             k8s_api::get_with_output(&kubeconfig, &resource, namespace, name.as_deref(), output.as_deref())
         }
         Command::Apply { filename } => k8s_api::apply_file(&kubeconfig, &filename),
+        Command::Patch {
+            resource,
+            name,
+            namespace,
+            patch_type,
+            patch,
+        } => k8s_api::patch_resource(&kubeconfig, &resource, &namespace, &name, &patch_type, &patch),
         Command::Delete {
             resource,
             name,
@@ -311,4 +341,28 @@ fn listen_forward(
         socket.write_all(&response).map_err(|err| err.to_string())?;
     }
     Ok(())
+}
+
+/// Default kubeconfig when neither `--kubeconfig` nor `$KUBECONFIG` is set:
+/// `~/.kube/config` if present, otherwise nothing (caller falls back to the kubeadm path).
+fn default_kubeconfig() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+    let path = PathBuf::from(home).join(".kube").join("config");
+    path.exists().then_some(path)
+}
+
+fn resolve_kubeconfig_env() -> Option<PathBuf> {
+    let raw = std::env::var_os("KUBECONFIG")?;
+    let existing: Vec<PathBuf> = std::env::split_paths(&raw)
+        .filter(|p| !p.as_os_str().is_empty() && p.exists())
+        .collect();
+    existing
+        .iter()
+        .find(|p| {
+            std::fs::read_to_string(p)
+                .map(|s| s.contains("clusters:"))
+                .unwrap_or(false)
+        })
+        .or_else(|| existing.first())
+        .cloned()
 }

@@ -34,10 +34,11 @@ pub use reconcile::{
 };
 pub use kubectl::{
     apply_file, create_configmap, create_namespace, create_secret, delete, delete_file, describe,
-    get, get_with_output, health,
+    get, get_with_output, health, patch_resource, watch_get,
 };
 pub use server::{
-    config_from_root, kubelet_server_config, spawn_background, ExecRole, ServerConfig, ServerHandle,
+    config_from_root, kubelet_server_config, spawn_background, spawn_background_with_tcp, ExecRole,
+    ServerConfig, ServerHandle,
 };
 pub use store::object_path;
 

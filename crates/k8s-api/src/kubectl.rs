@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::time::Duration;
 
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::store::object_path;
@@ -61,17 +62,185 @@ pub fn get_with_output(
     }
 }
 
+pub fn watch_get(
+    kubeconfig: &Path,
+    resource: &str,
+    namespace: &str,
+    output: Option<&str>,
+) -> Result<(), ApiError> {
+    let initial = get_with_output(kubeconfig, resource, namespace, None, output)?;
+    println!("{initial}");
+    let client = Client::from_kubeconfig_file(kubeconfig)?;
+    let (plural, api_prefix, namespaced) = resolve_resource(resource)?;
+    let path = if namespaced && !namespace.is_empty() {
+        format!("{api_prefix}/namespaces/{namespace}/{plural}")
+    } else {
+        format!("{api_prefix}/{plural}")
+    };
+    let stream = client.open_watch(&path)?;
+    loop {
+        match stream.recv_timeout(Duration::from_secs(3600)) {
+            Ok(event) => {
+                let kind = event["type"].as_str().unwrap_or("EVENT");
+                let obj = &event["object"];
+                let ns = obj["metadata"]["namespace"].as_str().unwrap_or("");
+                let name = obj["metadata"]["name"].as_str().unwrap_or("");
+                let phase = obj["status"]["phase"].as_str().unwrap_or("");
+                if ns.is_empty() {
+                    println!("{kind:<10} {name} {phase}");
+                } else {
+                    println!("{kind:<10} {ns}/{name} {phase}");
+                }
+            }
+            Err(err) if err.to_string().contains("timed out") => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 pub fn apply_file(kubeconfig: &Path, file: &Path) -> Result<String, ApiError> {
     let client = Client::from_kubeconfig_file(kubeconfig)?;
-    let text = std::fs::read_to_string(file)
-        .map_err(|err| ApiError::message(format!("read {}: {err}", file.display())))?;
-    let object: Value = serde_yaml::from_str(&text).map_err(ApiError::message)?;
-    let path = object_path(&object).map_err(ApiError::message)?;
-    let (status, _) = client.put_json(&path, &object)?;
-    let kind = object["kind"].as_str().unwrap_or("Object");
-    let name = object["metadata"]["name"].as_str().unwrap_or("");
-    let verb = if status == 201 { "created" } else { "configured" };
-    Ok(format!("{kind}/{name} {verb}"))
+    let text = read_manifest_source(file)?;
+    let mut lines = Vec::new();
+    for doc in serde_yaml::Deserializer::from_str(&text) {
+        let object = Value::deserialize(doc).map_err(ApiError::message)?;
+        if object.is_null() {
+            continue;
+        }
+        let path = object_path(&object).map_err(ApiError::message)?;
+        let (status, _) = client.put_json(&path, &object)?;
+        let kind = object["kind"].as_str().unwrap_or("Object");
+        let name = object["metadata"]["name"].as_str().unwrap_or("");
+        let verb = if status == 201 { "created" } else { "configured" };
+        lines.push(format!("{kind}/{name} {verb}"));
+    }
+    Ok(lines.join("\n"))
+}
+
+pub fn patch_resource(
+    kubeconfig: &Path,
+    resource: &str,
+    namespace: &str,
+    name: &str,
+    patch_type: &str,
+    patch_json: &str,
+) -> Result<String, ApiError> {
+    let client = Client::from_kubeconfig_file(kubeconfig)?;
+    let (plural, api_prefix, namespaced) = resolve_resource(resource)?;
+    let path = if namespaced {
+        format!("{api_prefix}/namespaces/{namespace}/{plural}/{name}")
+    } else {
+        format!("{api_prefix}/{plural}/{name}")
+    };
+    let mut object = client.get_json(&path)?;
+    let patch: Value = serde_json::from_str(patch_json).map_err(ApiError::message)?;
+    match patch_type {
+        "json" => apply_json_patch(&mut object, &patch)?,
+        "merge" | "strategic" => merge_json(&mut object, &patch),
+        other => return Err(ApiError::message(format!("unsupported patch type: {other}"))),
+    }
+    let (put_status, _) = client.put_json(&path, &object)?;
+    if put_status != 200 && put_status != 201 {
+        return Err(ApiError::message(format!("patch {path}: HTTP {put_status}")));
+    }
+    let kind = object["kind"].as_str().unwrap_or(resource);
+    Ok(format!("{kind}/{name} patched"))
+}
+
+fn read_manifest_source(file: &Path) -> Result<String, ApiError> {
+    let raw = file.to_string_lossy();
+    if raw.starts_with("http://") || raw.starts_with("https://") {
+        let output = std::process::Command::new("curl")
+            .args(["-fsSL", raw.as_ref()])
+            .output()
+            .map_err(|err| ApiError::message(format!("fetch {raw}: {err}")))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(ApiError::message(format!("fetch {raw}: {}", stderr.trim())));
+        }
+        return String::from_utf8(output.stdout).map_err(ApiError::message);
+    }
+    std::fs::read_to_string(file)
+        .map_err(|err| ApiError::message(format!("read {}: {err}", file.display())))
+}
+
+fn apply_json_patch(target: &mut Value, patch: &Value) -> Result<(), ApiError> {
+    let ops = patch
+        .as_array()
+        .ok_or_else(|| ApiError::message("json patch must be a JSON array"))?;
+    for op in ops {
+        let kind = op["op"].as_str().unwrap_or("");
+        let pointer = op["path"].as_str().unwrap_or("");
+        let (parent_ptr, leaf) = pointer
+            .rsplit_once('/')
+            .ok_or_else(|| ApiError::message(format!("invalid json pointer: {pointer}")))?;
+        let leaf = leaf.replace("~1", "/").replace("~0", "~");
+        let parent = if parent_ptr.is_empty() {
+            &mut *target
+        } else {
+            target
+                .pointer_mut(parent_ptr)
+                .ok_or_else(|| ApiError::message(format!("path not found: {parent_ptr}")))?
+        };
+        match kind {
+            "add" | "replace" => {
+                let value = op["value"].clone();
+                match parent {
+                    Value::Array(arr) => {
+                        if leaf == "-" {
+                            arr.push(value);
+                        } else {
+                            let idx: usize = leaf
+                                .parse()
+                                .map_err(|_| ApiError::message(format!("invalid array index: {leaf}")))?;
+                            if kind == "add" && idx <= arr.len() {
+                                arr.insert(idx, value);
+                            } else if idx < arr.len() {
+                                arr[idx] = value;
+                            } else {
+                                return Err(ApiError::message(format!("index out of bounds: {idx}")));
+                            }
+                        }
+                    }
+                    Value::Object(map) => {
+                        map.insert(leaf, value);
+                    }
+                    _ => return Err(ApiError::message(format!("cannot patch non-container at {parent_ptr}"))),
+                }
+            }
+            "remove" => match parent {
+                Value::Array(arr) => {
+                    let idx: usize = leaf
+                        .parse()
+                        .map_err(|_| ApiError::message(format!("invalid array index: {leaf}")))?;
+                    if idx < arr.len() {
+                        arr.remove(idx);
+                    }
+                }
+                Value::Object(map) => {
+                    map.remove(&leaf);
+                }
+                _ => {}
+            },
+            other => return Err(ApiError::message(format!("unsupported json patch op: {other}"))),
+        }
+    }
+    Ok(())
+}
+
+fn merge_json(target: &mut Value, patch: &Value) {
+    match (target, patch) {
+        (Value::Object(t), Value::Object(p)) => {
+            for (k, v) in p {
+                if v.is_null() {
+                    t.remove(k);
+                } else {
+                    merge_json(t.entry(k.clone()).or_insert(Value::Null), v);
+                }
+            }
+        }
+        (t, p) => *t = p.clone(),
+    }
 }
 
 pub fn delete(kubeconfig: &Path, resource: &str, namespace: &str, name: &str) -> Result<String, ApiError> {
@@ -235,8 +404,16 @@ fn resolve_resource(resource: &str) -> Result<(&'static str, &'static str, bool)
         "pods" | "pod" | "po" => ("pods", "/api/v1", true),
         "services" | "service" | "svc" => ("services", "/api/v1", true),
         "endpoints" | "endpoint" | "ep" => ("endpoints", "/api/v1", true),
+        "events" | "event" | "ev" => ("events", "/api/v1", true),
         "deployments" | "deployment" | "deploy" => ("deployments", "/apis/apps/v1", true),
         "daemonsets" | "daemonset" | "ds" => ("daemonsets", "/apis/apps/v1", true),
+        "replicasets" | "replicaset" | "rs" => ("replicasets", "/apis/apps/v1", true),
+        "statefulsets" | "statefulset" | "sts" => ("statefulsets", "/apis/apps/v1", true),
+        "jobs" | "job" => ("jobs", "/apis/batch/v1", true),
+        "cronjobs" | "cronjob" | "cj" => ("cronjobs", "/apis/batch/v1", true),
+        "customresourcedefinitions" | "customresourcedefinition" | "crd" | "crds" => {
+            ("customresourcedefinitions", "/apis/apiextensions.k8s.io/v1", false)
+        }
         other => return Err(ApiError::message(format!("unknown resource {other}"))),
     };
     Ok((plural, prefix, namespaced))
@@ -313,7 +490,34 @@ fn table(list: &Value, wide: bool) -> String {
     if items.is_empty() {
         lines.push(String::new());
     }
-    lines.join("\n")
+    align_columns(&lines)
+}
+
+fn align_columns(lines: &[String]) -> String {
+    let rows: Vec<Vec<&str>> = lines.iter().map(|line| line.split('\t').collect()).collect();
+    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let mut widths = vec![0usize; cols];
+    for row in &rows {
+        for (i, cell) in row.iter().enumerate() {
+            widths[i] = widths[i].max(cell.len());
+        }
+    }
+    rows.iter()
+        .map(|row| {
+            let mut out = String::new();
+            for (i, cell) in row.iter().enumerate() {
+                out.push_str(cell);
+                if i + 1 < row.len() {
+                    let pad = widths[i].saturating_sub(cell.len()) + 3;
+                    for _ in 0..pad {
+                        out.push(' ');
+                    }
+                }
+            }
+            out
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn node_internal_ip(node: &Value) -> &str {

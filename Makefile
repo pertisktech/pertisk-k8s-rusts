@@ -1,4 +1,32 @@
 
+# Default to a user-owned dir so we never overwrite Homebrew's kubectl (usually a symlink in /usr/local/bin).
+PREFIX ?= $(HOME)/.local/bin
+BINS := kubeadm kube-apiserver kube-controller-manager kube-scheduler kubelet kube-proxy kubectl
+
+.PHONY: build build-debug install test create-tag retag clean-tag
+
+# Build all Kubernetes binaries in release mode.
+build:
+	cargo build --release --workspace --bins
+	@echo "Built binaries in target/release/:"
+	@ls -lh $(addprefix target/release/,$(BINS))
+
+# Build all Kubernetes binaries in debug mode.
+build-debug:
+	cargo build --workspace --bins
+
+# Install all release binaries to PREFIX (default: /usr/local/bin).
+install: build
+	install -d $(PREFIX)
+	@for bin in $(BINS); do \
+		install -m 0755 target/release/$$bin $(PREFIX)/$$bin; \
+	done
+	@echo "Installed $(BINS) to $(PREFIX)"
+
+# Run all workspace tests.
+test:
+	cargo test --workspace
+
 # Create a new tag.
 create-tag:
 ifndef TAG

@@ -67,13 +67,32 @@ fn upsert_node(client: &Client, name: &str, kubelet_port: Option<u16>) -> Result
             "message": "kubelet synced over HTTP/3"
         }]
     });
+    let internal_ip = detect_node_ip(client.addr);
+    status["addresses"] = json!([{"type": "InternalIP", "address": internal_ip}]);
+    status["nodeInfo"] = json!({
+        "kubeletVersion": k8s_release::Info::get().git_version,
+        "operatingSystem": std::env::consts::OS,
+        "architecture": std::env::consts::ARCH,
+    });
     if let Some(port) = kubelet_port {
         status["daemonEndpoints"] = json!({"kubeletEndpoint": {"Port": port}});
-        status["addresses"] = json!([{"type": "InternalIP", "address": "127.0.0.1"}]);
     }
     node["status"] = status;
     client.put_json(&path, &node)?;
     Ok(name.to_string())
+}
+
+fn detect_node_ip(apiserver: std::net::SocketAddr) -> String {
+    if !apiserver.ip().is_loopback() {
+        if let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") {
+            if socket.connect(apiserver).is_ok() {
+                if let Ok(local) = socket.local_addr() {
+                    return local.ip().to_string();
+                }
+            }
+        }
+    }
+    "127.0.0.1".to_string()
 }
 
 fn publish_static_pods(client: &Client, root: &Path, node_name: &str) -> Result<Vec<String>, ApiError> {

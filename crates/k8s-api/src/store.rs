@@ -22,8 +22,19 @@ const RESOURCES: &[Resource] = &[
     Resource { plural: "pods", kind: "Pod", api_version: "v1", namespaced: true },
     Resource { plural: "services", kind: "Service", api_version: "v1", namespaced: true },
     Resource { plural: "endpoints", kind: "Endpoints", api_version: "v1", namespaced: true },
+    Resource { plural: "events", kind: "Event", api_version: "v1", namespaced: true },
     Resource { plural: "deployments", kind: "Deployment", api_version: "apps/v1", namespaced: true },
     Resource { plural: "daemonsets", kind: "DaemonSet", api_version: "apps/v1", namespaced: true },
+    Resource { plural: "replicasets", kind: "ReplicaSet", api_version: "apps/v1", namespaced: true },
+    Resource { plural: "statefulsets", kind: "StatefulSet", api_version: "apps/v1", namespaced: true },
+    Resource { plural: "jobs", kind: "Job", api_version: "batch/v1", namespaced: true },
+    Resource { plural: "cronjobs", kind: "CronJob", api_version: "batch/v1", namespaced: true },
+    Resource {
+        plural: "customresourcedefinitions",
+        kind: "CustomResourceDefinition",
+        api_version: "apiextensions.k8s.io/v1",
+        namespaced: false,
+    },
     Resource { plural: "clusterroles", kind: "ClusterRole", api_version: "rbac.authorization.k8s.io/v1", namespaced: false },
     Resource { plural: "clusterrolebindings", kind: "ClusterRoleBinding", api_version: "rbac.authorization.k8s.io/v1", namespaced: false },
     Resource { plural: "roles", kind: "Role", api_version: "rbac.authorization.k8s.io/v1", namespaced: true },
@@ -126,6 +137,9 @@ impl Store {
 enum Target {
     Health,
     Version,
+    ApiVersions,
+    ApiGroupList,
+    ApiResourceList(String),
     List(Resource, String),
     One(Resource, String, String),
 }
@@ -140,6 +154,9 @@ impl Store {
         match target {
             Target::Health => (200, b"ok\n".to_vec()),
             Target::Version => json_response(200, &version_body()),
+            Target::ApiVersions => json_response(200, &api_versions_body()),
+            Target::ApiGroupList => json_response(200, &api_group_list_body()),
+            Target::ApiResourceList(gv) => json_response(200, &api_resource_list_body(&gv)),
             Target::List(resource, namespace) => self.collection(method, resource, &namespace, body),
             Target::One(resource, namespace, name) => {
                 self.object(method, resource, &namespace, &name, body)
@@ -336,9 +353,21 @@ impl Store {
                 .unwrap_or("")
                 .cmp(right["metadata"]["name"].as_str().unwrap_or(""))
         });
+        let max_rv = items
+            .iter()
+            .filter_map(|v| {
+                v.pointer("/metadata/resourceVersion")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<u64>().ok())
+            })
+            .max()
+            .unwrap_or(0);
         Ok(json!({
             "apiVersion": resource.api_version,
             "kind": format!("{}List", resource.kind),
+            "metadata": {
+                "resourceVersion": max_rv.to_string()
+            },
             "items": items
         }))
     }
@@ -382,6 +411,17 @@ fn route(path: &str) -> Option<Target> {
     match parts.as_slice() {
         ["healthz" | "readyz" | "livez"] => Some(Target::Health),
         ["version"] => Some(Target::Version),
+        ["api"] => Some(Target::ApiVersions),
+        ["api", "v1"] => Some(Target::ApiResourceList("v1".to_string())),
+        ["apis"] => Some(Target::ApiGroupList),
+        ["apis", group, version] => {
+            let gv = format!("{group}/{version}");
+            if RESOURCES.iter().any(|r| r.api_version == gv) {
+                Some(Target::ApiResourceList(gv))
+            } else {
+                None
+            }
+        }
         ["api", "v1", plural] => {
             let resource = find(plural, "v1")?;
             Some(Target::List(resource, String::new()))
@@ -411,42 +451,37 @@ fn route(path: &str) -> Option<Target> {
                 (*name).to_string(),
             ))
         }
-        ["apis", "apps", "v1", plural] => {
-            let resource = find(plural, "apps/v1")?;
+        ["apis", group, version, rest @ ..] => {
+            route_resource(&format!("{group}/{version}"), rest)
+        }
+        _ => None,
+    }
+}
+
+/// Route `<plural>`, `<plural>/<name>`, `namespaces/<ns>/<plural>`, and
+/// `namespaces/<ns>/<plural>/<name>` under a given `group/version`.
+fn route_resource(api_version: &str, rest: &[&str]) -> Option<Target> {
+    match rest {
+        [plural] => {
+            let resource = find(plural, api_version)?;
             Some(Target::List(resource, String::new()))
         }
-        ["apis", "apps", "v1", "namespaces", namespace, plural] => {
-            let resource = find(plural, "apps/v1")?;
-            Some(Target::List(resource, (*namespace).to_string()))
-        }
-        ["apis", "apps", "v1", "namespaces", namespace, plural, name] => {
-            let resource = find(plural, "apps/v1")?;
-            Some(Target::One(
-                resource,
-                (*namespace).to_string(),
-                (*name).to_string(),
-            ))
-        }
-        ["apis", "rbac.authorization.k8s.io", "v1", plural] => {
-            let resource = find(plural, "rbac.authorization.k8s.io/v1")?;
-            Some(Target::List(resource, String::new()))
-        }
-        ["apis", "rbac.authorization.k8s.io", "v1", plural, name] => {
-            let resource = find(plural, "rbac.authorization.k8s.io/v1")?;
+        [plural, name] => {
+            let resource = find(plural, api_version)?;
             if resource.namespaced {
                 return None;
             }
             Some(Target::One(resource, String::new(), (*name).to_string()))
         }
-        ["apis", "rbac.authorization.k8s.io", "v1", "namespaces", namespace, plural] => {
-            let resource = find(plural, "rbac.authorization.k8s.io/v1")?;
+        ["namespaces", namespace, plural] => {
+            let resource = find(plural, api_version)?;
             if !resource.namespaced {
                 return None;
             }
             Some(Target::List(resource, (*namespace).to_string()))
         }
-        ["apis", "rbac.authorization.k8s.io", "v1", "namespaces", namespace, plural, name] => {
-            let resource = find(plural, "rbac.authorization.k8s.io/v1")?;
+        ["namespaces", namespace, plural, name] => {
+            let resource = find(plural, api_version)?;
             if !resource.namespaced {
                 return None;
             }
@@ -474,6 +509,63 @@ fn version_body() -> Value {
         "minor": "38",
         "gitVersion": info.git_version,
         "platform": info.platform
+    })
+}
+
+fn api_versions_body() -> Value {
+    json!({
+        "kind": "APIVersions",
+        "versions": ["v1"],
+        "serverAddressByClientCIDRs": []
+    })
+}
+
+fn api_group_list_body() -> Value {
+    let mut seen = Vec::new();
+    for resource in RESOURCES {
+        if let Some((group, version)) = resource.api_version.split_once('/') {
+            if !seen.iter().any(|(g, _)| *g == group) {
+                seen.push((group, version));
+            }
+        }
+    }
+    let groups: Vec<Value> = seen
+        .into_iter()
+        .map(|(group, version)| {
+            let gv = format!("{group}/{version}");
+            json!({
+                "name": group,
+                "versions": [{ "groupVersion": gv, "version": version }],
+                "preferredVersion": { "groupVersion": gv, "version": version }
+            })
+        })
+        .collect();
+    json!({
+        "kind": "APIGroupList",
+        "apiVersion": "v1",
+        "groups": groups
+    })
+}
+
+fn api_resource_list_body(group_version: &str) -> Value {
+    let resources: Vec<Value> = RESOURCES
+        .iter()
+        .filter(|r| r.api_version == group_version)
+        .map(|r| {
+            json!({
+                "name": r.plural,
+                "singularName": "",
+                "namespaced": r.namespaced,
+                "kind": r.kind,
+                "verbs": ["get", "list", "watch", "create", "update", "patch", "delete"]
+            })
+        })
+        .collect();
+    json!({
+        "kind": "APIResourceList",
+        "apiVersion": "v1",
+        "groupVersion": group_version,
+        "resources": resources
     })
 }
 
@@ -592,6 +684,36 @@ mod tests {
         assert_eq!(code, 200);
         let namespaces: Value = serde_json::from_slice(&namespaces).unwrap();
         assert_eq!(namespaces["items"][0]["metadata"]["name"], "kube-system");
+    }
+
+    #[test]
+    fn workload_groups_are_routed_and_listable() {
+        let store = Store::default();
+        let body = br#"{"metadata":{"name":"nightly","namespace":"default"}}"#;
+        for path in [
+            "/apis/batch/v1/namespaces/default/jobs/nightly",
+            "/apis/batch/v1/namespaces/default/cronjobs/nightly",
+            "/apis/apps/v1/namespaces/default/replicasets/web-1",
+            "/apis/apps/v1/namespaces/default/statefulsets/db",
+        ] {
+            let (code, _) = store.handle("PUT", path, body);
+            assert_eq!(code, 201, "{path}");
+        }
+        for list in [
+            "/apis/batch/v1/jobs",
+            "/apis/batch/v1/namespaces/default/cronjobs",
+            "/apis/apps/v1/replicasets",
+            "/apis/apps/v1/namespaces/default/statefulsets",
+        ] {
+            let (code, _) = store.handle("GET", list, b"");
+            assert_eq!(code, 200, "{list}");
+        }
+        let (code, crds) = store.handle("GET", "/apis/apiextensions.k8s.io/v1/customresourcedefinitions", b"");
+        assert_eq!(code, 200);
+        let crds: Value = serde_json::from_slice(&crds).unwrap();
+        assert_eq!(crds["items"].as_array().unwrap().len(), 0);
+        let (code, _) = store.handle("GET", "/apis/metrics.k8s.io/v1beta1/pods", b"");
+        assert_eq!(code, 404);
     }
 
     #[test]
