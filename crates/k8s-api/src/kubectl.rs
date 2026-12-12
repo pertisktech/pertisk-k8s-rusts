@@ -157,6 +157,14 @@ pub fn rollout_restart(
 ) -> Result<String, ApiError> {
     let client = Client::from_kubeconfig_file(kubeconfig)?;
     let (plural, api_prefix, namespaced) = resolve_resource(resource)?;
+    match plural {
+        "deployments" | "daemonsets" | "statefulsets" => {}
+        _ => {
+            return Err(ApiError::message(format!(
+                "rollout restart is only supported for deployment, daemonset, and statefulset (got {resource})"
+            )));
+        }
+    }
     let path = if namespaced {
         format!("{api_prefix}/namespaces/{namespace}/{plural}/{name}")
     } else {
@@ -188,9 +196,24 @@ pub fn rollout_status(
         format!("{api_prefix}/{plural}/{name}")
     };
     let object = client.get_json(&path)?;
-    let desired = object["spec"]["replicas"].as_u64().unwrap_or(1);
-    let ready = object["status"]["readyReplicas"].as_u64().unwrap_or(0);
     let kind = object["kind"].as_str().unwrap_or(resource);
+    let (desired, ready) = if kind == "DaemonSet" {
+        (
+            object["status"]["desiredNumberScheduled"]
+                .as_u64()
+                .or_else(|| object["status"]["updatedNumberScheduled"].as_u64())
+                .unwrap_or(1),
+            object["status"]["numberReady"]
+                .as_u64()
+                .or_else(|| object["status"]["numberAvailable"].as_u64())
+                .unwrap_or(0),
+        )
+    } else {
+        (
+            object["spec"]["replicas"].as_u64().unwrap_or(1),
+            object["status"]["readyReplicas"].as_u64().unwrap_or(0),
+        )
+    };
     if ready >= desired {
         Ok(format!("{kind} \"{name}\" successfully rolled out ({ready}/{desired} ready)"))
     } else {

@@ -572,6 +572,10 @@ fn ensure_statefulset_pods(client: &Client, sts: &Value) -> Result<usize, ApiErr
     let service_name = sts["spec"]["serviceName"].as_str().unwrap_or(name);
     let labels = template_labels(sts, name);
     let containers = sts["spec"]["template"]["spec"]["containers"].clone();
+    let restarted_at = sts["spec"]["template"]["metadata"]["annotations"]
+        ["kubectl.kubernetes.io/restartedAt"]
+        .as_str()
+        .unwrap_or("");
     let vcts = sts["spec"]["volumeClaimTemplates"]
         .as_array()
         .cloned()
@@ -613,22 +617,36 @@ fn ensure_statefulset_pods(client: &Client, sts: &Value) -> Result<usize, ApiErr
 
         let path = format!("/api/v1/namespaces/{namespace}/pods/{pod_name}");
         if let Ok(existing) = client.get_json(&path) {
-            if existing["status"]["phase"].as_str() == Some("Running") {
+            let pod_restarted = existing["metadata"]["annotations"]
+                ["kubectl.kubernetes.io/restartedAt"]
+                .as_str()
+                .unwrap_or("");
+            if pod_restarted != restarted_at {
+                let _ = client.request("DELETE", &path, &[], std::time::Duration::from_secs(5));
+                crate::cri::stop_pod(&namespace, &pod_name);
+            } else if existing["status"]["phase"].as_str() == Some("Running") {
                 ready += 1;
                 continue;
+            } else {
+                // Ordered rollout: wait until this ordinal is Running before creating higher ordinals.
+                break;
             }
-            // Ordered rollout: wait until this ordinal is Running before creating higher ordinals.
-            break;
+        }
+        let mut metadata = json!({
+            "name": pod_name,
+            "namespace": namespace,
+            "labels": labels,
+            "ownerReferences": [owner]
+        });
+        if !restarted_at.is_empty() {
+            metadata["annotations"] = json!({
+                "kubectl.kubernetes.io/restartedAt": restarted_at
+            });
         }
         let pod = json!({
             "apiVersion": "v1",
             "kind": "Pod",
-            "metadata": {
-                "name": pod_name,
-                "namespace": namespace,
-                "labels": labels,
-                "ownerReferences": [owner]
-            },
+            "metadata": metadata,
             "spec": {
                 "hostname": pod_name,
                 "subdomain": service_name,
@@ -743,31 +761,49 @@ fn ensure_daemonset_pods(client: &Client, daemonset: &Value, nodes: &[String]) -
     let name = daemonset["metadata"]["name"].as_str().unwrap_or("daemonset");
     let labels = template_labels(daemonset, name);
     let containers = daemonset["spec"]["template"]["spec"]["containers"].clone();
+    let restarted_at = daemonset["spec"]["template"]["metadata"]["annotations"]
+        ["kubectl.kubernetes.io/restartedAt"]
+        .as_str()
+        .unwrap_or("");
     let mut created = 0usize;
     let mut ready = 0u64;
     for node in nodes {
         let pod_name = format!("{name}-{node}");
         let path = format!("/api/v1/namespaces/{namespace}/pods/{pod_name}");
         if let Ok(mut existing) = client.get_json(&path) {
-            if existing["metadata"]["ownerReferences"].is_null() {
-                existing["metadata"]["ownerReferences"] =
-                    json!([owner_ref(daemonset, "apps/v1", "DaemonSet")]);
-                let _ = client.put_json(&path, &existing);
+            let pod_restarted = existing["metadata"]["annotations"]
+                ["kubectl.kubernetes.io/restartedAt"]
+                .as_str()
+                .unwrap_or("");
+            if pod_restarted == restarted_at {
+                if existing["metadata"]["ownerReferences"].is_null() {
+                    existing["metadata"]["ownerReferences"] =
+                        json!([owner_ref(daemonset, "apps/v1", "DaemonSet")]);
+                    let _ = client.put_json(&path, &existing);
+                }
+                if existing["status"]["phase"].as_str() == Some("Running") {
+                    ready += 1;
+                }
+                continue;
             }
-            if existing["status"]["phase"].as_str() == Some("Running") {
-                ready += 1;
-            }
-            continue;
+            let _ = client.request("DELETE", &path, &[], std::time::Duration::from_secs(5));
+            crate::cri::stop_pod(&namespace, &pod_name);
+        }
+        let mut metadata = json!({
+            "name": pod_name,
+            "namespace": namespace,
+            "labels": labels,
+            "ownerReferences": [owner_ref(daemonset, "apps/v1", "DaemonSet")]
+        });
+        if !restarted_at.is_empty() {
+            metadata["annotations"] = json!({
+                "kubectl.kubernetes.io/restartedAt": restarted_at
+            });
         }
         let pod = json!({
             "apiVersion": "v1",
             "kind": "Pod",
-            "metadata": {
-                "name": pod_name,
-                "namespace": namespace,
-                "labels": labels,
-                "ownerReferences": [owner_ref(daemonset, "apps/v1", "DaemonSet")]
-            },
+            "metadata": metadata,
             "spec": {
                 "containers": containers,
                 "nodeName": node
@@ -779,7 +815,7 @@ fn ensure_daemonset_pods(client: &Client, daemonset: &Value, nodes: &[String]) -
             client,
             &namespace,
             "DaemonSet",
-            &name,
+            name,
             "SuccessfulCreate",
             &format!("Created pod: {pod_name}"),
             "daemonset-controller",
