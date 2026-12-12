@@ -1,0 +1,371 @@
+# Default values for pertisk-ingress.
+# This is a YAML-formatted file. Declare variables to be passed into your templates.
+# Install into namespace pertisk-proxy: helm upgrade --install pertisk-ingress . -n pertisk-proxy --create-namespace
+
+# -- Number of controller replicas (ignored when autoscaling.enabled; use DaemonSet or multiple replicas + LB for HA)
+replicaCount: 3
+
+# -- HorizontalPodAutoscaler
+autoscaling:
+  enabled: true
+  minReplicas: 3
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 75
+  # -- Memory utilization target (%). Scale when any pod's memory usage vs request exceeds this. Set to 0 to disable memory scaling.
+  targetMemoryUtilizationPercentage: 75
+  # -- Optional: scale on management API requests (e.g. prometheus adapter). Omit to use only CPU/memory.
+  # behavior:
+  #   scaleDown:
+  #     stabilizationWindowSeconds: 300
+  #     policies:
+  #       - type: Percent
+  #         value: 10
+  #         periodSeconds: 60
+
+# -- Controller image (override registry for your environment)
+image:
+  registry: registry.tools.thaidevops.co
+  repository: pertisk-proxy/ingress
+  tag: ""
+  pullPolicy: IfNotPresent # IfNotPresent, Always, Never
+
+# -- Image pull secrets for private registries
+imagePullSecrets: []
+
+# -- Name override for resources (defaults to chart name)
+nameOverride: ""
+# -- Full name override (avoids collision with pertisk-rproxy chart using release "pertisk-ingress")
+fullnameOverride: "pertisk-proxy-ingress"
+
+# -- Service account: create one and use it (required for RBAC)
+serviceAccount:
+  create: true
+  # -- Annotations for the service account
+  annotations: {}
+  # -- Use existing service account name (ignored if serviceAccount.create is true)
+  name: ""
+
+# -- RBAC: create ClusterRole and ClusterRoleBinding for Ingress, Secret, and custom kinds
+rbac:
+  create: true
+
+# -- Leader election (creates a Lease in the namespace for visibility/coordination)
+leaderElection:
+  enabled: true
+  # -- Lease name (defaults to <release>-leader when empty)
+  leaseName: ""
+  leaseDurationSeconds: 15
+  renewIntervalSeconds: 5
+
+# -- Helm history view in admin UI (requires helm binary in image)
+helm:
+  enabled: true
+  # -- Helm release namespace (defaults to .Release.Namespace when empty)
+  namespace: ""
+  # -- Max history revisions to return
+  historyMax: 20
+
+# -- Install CRDs (PertiskBackend, PertiskIngress) with the chart. Set false if CRDs were applied manually (avoids Helm adoption errors).
+installCRDs: false
+
+# -- Pod security context
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+
+# -- Container security context
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: false
+  capabilities:
+    drop:
+      - ALL
+    add:
+      - NET_BIND_SERVICE
+
+# -- Ingress class name: Ingress resources with this class are managed by this controller
+ingressClassName: pertisk-proxy
+
+# -- Gateway class name: Gateway resources with this class are managed by this controller (Gateway API)
+gatewayClassName: pertisk-proxy
+
+# -- Enable Gateway API reconciliation (Gateway + HTTPRoute). Requires Gateway API CRDs in the cluster.
+gatewayApi:
+  enabled: true
+
+# -- Optional: limit controller to a single namespace (leave empty for cluster-wide Ingress)
+watchNamespace: ""
+
+# -- Proxy listen addresses (inside container)
+httpAddr: "0.0.0.0:8080"
+httpsAddr: "0.0.0.0:8443"
+managementAddr: "0.0.0.0:9080"
+# -- HTTP/3 (QUIC) UDP bind inside the container (0.0.0.0:8443 → dual-stack listeners)
+http3Addr: "0.0.0.0:8443"
+
+# -- Runtime worker tuning for ingress process (Tokio runtime)
+runtime:
+  # -- Runtime mode: auto | standard | performance
+  mode: performance
+  # -- Derive worker thread count from pod CPU limit (PERTISK_CPU_LIMIT_MILLICORES). When true, workerThreads is ignored.
+  autoWorkerThreads: true
+  # -- Number of async worker threads (ignored when autoWorkerThreads is true)
+  workerThreads: 4
+  # -- Max blocking thread pool size
+  maxBlockingThreads: 2048
+  # -- Optional stack size per runtime thread in KiB (null to omit)
+  threadStackSizeKb: null
+  # -- Override Pingora service threads (null = derive from CPU limit / mode)
+  pingoraThreads: null
+  # -- Parallel accept tasks per listener fd (performance default: 4)
+  listenerTasks: 4
+  # -- TCP listen backlog (performance default: 8192)
+  tcpListenBacklog: 8192
+  # -- Client-facing TCP keepalive on HTTP/HTTPS listeners (null = use binary defaults 60/10/5)
+  tcpKeepalive: null
+  # tcpKeepalive:
+  #   enabled: true
+  #   idleSecs: 60
+  #   intervalSecs: 10
+  #   count: 5
+  # -- Enable proxy access logging (per-request log entries). Disable for high-throughput ingress
+  # deployments: Kubernetes already captures stdout/stderr and per-request logging adds lock contention.
+  proxyLog: false
+
+# PERTISK_LOG_LEVEL (logging.level) controls app log verbosity. Optional logging.rustLog sets
+# RUST_LOG for advanced per-crate filters; PERTISK_LOG_LEVEL still takes precedence when set.
+logging:
+  # -- Log level: trace | debug | info | warn | error
+  level: warn
+  # -- Log format: json | text (ingress default is json when unset)
+  format: json
+  # -- Optional full RUST_LOG filter (e.g. "warn,kube=error"). Leave empty to use level only.
+  rustLog: ""
+
+# -- Upstream HTTP/2 connection pool (proxy -> backend Services)
+upstream:
+  # -- Max idle connections kept open per upstream host (reuse for lower latency under load).
+  poolMaxIdlePerHost: 512
+  # -- Close idle upstream connections after this many seconds.
+  poolIdleTimeoutSecs: 90
+  # -- HTTP/2 PING interval to upstream (seconds).
+  h2KeepaliveSecs: 20
+  # -- HTTP/2 PING ack timeout (seconds).
+  h2KeepaliveTimeoutSecs: 10
+
+# -- HTTP/3 → upstream connection pool (Quinn/reqwest hop)
+h3Upstream:
+  # -- Max idle connections per upstream host (performance default: 256)
+  poolMaxIdlePerHost: 256
+  # -- Idle pool timeout in seconds
+  poolIdleTimeoutSecs: 120
+  # -- TCP keepalive interval in seconds
+  tcpKeepaliveSecs: 60
+
+# -- HTTP/3 (QUIC) tuning
+# IMPORTANT: HTTP/3 with multiple replicas requires the LoadBalancer to maintain UDP session
+# affinity (route all packets from one QUIC connection to the same pod). If not supported,
+# use replicaCount:1 / autoscaling.minReplicas:1 for QUIC stability, or set http3Enabled:false.
+http3:
+  # -- Max concurrent bidirectional QUIC streams per connection.
+  # Set >= expected concurrent VUs (e.g. 2048 for k6 with 100+ VUs).
+  maxStreams: 2048
+  # -- Per-stream receive window in bytes (default 8 MiB). Increase for high-bandwidth uploads.
+  streamReceiveWindow: 8388608
+  # -- Per-connection receive window in bytes (default 64 MiB).
+  connReceiveWindow: 67108864
+  # -- QUIC connection idle timeout in seconds (0 = no timeout).
+  idleTimeoutSecs: 300
+  # -- QUIC keepalive interval in seconds (0 = disabled).
+  keepaliveSecs: 10
+
+# -- Metrics server (Prometheus)
+metrics:
+  enabled: true
+  # -- Metrics listen address inside container
+  addr: "0.0.0.0:9990"
+  # -- Service port for metrics
+  port: 9990
+  # -- ServiceMonitor for Prometheus Operator
+  serviceMonitor:
+    enabled: false
+    # -- Additional labels for ServiceMonitor
+    labels: {}
+    # -- Scrape endpoint path
+    path: /metrics
+    interval: 15s
+    scrapeTimeout: 10s
+    honorLabels: false
+    # -- Relabelings and metricRelabelings follow Prometheus Operator schema
+    relabelings: []
+    metricRelabelings: []
+
+# -- Extra env vars for the controller container
+extraEnv: []
+
+# -- GeoIP databases (country MMDB + optional ASN MMDB/TSV). Mount into pods for country/ASN allow-deny.
+# Without these, GeoIP policy fail-opens (allows traffic) when enabled on an Ingress.
+# On Talos / immutable nodes prefer download.enabled (init container → emptyDir), not hostPath.
+geoip:
+  enabled: false
+  # -- Mount path inside the container (default lookup paths)
+  mountPath: /var/lib/pertisk-proxy/geoip
+  # -- Optional overrides (leave empty to use auto-detect under mountPath)
+  countryDb: "" # e.g. /var/lib/pertisk-proxy/geoip/GeoLite2-Country.mmdb
+  asnDb: "" # e.g. /var/lib/pertisk-proxy/geoip/ip2asn-combined.tsv
+  # -- Volume source when enabled (pick one): existingClaim | hostPath | download
+  existingClaim: "" # PVC name in the release namespace (e.g. nfs-client)
+  hostPath: "" # Linux nodes with writable disk — not suitable for Talos
+  download:
+    # -- Init container fetches DBs into emptyDir (recommended for Talos)
+    enabled: false
+    image: busybox:1.37.0
+    countryUrl: https://cdn.jsdelivr.net/npm/geolite2-country/GeoLite2-Country.mmdb.gz
+    asnUrl: https://iptoasn.com/data/ip2asn-combined.tsv.gz
+
+# -- Optional SQLite for Access Control lists + named WAF policies (ingress routes still come from K8s).
+# emptyDir is per-pod (not shared across replicas). Use ClientIP sessionAffinity when editing policies,
+# or pin replicaCount=1 while managing ACLs. Set enabled: false if you do not need named policies.
+sqlite:
+  enabled: false
+  # -- Path inside the container (must be writable by runAsUser)
+  path: /var/lib/pertisk-proxy/proxy.sqlite
+  # -- Mount directory for the DB file
+  mountPath: /var/lib/pertisk-proxy
+  # -- Volume type: emptyDir (default) or pvc
+  persistence:
+    type: emptyDir
+    # -- PVC name when type=pvc (must exist; ReadWriteMany if multi-replica)
+    existingClaim: ""
+
+# -- Admin auth for ingress management UI (env-based, no DB)
+auth:
+  # -- Auth mode for admin login: local | sso | both
+  mode: both
+  enabled: true
+  createSecret: true
+  # -- Existing Secret name. If empty, a Secret named <release>-auth is created.
+  secretName: ""
+  # -- Secret keys for admin credentials, API token, and bearer signing secret
+  usernameKey: "PERTISK_ADMIN"
+  passwordKey: "PERTISK_PASSWORD"
+  apiTokenKey: "PERTISK_API_TOKEN"
+  signingSecretKey: "PERTISK_AUTH_SIGNING_SECRET"
+  # -- Secret values (used when createSecret: true). Change before production.
+  # Login: username admin (or auth.username), password from this field.
+  username: "admin"
+  password: "admin"
+  apiToken: ""
+  # -- Optional signing secret for bearer tokens. If empty, password is used.
+  signingSecret: ""
+
+# -- Auth0 SSO settings (used by ingress admin login). Leave empty unless SSO is configured.
+auth0:
+  # -- Auth0 tenant domain, e.g. your-tenant.us.auth0.com
+  domain: ""
+  # -- Auth0 application client id
+  clientId: ""
+  # -- Auth0 API audience
+  audience: ""
+  # -- Secret key names for Auth0 settings (stored in the auth Secret when auth.createSecret: true)
+  domainKey: "PERTISK_AUTH0_DOMAIN"
+  clientIdKey: "PERTISK_AUTH0_CLIENT_ID"
+  audienceKey: "PERTISK_AUTH0_AUDIENCE"
+
+# -- Resource limits and requests
+resources:
+  limits:
+    cpu: 800m
+    memory: 768Mi
+  requests:
+    cpu: 400m
+    memory: 256Mi
+
+# -- Liveness probe (management API /live)
+livenessProbe:
+  httpGet:
+    path: /live
+    port: management
+  initialDelaySeconds: 10
+  periodSeconds: 30
+  timeoutSeconds: 3
+  failureThreshold: 3
+
+# -- Readiness probe (management API /ready)
+readinessProbe:
+  httpGet:
+    path: /ready
+    port: management
+  initialDelaySeconds: 5
+  periodSeconds: 10
+  timeoutSeconds: 3
+  failureThreshold: 3
+
+# -- Service: expose HTTP, HTTPS, management (and optionally HTTP/3 UDP)
+service:
+  type: LoadBalancer
+  # -- ClusterIP, NodePort, or LoadBalancer
+  # type: ClusterIP
+  httpPort: 80
+  httpsPort: 443
+  managementPort: 9080
+  # -- Metrics port (HTTP). Exposed only when metrics.enabled is true.
+  metricsPort: 9990
+  # -- Set to expose HTTP/3 (UDP); 443 is typical. HTTP/3 only works if your LoadBalancer forwards UDP 443 (e.g. NLB/MetalLB; ALB does not).
+  http3Port: 443
+  # -- Annotations for the Service (e.g. cloud LB config)
+  annotations: {}
+  # -- External traffic policy for LoadBalancer/NodePort. "Local" can reduce one network hop and improve latency.
+  externalTrafficPolicy: Cluster
+  # -- Load balancer source ranges (GKE/AWS: restrict client IPs). Set to [] to omit.
+  loadBalancerSourceRanges: []
+  # -- Dual-stack (IPv4 + IPv6): PreferDualStack or RequireDualStack (K8s 1.20+). Set to SingleStack + [IPv4] for IPv4-only clusters.
+  ipFamilyPolicy: PreferDualStack
+  ipFamilies:
+    - IPv4
+    - IPv6
+  # -- Session affinity for login sessions without shared DB. Use ClientIP for ingress mode with multiple replicas.
+  sessionAffinity: "ClientIP"
+  # -- Session affinity configuration (when sessionAffinity is ClientIP).
+  sessionAffinityConfig:
+    clientIP:
+      timeoutSeconds: 10800
+
+# -- Node selector for pod placement
+nodeSelector: {}
+  #node-cloud: hetzner
+
+# -- Tolerations for pod assignment
+tolerations: []
+
+# -- Affinity rules
+affinity: {}
+
+# -- Pod disruption budget: min available (only if replicaCount > 1)
+podDisruptionBudget:
+  enabled: false
+  minAvailable: 1
+
+# -- Optional: create IngressClass resource so users can set ingressClassName: pertisk-proxy
+ingressClassResource:
+  enabled: true
+  # -- IngressClass default (only one default per cluster)
+  default: false
+  # -- Controller string (for IngressClass.spec.controller)
+  controller: pertisk.tech/ingress-controller
+
+# -- Optional: create GatewayClass resource for Gateway API (gatewayClassName: pertisk-proxy)
+gatewayClassResource:
+  enabled: false
+  # -- Controller name (GatewayClass.spec.controllerName)
+  controllerName: pertisk.tech/ingress-controller
+
+# -- Deploy test: Ingress that maps a host (e.g. admin.example.com) to the management UI (port 9080)
+adminIngress:
+  enabled: true
+  # -- Hostname for the management UI (viewer-only dashboard)
+  host: admin.rust.pertisk.com
+  # -- Optional: Secret (type kubernetes.io/tls) in release namespace for HTTPS. Leave empty for HTTP only.
+  tlsSecretName: "admin-rust-tls"

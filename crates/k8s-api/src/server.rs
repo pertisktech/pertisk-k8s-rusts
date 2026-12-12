@@ -181,6 +181,26 @@ pub fn spawn_background_with_tcp(
                 let tcp_shutdown = shutdown_rx.clone();
                 tokio::spawn(tcp_accept_loop(listener, acceptor, tcp_shutdown, tcp_service));
             }
+            {
+                let reap_service = service.clone();
+                let mut reap_shutdown = shutdown_rx.clone();
+                tokio::spawn(async move {
+                    let mut tick =
+                        tokio::time::interval(std::time::Duration::from_secs(2));
+                    loop {
+                        tokio::select! {
+                            _ = tick.tick() => {
+                                reap_service.store.reap_closed_watchers();
+                            }
+                            changed = reap_shutdown.changed() => {
+                                if changed.is_err() || *reap_shutdown.borrow() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
             accept_loop(endpoint, shutdown_rx, service).await;
         });
     });
@@ -1423,6 +1443,14 @@ where
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     break;
+                }
+            }
+            // Detect client disconnect even when no watch events are flowing;
+            // otherwise dead Receivers keep Senders alive forever.
+            inbound = stream.recv_data() => {
+                match inbound {
+                    Ok(None) | Err(_) => break,
+                    Ok(Some(_)) => {}
                 }
             }
             event = events.recv() => {

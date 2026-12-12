@@ -404,7 +404,44 @@ pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiE
                 // Tear down so recreate picks up fixed env/args (e.g. $(CILIUM_DEBUG)).
                 crate::cri::stop_pod(&ns, &name);
             }
-            if exited && restart_policy != "Always" {
+            if exited && restart_policy == "OnFailure" {
+                // Job pods use OnFailure: tear down and recreate like Always.
+                restart_count = restart_count.saturating_add(1);
+                crate::cri::stop_pod(&ns, &name);
+                match crate::cri::start_container(&ns, &name, &pod) {
+                    crate::cri::StartOutcome::Started {
+                        image,
+                        pod_ip: cni_ip,
+                        pod_ipv6: cni_v6,
+                    } => {
+                        if let Some(real_ip) = cni_ip {
+                            ip = real_ip;
+                        }
+                        if let Some(real_v6) = cni_v6 {
+                            ipv6 = real_v6;
+                        }
+                        emit_event(
+                            client,
+                            &ns,
+                            "Pod",
+                            &name,
+                            "Pulled",
+                            &format!("Container image \"{image}\" restarted (OnFailure)"),
+                            "kubelet",
+                        );
+                        None
+                    }
+                    crate::cri::StartOutcome::ImagePullError(msg) => {
+                        emit_event(client, &ns, "Pod", &name, "Failed", &msg, "kubelet");
+                        Some(("ImagePullBackOff", msg))
+                    }
+                    crate::cri::StartOutcome::CreateError(msg) => {
+                        emit_event(client, &ns, "Pod", &name, "Failed", &msg, "kubelet");
+                        Some(("CreateContainerError", msg))
+                    }
+                    crate::cri::StartOutcome::NoRuntime => None,
+                }
+            } else if exited && restart_policy != "Always" {
                 let code = runtime_state
                     .as_ref()
                     .and_then(|s| s.exit_code)
@@ -815,20 +852,26 @@ fn ensure_job_pods(client: &Client, job: &Value) -> Result<usize, ApiError> {
     let namespace = namespace_of(job);
     let name = job["metadata"]["name"].as_str().unwrap_or("job");
     let labels = template_labels(job, name);
-    let containers = job["spec"]["template"]["spec"]["containers"].clone();
     let mut created = 0usize;
     let mut active = 0u64;
     let mut succeeded = 0u64;
+    let mut failed = 0u64;
     for index in 0..completions {
         let pod_name = format!("{name}-{index}");
         let path = format!("/api/v1/namespaces/{namespace}/pods/{pod_name}");
         if let Ok(existing) = client.get_json(&path) {
             match existing["status"]["phase"].as_str() {
                 Some("Succeeded") => succeeded += 1,
+                Some("Failed") => failed += 1,
                 Some("Running" | "Pending") => active += 1,
-                _ => {}
+                _ => active += 1,
             }
             continue;
+        }
+        let mut spec = pod_spec_from_template(&job["spec"]["template"]["spec"], None);
+        // Jobs default to Never unless the template sets otherwise.
+        if spec.get("restartPolicy").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
+            spec["restartPolicy"] = json!("Never");
         }
         let pod = json!({
             "apiVersion": "v1",
@@ -839,10 +882,7 @@ fn ensure_job_pods(client: &Client, job: &Value) -> Result<usize, ApiError> {
                 "labels": labels,
                 "ownerReferences": [owner_ref(job, "batch/v1", "Job")]
             },
-            "spec": {
-                "restartPolicy": "Never",
-                "containers": containers
-            },
+            "spec": spec,
             "status": {"phase": "Pending"}
         });
         client.put_json(&path, &pod)?;
@@ -858,10 +898,20 @@ fn ensure_job_pods(client: &Client, job: &Value) -> Result<usize, ApiError> {
         active += 1;
         created += 1;
     }
-    let desired_status = json!({
+    let mut desired_status = json!({
         "active": active,
-        "succeeded": succeeded
+        "succeeded": succeeded,
+        "failed": failed
     });
+    if succeeded >= completions {
+        desired_status["completionTime"] = json!(crate::store::now_rfc3339());
+        desired_status["conditions"] = json!([{
+            "type": "Complete",
+            "status": "True",
+            "reason": "CompletionsReached",
+            "message": format!("Job completed with {succeeded}/{completions} successful pods")
+        }]);
+    }
     if job["status"] != desired_status {
         let mut updated = job.clone();
         updated["status"] = desired_status;
@@ -991,7 +1041,7 @@ fn ensure_endpoints(client: &Client, service: &Value) -> Result<bool, ApiError> 
     let mut addresses = Vec::new();
     let mut v4_endpoints = Vec::new();
     let mut v6_endpoints = Vec::new();
-    for pod in pods {
+    for pod in &pods {
         if pod["status"]["phase"].as_str() != Some("Running") {
             continue;
         }
@@ -1031,10 +1081,12 @@ fn ensure_endpoints(client: &Client, service: &Value) -> Result<bool, ApiError> 
             }
         }
     }
-    let ports = service["spec"]["ports"].clone();
+    // Endpoints/EndpointSlice ports are *target* ports on the pod, not Service
+    // ports. Resolve numeric targetPort or named container ports.
+    let resolved_ports = resolve_endpoint_ports(service, &pods);
     let subsets = json!([{
         "addresses": addresses,
-        "ports": ports
+        "ports": resolved_ports
     }]);
     let ep_path = format!("/api/v1/namespaces/{namespace}/endpoints/{name}");
     let changed = client
@@ -1051,19 +1103,7 @@ fn ensure_endpoints(client: &Client, service: &Value) -> Result<bool, ApiError> 
         client.put_json(&ep_path, &endpoints)?;
     }
 
-    let slice_ports: Vec<Value> = service["spec"]["ports"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|p| {
-            json!({
-                "name": p["name"].as_str().unwrap_or(""),
-                "protocol": p["protocol"].as_str().unwrap_or("TCP"),
-                "port": p["port"]
-            })
-        })
-        .collect();
+    let slice_ports = resolved_ports.clone();
     let owner = owner_ref(service, "v1", "Service");
     for (suffix, addr_type, eps) in [
         ("ipv4", "IPv4", v4_endpoints),
@@ -1471,6 +1511,59 @@ fn labels_match(pod_labels: &Value, selector: &serde_json::Map<String, Value>) -
         return false;
     };
     selector.iter().all(|(key, expected)| pod_labels.get(key) == Some(expected))
+}
+
+/// Map Service.spec.ports to Endpoints ports (pod target port numbers).
+fn resolve_endpoint_ports(service: &Value, matching_pods: &[Value]) -> Vec<Value> {
+    let running: Vec<&Value> = matching_pods
+        .iter()
+        .filter(|pod| {
+            pod["status"]["phase"].as_str() == Some("Running")
+                && service["spec"]["selector"]
+                    .as_object()
+                    .is_some_and(|sel| labels_match(&pod["metadata"]["labels"], sel))
+        })
+        .collect();
+    service["spec"]["ports"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| {
+            let protocol = p["protocol"].as_str().unwrap_or("TCP");
+            let target = resolve_target_port(&p, &running);
+            json!({
+                "name": p["name"].as_str().unwrap_or(""),
+                "protocol": protocol,
+                "port": target
+            })
+        })
+        .collect()
+}
+
+fn resolve_target_port(service_port: &Value, pods: &[&Value]) -> u64 {
+    if let Some(n) = number(&service_port["targetPort"]) {
+        return n;
+    }
+    if let Some(name) = service_port["targetPort"].as_str() {
+        for pod in pods {
+            for container in pod["spec"]["containers"].as_array().into_iter().flatten() {
+                for cp in container["ports"].as_array().into_iter().flatten() {
+                    if cp["name"].as_str() == Some(name)
+                        && cp["protocol"]
+                            .as_str()
+                            .unwrap_or("TCP")
+                            .eq_ignore_ascii_case(service_port["protocol"].as_str().unwrap_or("TCP"))
+                    {
+                        if let Some(n) = number(&cp["containerPort"]) {
+                            return n;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    number(&service_port["port"]).unwrap_or(0)
 }
 
 fn endpoint_targets(endpoints: &Value, protocol: &str, service_port: u64) -> String {

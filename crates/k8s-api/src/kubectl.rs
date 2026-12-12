@@ -20,7 +20,7 @@ pub fn get_with_output(
     output: Option<&str>,
 ) -> Result<String, ApiError> {
     let client = Client::from_kubeconfig_file(kubeconfig)?;
-    let (plural, api_prefix, namespaced) = resolve_resource(resource)?;
+    let (plural, api_prefix, namespaced) = resolve_resource_live(&client, resource)?;
     let path = if namespaced && namespace.is_empty() {
         // Empty namespace means every namespace (`kubectl get -A`).
         if name.is_some() {
@@ -499,7 +499,7 @@ pub fn apply_file(kubeconfig: &Path, file: &Path) -> Result<String, ApiError> {
         if object.is_null() {
             continue;
         }
-        let path = object_path(&object).map_err(ApiError::message)?;
+        let path = object_path_resolved(&client, &object)?;
         let (status, _) = client.put_json(&path, &object)?;
         let kind = object["kind"].as_str().unwrap_or("Object");
         let name = object["metadata"]["name"].as_str().unwrap_or("");
@@ -507,6 +507,62 @@ pub fn apply_file(kubeconfig: &Path, file: &Path) -> Result<String, ApiError> {
         lines.push(format!("{kind}/{name} {verb}"));
     }
     Ok(lines.join("\n"))
+}
+
+/// Prefer the built-in/local CRD table, then fall back to live API discovery so
+/// `kubectl apply` works for server-registered CRDs (e.g. CiliumLoadBalancerIPPool).
+fn object_path_resolved(client: &Client, object: &Value) -> Result<String, ApiError> {
+    match object_path(object) {
+        Ok(path) => Ok(path),
+        Err(_) => discover_object_path(client, object),
+    }
+}
+
+fn discover_object_path(client: &Client, object: &Value) -> Result<String, ApiError> {
+    let kind = object["kind"].as_str().unwrap_or("");
+    let api_version = object["apiVersion"].as_str().unwrap_or("v1");
+    let name = object["metadata"]["name"]
+        .as_str()
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| ApiError::message("metadata.name is required"))?;
+    let namespace = object["metadata"]["namespace"].as_str().unwrap_or("default");
+    if kind.is_empty() {
+        return Err(ApiError::message("kind is required"));
+    }
+    let list_path = if let Some((group, version)) = api_version.split_once('/') {
+        format!("/apis/{group}/{version}")
+    } else {
+        format!("/api/{api_version}")
+    };
+    let discovery = client.get_json(&list_path)?;
+    let resource = discovery["resources"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|r| {
+            r["kind"].as_str() == Some(kind)
+                && r["name"]
+                    .as_str()
+                    .is_some_and(|n| !n.contains('/'))
+        })
+        .ok_or_else(|| ApiError::message(format!("unsupported kind {kind}")))?;
+    let plural = resource["name"]
+        .as_str()
+        .ok_or_else(|| ApiError::message(format!("discovery missing name for kind {kind}")))?;
+    let namespaced = resource["namespaced"].as_bool().unwrap_or(true);
+    if namespaced {
+        if api_version == "v1" || !api_version.contains('/') {
+            Ok(format!("/api/{api_version}/namespaces/{namespace}/{plural}/{name}"))
+        } else {
+            Ok(format!(
+                "/apis/{api_version}/namespaces/{namespace}/{plural}/{name}"
+            ))
+        }
+    } else if api_version == "v1" || !api_version.contains('/') {
+        Ok(format!("/api/{api_version}/{plural}/{name}"))
+    } else {
+        Ok(format!("/apis/{api_version}/{plural}/{name}"))
+    }
 }
 
 pub fn patch_resource(
@@ -658,7 +714,7 @@ pub fn delete_file(kubeconfig: &Path, file: &Path) -> Result<String, ApiError> {
     let text = std::fs::read_to_string(file)
         .map_err(|err| ApiError::message(format!("read {}: {err}", file.display())))?;
     let object: Value = serde_yaml::from_str(&text).map_err(ApiError::message)?;
-    let path = object_path(&object).map_err(ApiError::message)?;
+    let path = object_path_resolved(&client, &object)?;
     let (status, body) = client.request("DELETE", &path, b"", Duration::from_secs(2))?;
     if status >= 400 {
         return Err(ApiError::Status {
@@ -785,6 +841,62 @@ pub fn health(kubeconfig: &Path) -> Result<(), ApiError> {
             body: String::from_utf8_lossy(&body).to_string(),
         })
     }
+}
+
+fn resolve_resource_live(client: &Client, resource: &str) -> Result<(String, String, bool), ApiError> {
+    match resolve_resource(resource) {
+        Ok((plural, prefix, namespaced)) => {
+            Ok((plural.to_string(), prefix.to_string(), namespaced))
+        }
+        Err(_) => discover_resource(client, resource),
+    }
+}
+
+fn discover_resource(client: &Client, resource: &str) -> Result<(String, String, bool), ApiError> {
+    let lower = resource.to_ascii_lowercase();
+    let (want_name, want_group) = match lower.split_once('.') {
+        Some((name, group)) if group.contains('.') || group.ends_with("io") => {
+            (name.to_string(), Some(group.to_string()))
+        }
+        _ => (lower, None),
+    };
+    let groups = client.get_json("/apis")?;
+    for group in groups["groups"].as_array().into_iter().flatten() {
+        let group_name = group["name"].as_str().unwrap_or("");
+        if let Some(ref want) = want_group {
+            if group_name != want {
+                continue;
+            }
+        }
+        // `/apis` preferredVersion list can omit secondary versions (e.g. v2alpha1);
+        // `/apis/{group}` returns the full served set from dynamic CRDs.
+        let detail = client
+            .get_json(&format!("/apis/{group_name}"))
+            .unwrap_or_else(|_| group.clone());
+        let versions: Vec<String> = detail["versions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v["groupVersion"].as_str().map(str::to_string))
+            .collect();
+        for gv in versions {
+            let Ok(list) = client.get_json(&format!("/apis/{gv}")) else {
+                continue;
+            };
+            for r in list["resources"].as_array().into_iter().flatten() {
+                let name = r["name"].as_str().unwrap_or("");
+                if name.contains('/') {
+                    continue;
+                }
+                let kind = r["kind"].as_str().unwrap_or("").to_ascii_lowercase();
+                if name == want_name || kind == want_name {
+                    let namespaced = r["namespaced"].as_bool().unwrap_or(true);
+                    return Ok((name.to_string(), format!("/apis/{gv}"), namespaced));
+                }
+            }
+        }
+    }
+    Err(ApiError::message(format!("unknown resource {resource}")))
 }
 
 fn resolve_resource(resource: &str) -> Result<(&'static str, &'static str, bool), ApiError> {

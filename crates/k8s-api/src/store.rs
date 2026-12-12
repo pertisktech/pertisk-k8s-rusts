@@ -240,6 +240,8 @@ enum Target {
     NodeStatsSummary(String),
     List(Resource, String),
     One(Resource, String, String),
+    /// `/.../{plural}/{name}/status` — LB-IPAM and controllers patch status here.
+    Status(Resource, String, String),
 }
 
 impl Store {
@@ -275,6 +277,9 @@ impl Store {
             }
             Target::One(resource, namespace, name) => {
                 self.object(method, resource, &namespace, &name, body)
+            }
+            Target::Status(resource, namespace, name) => {
+                self.status_subresource(method, resource, &namespace, &name, body)
             }
         }
     }
@@ -525,6 +530,59 @@ impl Store {
         }
     }
 
+    /// Handle `/.../{name}/status` so Cilium LB-IPAM can set Service external IPs.
+    fn status_subresource(
+        &self,
+        method: &str,
+        resource: Resource,
+        namespace: &str,
+        name: &str,
+        body: &[u8],
+    ) -> (u16, Vec<u8>) {
+        match method {
+            "GET" => self.object("GET", resource, namespace, name, body),
+            "PUT" | "POST" | "PATCH" => {
+                let incoming: Value = match serde_json::from_slice(body)
+                    .or_else(|_| serde_yaml::from_slice(body))
+                {
+                    Ok(value) => value,
+                    Err(err) => return status(400, format!("invalid status body: {err}")),
+                };
+                let mut current = match self.get(resource, namespace, name) {
+                    Ok(Some(obj)) => obj,
+                    Ok(None) => {
+                        return status(404, format!("{} {name} not found", resource.kind));
+                    }
+                    Err(err) => return etcd_status(err),
+                };
+                if let Some(rv) = incoming["metadata"]["resourceVersion"].as_str() {
+                    current["metadata"]["resourceVersion"] = json!(rv);
+                }
+                if let Some(st) = incoming.get("status") {
+                    if method == "PATCH" {
+                        if !current["status"].is_object() {
+                            current["status"] = json!({});
+                        }
+                        merge_status_patch(&mut current["status"], st);
+                    } else {
+                        // PUT replaces status but keeps unmentioned condition types
+                        // when the body only sends a partial conditions list.
+                        merge_status_put(&mut current["status"], st);
+                    }
+                } else if incoming.is_object() {
+                    // Body is the status object itself.
+                    merge_status_put(&mut current["status"], &incoming);
+                }
+                let bytes = match serde_json::to_vec(&current) {
+                    Ok(b) => b,
+                    Err(err) => return status(500, format!("encode status update: {err}")),
+                };
+                self.insert(resource, namespace, Some(name), &bytes, false)
+            }
+            _ => status(405, format!("method {method} is not allowed on status")),
+        }
+    }
+
     fn patch(
         &self,
         resource: Resource,
@@ -592,8 +650,22 @@ impl Store {
         }
         let name = name_from_url
             .map(str::to_string)
-            .or_else(|| object["metadata"]["name"].as_str().map(str::to_string));
-        let Some(name) = name.filter(|name| !name.is_empty()) else {
+            .or_else(|| object["metadata"]["name"].as_str().map(str::to_string))
+            .filter(|name| !name.is_empty())
+            .or_else(|| {
+                // Support generateName on create (e.g. cert-manager CertificateRequest).
+                let prefix = object["metadata"]["generateName"].as_str()?;
+                if prefix.is_empty() {
+                    return None;
+                }
+                let short: String = deterministic_uid(&format!("{prefix}-{}", now_rfc3339()))
+                    .chars()
+                    .filter(|c| c.is_ascii_hexdigit())
+                    .take(5)
+                    .collect();
+                Some(format!("{prefix}{short}"))
+            });
+        let Some(name) = name else {
             return status(400, "metadata.name is required".into());
         };
         let namespace = if resource.namespaced {
@@ -625,6 +697,10 @@ impl Store {
             meta.insert("name".into(), json!(name));
             if resource.namespaced {
                 meta.insert("namespace".into(), json!(namespace));
+            } else {
+                // Cluster-scoped resources must not carry metadata.namespace
+                // (cert-manager ClusterIssuer informers ignore mis-scoped objects).
+                meta.remove("namespace");
             }
         }
         object["apiVersion"] = json!(resource.api_version);
@@ -928,9 +1004,16 @@ impl Store {
     fn subscribe(&self, kind: &str, namespace: &str) -> Receiver<Change> {
         let (tx, rx) = channel(256);
         let mut watchers = self.watchers.lock().expect("watchers");
+        // Opportunistic reap so reconnect storms do not retain dead senders until
+        // an unrelated publish happens.
+        let before = watchers.len();
+        watchers.retain(|(_, _, tx)| !tx.is_closed());
+        let reaped = before - watchers.len();
         watchers.push((kind.to_string(), namespace.to_string(), tx));
         let n = watchers.len();
-        if n == 1 || n % 25 == 0 || n > 100 {
+        if reaped > 0 && (reaped >= 10 || n % 25 == 0) {
+            eprintln!("[watch] watchers={n} (reaped {reaped} closed; subscribed {kind} ns={namespace})");
+        } else if n == 1 || n % 25 == 0 || n > 100 {
             eprintln!("[watch] watchers={n} (subscribed {kind} ns={namespace})");
         }
         rx
@@ -939,6 +1022,21 @@ impl Store {
     #[allow(dead_code)]
     pub(crate) fn watcher_count(&self) -> usize {
         self.watchers.lock().expect("watchers").len()
+    }
+
+    /// Drop senders whose receivers are gone (client disconnected).
+    pub(crate) fn reap_closed_watchers(&self) -> usize {
+        let mut watchers = self.watchers.lock().expect("watchers");
+        let before = watchers.len();
+        watchers.retain(|(_, _, tx)| !tx.is_closed());
+        let dropped = before - watchers.len();
+        if dropped > 0 {
+            eprintln!(
+                "[watch] watchers={} (reaped {dropped} closed)",
+                watchers.len()
+            );
+        }
+        dropped
     }
 
     fn publish(&self, action: &'static str, object: &Value) {
@@ -952,8 +1050,11 @@ impl Store {
         let mut watchers = self.watchers.lock().expect("watchers");
         let before = watchers.len();
         watchers.retain(|(kind, ns, tx)| {
+            if tx.is_closed() {
+                return false;
+            }
             if kind != obj_kind || (!ns.is_empty() && ns != obj_ns) {
-                return !tx.is_closed();
+                return true;
             }
             match tx.try_send(change.clone()) {
                 Ok(()) => true,
@@ -967,7 +1068,7 @@ impl Store {
             }
         });
         let after = watchers.len();
-        if before > after && (after == 0 || after % 25 == 0) {
+        if before > after && (after == 0 || after % 25 == 0 || before - after >= 10) {
             eprintln!("[watch] watchers={after} (dropped {})", before - after);
         }
     }
@@ -981,7 +1082,7 @@ fn route(path: &str) -> Option<Target> {
         ["api"] => Some(Target::ApiVersions),
         ["api", "v1"] => Some(Target::ApiResourceList("v1".to_string())),
         ["apis"] => Some(Target::ApiGroupList),
-        ["apis", "metrics.k8s.io"] => Some(Target::ApiGroup("metrics.k8s.io".to_string())),
+        ["apis", group] => Some(Target::ApiGroup((*group).to_string())),
         ["apis", "metrics.k8s.io", "v1beta1"] => {
             Some(Target::ApiResourceList("metrics.k8s.io/v1beta1".to_string()))
         }
@@ -1026,6 +1127,17 @@ fn route(path: &str) -> Option<Target> {
             }
             Some(Target::One(resource, String::new(), (*name).to_string()))
         }
+        ["api", "v1", plural, name, "status"] => {
+            let resource = find(plural, "v1")?;
+            if resource.namespaced {
+                return None;
+            }
+            Some(Target::Status(
+                resource,
+                String::new(),
+                (*name).to_string(),
+            ))
+        }
         ["api", "v1", "namespaces", namespace, plural] => {
             let resource = find(plural, "v1")?;
             if !resource.namespaced {
@@ -1039,6 +1151,17 @@ fn route(path: &str) -> Option<Target> {
                 return None;
             }
             Some(Target::One(
+                resource,
+                (*namespace).to_string(),
+                (*name).to_string(),
+            ))
+        }
+        ["api", "v1", "namespaces", namespace, plural, name, "status"] => {
+            let resource = find(plural, "v1")?;
+            if !resource.namespaced {
+                return None;
+            }
+            Some(Target::Status(
                 resource,
                 (*namespace).to_string(),
                 (*name).to_string(),
@@ -1066,6 +1189,17 @@ fn route_resource(api_version: &str, rest: &[&str]) -> Option<Target> {
             }
             Some(Target::One(resource, String::new(), (*name).to_string()))
         }
+        [plural, name, "status"] => {
+            let resource = find(plural, api_version)?;
+            if resource.namespaced {
+                return None;
+            }
+            Some(Target::Status(
+                resource,
+                String::new(),
+                (*name).to_string(),
+            ))
+        }
         ["namespaces", namespace, plural] => {
             let resource = find(plural, api_version)?;
             if !resource.namespaced {
@@ -1079,6 +1213,17 @@ fn route_resource(api_version: &str, rest: &[&str]) -> Option<Target> {
                 return None;
             }
             Some(Target::One(
+                resource,
+                (*namespace).to_string(),
+                (*name).to_string(),
+            ))
+        }
+        ["namespaces", namespace, plural, name, "status"] => {
+            let resource = find(plural, api_version)?;
+            if !resource.namespaced {
+                return None;
+            }
+            Some(Target::Status(
                 resource,
                 (*namespace).to_string(),
                 (*name).to_string(),
@@ -1100,6 +1245,64 @@ fn merge_patch(target: &mut Value, patch: &Value) {
             }
         }
         (t, p) => *t = p.clone(),
+    }
+}
+
+/// Status PATCH: JSON merge patch, but merge `conditions` by `type` so Cilium
+/// NetworkUnavailable updates do not wipe kubelet Ready.
+fn merge_status_patch(target: &mut Value, patch: &Value) {
+    let patch_conditions = patch.get("conditions").cloned();
+    let mut patch_wo = patch.clone();
+    if let Some(obj) = patch_wo.as_object_mut() {
+        obj.remove("conditions");
+    }
+    merge_patch(target, &patch_wo);
+    if let Some(conds) = patch_conditions {
+        merge_conditions_by_type(target, &conds);
+    }
+}
+
+fn merge_status_put(target: &mut Value, incoming: &Value) {
+    let incoming_conditions = incoming.get("conditions").cloned();
+    let mut next = incoming.clone();
+    if let Some(obj) = next.as_object_mut() {
+        obj.remove("conditions");
+    }
+    // Replace scalar/object status fields from PUT body.
+    if let (Some(t), Some(n)) = (target.as_object_mut(), next.as_object()) {
+        for (k, v) in n {
+            t.insert(k.clone(), v.clone());
+        }
+    } else {
+        *target = next;
+    }
+    if let Some(conds) = incoming_conditions {
+        merge_conditions_by_type(target, &conds);
+    }
+}
+
+fn merge_conditions_by_type(status: &mut Value, patch_conditions: &Value) {
+    let Some(patches) = patch_conditions.as_array() else {
+        status["conditions"] = patch_conditions.clone();
+        return;
+    };
+    if !status["conditions"].is_array() {
+        status["conditions"] = json!([]);
+    }
+    let conditions = status["conditions"].as_array_mut().unwrap();
+    for patch in patches {
+        let Some(ptype) = patch.get("type").and_then(|t| t.as_str()) else {
+            conditions.push(patch.clone());
+            continue;
+        };
+        if let Some(existing) = conditions
+            .iter_mut()
+            .find(|c| c.get("type").and_then(|t| t.as_str()) == Some(ptype))
+        {
+            *existing = patch.clone();
+        } else {
+            conditions.push(patch.clone());
+        }
     }
 }
 
@@ -2015,6 +2218,8 @@ fn decode_object_meta(bytes: &[u8]) -> serde_json::Map<String, Value> {
     let mut meta = serde_json::Map::new();
     let mut labels = serde_json::Map::new();
     let mut annotations = serde_json::Map::new();
+    let mut owner_refs = Vec::new();
+    let mut finalizers = Vec::new();
     for (mf, mb) in pb_fields(bytes) {
         match mf {
             1 => {
@@ -2035,6 +2240,16 @@ fn decode_object_meta(bytes: &[u8]) -> serde_json::Map<String, Value> {
                     json!(String::from_utf8_lossy(&mb)),
                 );
             }
+            8 => {
+                if let Some(ts) = pb_time_rfc3339(&mb) {
+                    meta.insert("creationTimestamp".into(), json!(ts));
+                }
+            }
+            9 => {
+                if let Some(ts) = pb_time_rfc3339(&mb) {
+                    meta.insert("deletionTimestamp".into(), json!(ts));
+                }
+            }
             11 => {
                 if let Some((k, v)) = pb_map_entry(&mb) {
                     labels.insert(k, json!(String::from_utf8_lossy(&v)));
@@ -2045,6 +2260,16 @@ fn decode_object_meta(bytes: &[u8]) -> serde_json::Map<String, Value> {
                     annotations.insert(k, json!(String::from_utf8_lossy(&v)));
                 }
             }
+            // k8s meta/v1.ObjectMeta.ownerReferences = 13
+            13 => {
+                if let Some(owner) = decode_owner_reference(&mb) {
+                    owner_refs.push(Value::Object(owner));
+                }
+            }
+            // k8s meta/v1.ObjectMeta.finalizers = 14
+            14 => {
+                finalizers.push(json!(String::from_utf8_lossy(&mb)));
+            }
             _ => {}
         }
     }
@@ -2054,7 +2279,82 @@ fn decode_object_meta(bytes: &[u8]) -> serde_json::Map<String, Value> {
     if !annotations.is_empty() {
         meta.insert("annotations".into(), Value::Object(annotations));
     }
+    if !owner_refs.is_empty() {
+        meta.insert("ownerReferences".into(), Value::Array(owner_refs));
+    }
+    if !finalizers.is_empty() {
+        meta.insert("finalizers".into(), Value::Array(finalizers));
+    }
     meta
+}
+
+/// Decode k8s meta/v1.OwnerReference from protobuf bytes.
+///
+/// client-go / apimachinery Go struct tags (not the .proto file numbers):
+///   kind=1, name=3, uid=4, apiVersion=5, controller=6, blockOwnerDeletion=7
+fn decode_owner_reference(bytes: &[u8]) -> Option<serde_json::Map<String, Value>> {
+    let mut owner = serde_json::Map::new();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let Some(tag) = pb_varint(bytes, &mut pos) else {
+            break;
+        };
+        let field = (tag >> 3) as u32;
+        let wire = (tag & 7) as u8;
+        match (field, wire) {
+            // strings: kind(1), name(3), uid(4), apiVersion(5)
+            // also accept .proto numbering: apiVersion(1), kind(2), name(3), uid(4)
+            (1, 2) | (2, 2) | (3, 2) | (4, 2) | (5, 2) => {
+                let len = pb_varint(bytes, &mut pos)? as usize;
+                let end = (pos + len).min(bytes.len());
+                let s = String::from_utf8_lossy(&bytes[pos..end]).into_owned();
+                let key = match field {
+                    // Heuristic: field 1 is kind in Go tags, apiVersion in .proto.
+                    // apiVersion always contains '/', kind never does.
+                    1 if s.contains('/') => "apiVersion",
+                    1 => "kind",
+                    2 => "kind",
+                    3 => "name",
+                    4 => "uid",
+                    5 => "apiVersion",
+                    _ => unreachable!(),
+                };
+                owner.insert(key.into(), json!(s));
+                pos = end;
+            }
+            // Go tags: controller=6, blockOwnerDeletion=7
+            // .proto: controller=5, blockOwnerDeletion=6
+            (5, 0) | (6, 0) | (7, 0) => {
+                let v = pb_varint(bytes, &mut pos)?;
+                // If we already saw apiVersion as a string field 5, field 5 varint
+                // won't appear. Prefer Go tag numbers when field 7 is present.
+                let key = match field {
+                    7 => "blockOwnerDeletion",
+                    6 if owner.contains_key("apiVersion") => "controller",
+                    6 => "blockOwnerDeletion",
+                    5 => "controller",
+                    _ => unreachable!(),
+                };
+                owner.insert(key.into(), json!(v != 0));
+            }
+            (_, 2) => {
+                let len = pb_varint(bytes, &mut pos)? as usize;
+                pos = (pos + len).min(bytes.len());
+            }
+            (_, 0) => {
+                let _ = pb_varint(bytes, &mut pos)?;
+            }
+            (_, 1) => pos = (pos + 8).min(bytes.len()),
+            (_, 5) => pos = (pos + 4).min(bytes.len()),
+            _ => break,
+        }
+    }
+    if owner.contains_key("apiVersion") && owner.contains_key("kind") && owner.contains_key("name")
+    {
+        Some(owner)
+    } else {
+        None
+    }
 }
 
 fn pb_time_rfc3339(bytes: &[u8]) -> Option<String> {
@@ -2217,6 +2517,48 @@ fn decode_k8s_protobuf(body: &[u8]) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_owner_reference_preserves_controller_flags() {
+        // client-go Go struct wire tags (kind=1, name=3, uid=4, apiVersion=5,
+        // controller=6, blockOwnerDeletion=7) — what cert-manager actually sends.
+        let mut bytes = Vec::new();
+        for (field, s) in [
+            (1u32, "Certificate"),
+            (3, "admin-rust-tls"),
+            (4, "a1ca4fd1-d617-40b0-a035-e9e0eb662a70"),
+            (5, "cert-manager.io/v1"),
+        ] {
+            bytes.push(((field << 3) | 2) as u8);
+            bytes.push(s.len() as u8);
+            bytes.extend_from_slice(s.as_bytes());
+        }
+        bytes.push((6 << 3) as u8);
+        bytes.push(1);
+        bytes.push((7 << 3) as u8);
+        bytes.push(1);
+        let owner = decode_owner_reference(&bytes).expect("owner");
+        assert_eq!(owner["apiVersion"], "cert-manager.io/v1");
+        assert_eq!(owner["kind"], "Certificate");
+        assert_eq!(owner["name"], "admin-rust-tls");
+        assert_eq!(owner["controller"], true);
+        assert_eq!(owner["blockOwnerDeletion"], true);
+
+        // ObjectMeta field 13 embeds the owner reference message.
+        let mut meta_bytes = Vec::new();
+        meta_bytes.push((13 << 3) | 2);
+        meta_bytes.push(bytes.len() as u8);
+        meta_bytes.extend_from_slice(&bytes);
+        meta_bytes.push((1 << 3) | 2);
+        meta_bytes.push(b"sec".len() as u8);
+        meta_bytes.extend_from_slice(b"sec");
+        let meta = decode_object_meta(&meta_bytes);
+        assert_eq!(meta["name"], "sec");
+        assert_eq!(
+            meta["ownerReferences"][0]["uid"],
+            "a1ca4fd1-d617-40b0-a035-e9e0eb662a70"
+        );
+    }
 
     #[test]
     fn node_round_trip_and_list() {

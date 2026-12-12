@@ -41,7 +41,44 @@ fn main() {
         match k8s_api::Client::from_kubeconfig_file(&cli.kubeconfig) {
             Ok(client) => {
                 eprintln!("kube-scheduler watching the API");
-                if let Err(err) = client.follow(WATCHES, |client| {
+                // Periodic sync covers watch timeouts/disconnects that otherwise
+                // leave pods Pending forever.
+                let interval = Duration::from_secs(cli.sync_interval.max(5));
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let stop_tick = stop.clone();
+                let kubeconfig = cli.kubeconfig.clone();
+                let leader_elect = cli.leader_elect;
+                let ticker = std::thread::spawn(move || {
+                    while !stop_tick.load(std::sync::atomic::Ordering::Relaxed) {
+                        std::thread::sleep(interval);
+                        if stop_tick.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                        if let Ok(client) = k8s_api::Client::from_kubeconfig_file(&kubeconfig) {
+                            if leader_elect {
+                                let holder = std::env::var("HOSTNAME")
+                                    .unwrap_or_else(|_| "kube-scheduler".into());
+                                match k8s_api::acquire_or_renew_lease(
+                                    &client,
+                                    "kube-system",
+                                    "kube-scheduler",
+                                    &holder,
+                                    15,
+                                ) {
+                                    Ok(true) => {}
+                                    Ok(false) => continue,
+                                    Err(_) => continue,
+                                }
+                            }
+                            if let Ok(message) = k8s_api::sync_scheduler(&client) {
+                                if message != "scheduler bound 0 pods" {
+                                    println!("{message}");
+                                }
+                            }
+                        }
+                    }
+                });
+                let follow_err = client.follow(WATCHES, |client| {
                     if cli.leader_elect {
                         let holder = std::env::var("HOSTNAME").unwrap_or_else(|_| "kube-scheduler".into());
                         if !k8s_api::acquire_or_renew_lease(client, "kube-system", "kube-scheduler", &holder, 15)? {
@@ -53,7 +90,10 @@ fn main() {
                         println!("{message}");
                     }
                     Ok(())
-                }) {
+                });
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                let _ = ticker.join();
+                if let Err(err) = follow_err {
                     eprintln!("kube-scheduler: {err}");
                 }
             }
