@@ -35,11 +35,25 @@ Description=Kubernetes API Server (pertisk-k8s-rusts)
 After=network-online.target
 Wants=network-online.target
 [Service]
-ExecStart=/usr/local/bin/kube-apiserver --root-dir /etc/kubernetes --bind [::]:6443 --allow-tcp
+ExecStart=/usr/local/bin/kube-apiserver --root-dir /etc/kubernetes --bind [::]:6443
 Restart=always
 RestartSec=2
 StandardOutput=append:/var/log/k8s-rust/kube-apiserver.log
 StandardError=append:/var/log/k8s-rust/kube-apiserver.log
+[Install]
+WantedBy=multi-user.target
+EOF
+    sudo tee /etc/systemd/system/kube-api-gateway.service >/dev/null <<'EOF'
+[Unit]
+Description=Kubernetes API TCP gateway (HTTP/2 to HTTP/3)
+After=kube-apiserver.service
+Wants=kube-apiserver.service
+[Service]
+ExecStart=/usr/local/bin/kube-api-gateway --root-dir /etc/kubernetes --listen [::]:6443 --upstream 127.0.0.1:6443 --kubeconfig /etc/kubernetes/admin.conf
+Restart=always
+RestartSec=2
+StandardOutput=append:/var/log/k8s-rust/kube-api-gateway.log
+StandardError=append:/var/log/k8s-rust/kube-api-gateway.log
 [Install]
 WantedBy=multi-user.target
 EOF
@@ -101,7 +115,7 @@ reset_node() {
   local ip=$1
   echo "--- reset $ip ---"
   ssh_n "$ip" "set -e
-    sudo systemctl stop kubelet kube-apiserver kube-controller-manager kube-scheduler 2>/dev/null || true
+    sudo systemctl stop kubelet kube-api-gateway kube-apiserver kube-controller-manager kube-scheduler 2>/dev/null || true
     sudo /usr/local/bin/kubeadm reset --root-dir /etc/kubernetes 2>&1 | tail -n 8 || true
     sudo rm -rf /etc/kubernetes/pki /etc/kubernetes/manifests /etc/kubernetes/*.conf \
       /etc/kubernetes/addons /etc/kubernetes/etcd-data /etc/kubernetes/bootstrap-token \
@@ -127,7 +141,7 @@ ssh_n 10.1.1.39 "sudo /usr/local/bin/kubeadm init \
   --certificate-key '$CERT_KEY' \
   --skip-phases wait-control-plane,upload-config,upload-certs,mark-control-plane,addon 2>&1 | tee /tmp/kubeadm-init1.log | tail -n 30"
 
-ssh_n 10.1.1.39 'sudo systemctl enable --now kube-apiserver; sleep 5; systemctl is-active kube-apiserver; curl -sk --max-time 5 https://127.0.0.1:6443/healthz; echo'
+ssh_n 10.1.1.39 'sudo systemctl enable --now kube-apiserver kube-api-gateway; sleep 5; systemctl is-active kube-apiserver kube-api-gateway; curl -sk --max-time 5 https://127.0.0.1:6443/healthz; echo'
 
 echo "== kubeadm init (upload) =="
 ssh_n 10.1.1.39 "sudo /usr/local/bin/kubeadm init \
@@ -167,10 +181,10 @@ for i in 1 2; do
     --token $TOKEN \
     --discovery-token-ca-cert-hash $HASH \
     --certificate-key $CERT_KEY 2>&1 | tee /tmp/join-cp.log | tail -n 35"
-  ssh_n "$ip" 'sudo systemctl enable --now kube-apiserver kube-controller-manager kube-scheduler kubelet
+  ssh_n "$ip" 'sudo systemctl enable --now kube-apiserver kube-api-gateway kube-controller-manager kube-scheduler kubelet
     sleep 3
     systemctl is-active kubelet || true
-    if [ -f /etc/kubernetes/pki/apiserver.crt ]; then systemctl is-active kube-apiserver; else echo no_apiserver_crt; fi'
+    if [ -f /etc/kubernetes/pki/apiserver.crt ]; then systemctl is-active kube-apiserver kube-api-gateway; else echo no_apiserver_crt; fi'
 done
 
 echo "== join workers =="

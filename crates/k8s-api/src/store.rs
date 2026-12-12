@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 
 use serde_json::{json, Value};
 use tokio::sync::mpsc::{Receiver, Sender, channel};
@@ -86,7 +86,7 @@ const RESOURCES: &[Resource] = &[
 #[derive(Clone)]
 pub(crate) struct Change {
     pub action: &'static str,
-    pub object: Value,
+    pub object: std::sync::Arc<Value>,
 }
 
 impl Change {
@@ -106,7 +106,7 @@ impl Change {
     pub(crate) fn line(&self) -> Vec<u8> {
         let mut line = serde_json::to_vec(&json!({
             "type": self.action,
-            "object": self.object
+            "object": &*self.object
         }))
         .unwrap_or_default();
         line.push(b'\n');
@@ -117,7 +117,9 @@ impl Change {
 pub struct Store {
     etcd: EtcdClient,
     server: Option<EtcdServer>,
-    gate: Mutex<()>,
+    /// Serializes mutations; concurrent GETs share a read lock so UI/list
+    /// fan-out does not queue behind a single global Mutex.
+    gate: RwLock<()>,
     watchers: Mutex<Vec<(String, String, Sender<Change>)>>,
     endpoint: std::net::SocketAddr,
 }
@@ -137,7 +139,7 @@ impl Store {
         let store = Self {
             etcd,
             server: Some(server),
-            gate: Mutex::new(()),
+            gate: RwLock::new(()),
             watchers: Mutex::new(Vec::new()),
             endpoint,
         };
@@ -191,7 +193,7 @@ impl Store {
         let store = Self {
             etcd,
             server: None,
-            gate: Mutex::new(()),
+            gate: RwLock::new(()),
             watchers: Mutex::new(Vec::new()),
             endpoint: addr,
         };
@@ -205,7 +207,7 @@ impl Store {
         let store = Self {
             etcd,
             server: Some(server),
-            gate: Mutex::new(()),
+            gate: RwLock::new(()),
             watchers: Mutex::new(Vec::new()),
             endpoint,
         };
@@ -217,8 +219,12 @@ impl Store {
         self.server.as_ref().map(EtcdServer::addr).unwrap_or(self.endpoint)
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.gate.lock().unwrap_or_else(|err| err.into_inner())
+    fn read_lock(&self) -> std::sync::RwLockReadGuard<'_, ()> {
+        self.gate.read().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn write_lock(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
+        self.gate.write().unwrap_or_else(|err| err.into_inner())
     }
 }
 
@@ -238,7 +244,17 @@ enum Target {
 
 impl Store {
     pub fn handle(&self, method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
-        let _gate = self.lock();
+        // Shared read lock for GETs so UI list fan-out does not serialize.
+        if matches!(method, "GET" | "HEAD") {
+            let _gate = self.read_lock();
+            self.handle_locked(method, path, body)
+        } else {
+            let _gate = self.write_lock();
+            self.handle_locked(method, path, body)
+        }
+    }
+
+    fn handle_locked(&self, method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
         let path = path.split('?').next().unwrap_or(path);
         let Some(target) = route(path) else {
             return status(404, format!("unknown path {path}"));
@@ -892,7 +908,7 @@ impl Store {
             Some(_) => return Err(status(400, "watch requires a collection".into())),
             None => return Err(status(404, format!("unknown path {path}"))),
         };
-        let _gate = self.lock();
+        let _gate = self.read_lock();
         let events = self.subscribe(resource.kind, &namespace);
         let list = self.list(resource, &namespace).map_err(etcd_status)?;
         let list_rv = list["metadata"]["resourceVersion"]
@@ -911,31 +927,49 @@ impl Store {
 
     fn subscribe(&self, kind: &str, namespace: &str) -> Receiver<Change> {
         let (tx, rx) = channel(256);
-        self.watchers
-            .lock()
-            .expect("watchers")
-            .push((kind.to_string(), namespace.to_string(), tx));
+        let mut watchers = self.watchers.lock().expect("watchers");
+        watchers.push((kind.to_string(), namespace.to_string(), tx));
+        let n = watchers.len();
+        if n == 1 || n % 25 == 0 || n > 100 {
+            eprintln!("[watch] watchers={n} (subscribed {kind} ns={namespace})");
+        }
         rx
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn watcher_count(&self) -> usize {
+        self.watchers.lock().expect("watchers").len()
     }
 
     fn publish(&self, action: &'static str, object: &Value) {
         let obj_kind = object["kind"].as_str().unwrap_or("");
         let obj_ns = object["metadata"]["namespace"].as_str().unwrap_or("");
+        // Arc so fan-out clones are cheap; slow watchers are dropped (not retained on Full).
         let change = Change {
             action,
-            object: object.clone(),
+            object: std::sync::Arc::new(object.clone()),
         };
         let mut watchers = self.watchers.lock().expect("watchers");
+        let before = watchers.len();
         watchers.retain(|(kind, ns, tx)| {
             if kind != obj_kind || (!ns.is_empty() && ns != obj_ns) {
                 return !tx.is_closed();
             }
             match tx.try_send(change.clone()) {
                 Ok(()) => true,
-                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => true,
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    eprintln!(
+                        "[watch] dropping slow watcher kind={kind} ns={ns} action={action}"
+                    );
+                    false
+                }
                 Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
             }
         });
+        let after = watchers.len();
+        if before > after && (after == 0 || after % 25 == 0) {
+            eprintln!("[watch] watchers={after} (dropped {})", before - after);
+        }
     }
 }
 

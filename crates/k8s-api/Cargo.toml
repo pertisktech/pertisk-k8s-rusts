@@ -37,6 +37,10 @@ name = "kube-apiserver"
 path = "src/bin/kube-apiserver.rs"
 
 [[bin]]
+name = "kube-api-gateway"
+path = "src/bin/kube-api-gateway.rs"
+
+[[bin]]
 name = "kubelet"
 path = "src/bin/kubelet.rs"
 

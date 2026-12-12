@@ -854,7 +854,7 @@ async fn serve_h2_connection(
                                         let obj = if partial_meta {
                                             to_partial_object_metadata(&change.object)
                                         } else {
-                                            change.object.clone()
+                                            (*change.object).clone()
                                         };
                                         if send.send_data(Bytes::from(watch_line(change.action, &obj)), false).is_err() {
                                             break;
@@ -1014,7 +1014,7 @@ async fn serve_h1_connection(
                                 let obj = if partial_meta {
                                     to_partial_object_metadata(&change.object)
                                 } else {
-                                    change.object.clone()
+                                    (*change.object).clone()
                                 };
                                 let line = watch_line(change.action, &obj);
                                 let chunk = format!("{:x}\r\n", line.len());
@@ -1394,7 +1394,7 @@ where
         };
         let line = crate::store::Change {
             action: "ADDED",
-            object,
+            object: std::sync::Arc::new(object),
         }
         .line();
         if stream.send_data(Bytes::from(line)).await.is_err() {
@@ -1405,13 +1405,13 @@ where
     {
         let bookmark = crate::store::Change {
             action: "BOOKMARK",
-            object: watch_bookmark_object(
+            object: std::sync::Arc::new(watch_bookmark_object(
                 sample.as_ref(),
                 max_rv,
                 partial_meta,
                 kind,
                 api_version,
-            ),
+            )),
         }
         .line();
         if stream.send_data(Bytes::from(bookmark)).await.is_err() {
@@ -1439,7 +1439,7 @@ where
                 let line = if partial_meta {
                     crate::store::Change {
                         action: event.action,
-                        object: to_partial_object_metadata(&event.object),
+                        object: std::sync::Arc::new(to_partial_object_metadata(&event.object)),
                     }
                     .line()
                 } else {

@@ -11,6 +11,7 @@ mod cri;
 mod etcd;
 mod exec;
 mod forward;
+mod gateway;
 mod images;
 mod kubeconfig;
 mod kubelet_sync;
@@ -39,6 +40,7 @@ pub use kubectl::{
     expose_resource, get, get_with_output, health, label_or_annotate, patch_resource,
     rollout_restart, rollout_status, run_pod, scale, top, watch_get,
 };
+pub use gateway::{run as run_gateway, GatewayConfig};
 pub use server::{
     config_from_root, kubelet_server_config, spawn_background, spawn_background_with_tcp, ExecRole,
     ServerConfig, ServerHandle,

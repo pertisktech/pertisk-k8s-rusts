@@ -280,6 +280,93 @@ impl Client {
         http_round_trip(self.addr, &self.server_name, tls, method, path, body, headers).await
     }
 
+    /// Unary proxy used by `kube-api-gateway`: mTLS as the gateway identity,
+    /// optional inbound `Authorization` forwarded so SA tokens stay authoritative.
+    pub(crate) async fn exchange_with_auth(
+        &self,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        authorization: Option<&str>,
+        content_type: Option<&str>,
+        accept: Option<&str>,
+    ) -> Result<(u16, String, Vec<u8>), ApiError> {
+        let mut headers: Vec<(&str, &str)> = Vec::new();
+        if let Some(auth) = authorization {
+            headers.push(("authorization", auth));
+        }
+        if let Some(ct) = content_type {
+            headers.push(("content-type", ct));
+        }
+        if let Some(a) = accept {
+            headers.push(("accept", a));
+        }
+        let (status, payload) = self.exchange(method, path, body, &headers).await?;
+        let ct = if payload.first() == Some(&b'{') || payload.first() == Some(&b'[') {
+            "application/json"
+        } else {
+            "application/octet-stream"
+        };
+        Ok((status, ct.to_string(), payload))
+    }
+
+    /// Open a long-lived HTTP/3 watch and stream raw response chunks.
+    pub(crate) async fn open_watch_stream(
+        &self,
+        path: &str,
+        authorization: Option<&str>,
+        accept: Option<&str>,
+    ) -> Result<WatchProxyStream, ApiError> {
+        install_crypto();
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in load_certs(&self.ca_pem)? {
+            roots.add(cert).map_err(ApiError::message)?;
+        }
+        let mut tls = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(load_certs(&self.cert_pem)?, load_key(&self.key_pem)?)
+            .map_err(ApiError::message)?;
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse().expect("unspecified"))
+            .map_err(|err| ApiError::Unreachable(err.to_string()))?;
+        let crypto = QuicClientConfig::try_from(tls).map_err(ApiError::message)?;
+        endpoint.set_default_client_config(quic_client_config(crypto));
+        let connection = endpoint
+            .connect(self.addr, &self.server_name)
+            .map_err(|err| ApiError::Unreachable(err.to_string()))?
+            .await
+            .map_err(|err| ApiError::Unreachable(err.to_string()))?;
+        let (mut driver, mut send_request) = h3::client::new(h3_quinn::Connection::new(connection))
+            .await
+            .map_err(ApiError::message)?;
+        let drive_task = tokio::spawn(async move {
+            let _ = futures::future::poll_fn(|cx| driver.poll_close(cx)).await;
+        });
+        let mut builder = http::Request::builder()
+            .method("GET")
+            .uri(format!("https://{}{}", self.server_name, path));
+        if let Some(auth) = authorization {
+            builder = builder.header("authorization", auth);
+        }
+        if let Some(a) = accept {
+            builder = builder.header("accept", a);
+        }
+        let request = builder.body(()).map_err(ApiError::message)?;
+        let mut stream = send_request
+            .send_request(request)
+            .await
+            .map_err(ApiError::message)?;
+        stream.finish().await.map_err(ApiError::message)?;
+        let response = stream.recv_response().await.map_err(ApiError::message)?;
+        let status = response.status().as_u16();
+        Ok(WatchProxyStream {
+            status,
+            stream,
+            _endpoint: endpoint,
+            _drive: drive_task,
+        })
+    }
+
     /// Read `kube-public/cluster-info` without trusting the server certificate yet.
     /// The caller checks the CA public-key hash before using the result.
     pub fn discover_cluster_ca(addr: SocketAddr) -> Result<String, ApiError> {
@@ -856,6 +943,38 @@ pub(crate) enum WatchNote {
     Ready,
     Event(serde_json::Value),
     Failed(String),
+}
+
+/// Live HTTP/3 watch body for the TCP gateway to relay.
+pub(crate) struct WatchProxyStream {
+    pub status: u16,
+    stream: h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    _endpoint: quinn::Endpoint,
+    _drive: tokio::task::JoinHandle<()>,
+}
+
+impl WatchProxyStream {
+    pub async fn next_chunk(&mut self) -> Result<Option<Bytes>, ApiError> {
+        use bytes::Buf;
+        match self.stream.recv_data().await.map_err(ApiError::message)? {
+            Some(mut chunk) => {
+                let bytes = chunk.copy_to_bytes(chunk.remaining());
+                Ok(Some(bytes))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub async fn drain_remaining(&mut self) -> Result<Vec<u8>, ApiError> {
+        let mut payload = Vec::new();
+        while let Some(chunk) = self.next_chunk().await? {
+            payload.extend_from_slice(&chunk);
+            if payload.len() > 8 * 1024 * 1024 {
+                break;
+            }
+        }
+        Ok(payload)
+    }
 }
 
 fn watch_query(path: &str) -> String {

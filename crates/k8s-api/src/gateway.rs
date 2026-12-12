@@ -1,0 +1,470 @@
+//! TCP HTTPS (HTTP/2 + HTTP/1.1) front that re-speaks the API over native HTTP/3.
+//!
+//! Go clients (Cilium, Helm, metrics-server) cannot speak QUIC. This process
+//! terminates their TCP TLS and proxies each request — including long-lived
+//! watches — through [`crate::Client`] to a local HTTP/3 apiserver.
+
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::watch;
+
+use crate::client::{install_crypto, load_certs, load_key, Client};
+use crate::ApiError;
+
+pub struct GatewayConfig {
+    pub listen: SocketAddr,
+    pub upstream: SocketAddr,
+    pub kubeconfig: std::path::PathBuf,
+    pub root_dir: std::path::PathBuf,
+}
+
+pub fn run(config: GatewayConfig) -> Result<(), ApiError> {
+    install_crypto();
+    let mut upstream = Client::from_kubeconfig_file(&config.kubeconfig)?;
+    upstream.addr = config.upstream;
+
+    let cert_pem = read_root(&config.root_dir, "pki/apiserver.crt")?;
+    let key_pem = read_root(&config.root_dir, "pki/apiserver.key")?;
+    let ca_pem = read_root(&config.root_dir, "pki/ca.crt")?;
+    let tls = gateway_tls(&cert_pem, &key_pem, &ca_pem)?;
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(ApiError::message)?;
+    runtime.block_on(async move {
+        let listener = tokio::net::TcpListener::bind(config.listen)
+            .await
+            .map_err(|err| ApiError::message(format!("gateway bind {}: {err}", config.listen)))?;
+        eprintln!(
+            "kube-api-gateway listening on {} (TCP HTTP/2+1.1) → HTTP/3 {}",
+            config.listen, config.upstream
+        );
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let upstream = Arc::new(upstream);
+        let accept = accept_loop(listener, acceptor, upstream, shutdown_rx);
+        tokio::select! {
+            _ = accept => {}
+            _ = tokio::signal::ctrl_c() => {
+                let _ = shutdown_tx.send(true);
+            }
+        }
+        Ok(())
+    })
+}
+
+fn read_root(root: &Path, relative: &str) -> Result<String, ApiError> {
+    let path = root.join(relative);
+    std::fs::read_to_string(&path)
+        .map_err(|err| ApiError::message(format!("read {}: {err}", path.display())))
+}
+
+fn gateway_tls(
+    cert_pem: &str,
+    key_pem: &str,
+    ca_pem: &str,
+) -> Result<rustls::ServerConfig, ApiError> {
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in load_certs(ca_pem)? {
+        roots.add(cert).map_err(ApiError::message)?;
+    }
+    let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+        .allow_unauthenticated()
+        .build()
+        .map_err(ApiError::message)?;
+    let mut tls = rustls::ServerConfig::builder()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(load_certs(cert_pem)?, load_key(key_pem)?)
+        .map_err(ApiError::message)?;
+    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(tls)
+}
+
+async fn accept_loop(
+    listener: tokio::net::TcpListener,
+    acceptor: tokio_rustls::TlsAcceptor,
+    upstream: Arc<Client>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                let Ok((stream, peer)) = accepted else { continue };
+                let acceptor = acceptor.clone();
+                let upstream = upstream.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(stream).await else { return };
+                    let is_h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
+                    if is_h2 {
+                        let _ = serve_h2(upstream, tls, peer).await;
+                    } else {
+                        let _ = serve_h1(upstream, tls, peer).await;
+                    }
+                });
+            }
+        }
+    }
+}
+
+async fn serve_h2(
+    upstream: Arc<Client>,
+    tls: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+    peer: SocketAddr,
+) -> Result<(), ApiError> {
+    let mut conn = h2::server::handshake(tls)
+        .await
+        .map_err(ApiError::message)?;
+    while let Some(next) = conn.accept().await {
+        let Ok((request, mut respond)) = next else { break };
+        let upstream = upstream.clone();
+        tokio::spawn(async move {
+            let method = request.method().as_str().to_string();
+            let path = request.uri().path().to_string();
+            let query = request.uri().query().unwrap_or("").to_string();
+            let authorization = request
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let content_type = request
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let accept = request
+                .headers()
+                .get("accept")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let target = if query.is_empty() {
+                path.clone()
+            } else {
+                format!("{path}?{query}")
+            };
+            if is_streaming_upgrade(&path, &query) {
+                let body = b"gateway does not proxy exec/attach/port-forward; use HTTP/3 clients\n";
+                let Ok(resp) = http::Response::builder()
+                    .status(501)
+                    .header("content-type", "text/plain")
+                    .body(())
+                else {
+                    return;
+                };
+                if let Ok(mut send) = respond.send_response(resp, false) {
+                    let _ = send.send_data(Bytes::from_static(body), true);
+                }
+                return;
+            }
+            let mut body_stream = request.into_body();
+            let mut body = Vec::new();
+            while let Some(Ok(chunk)) = body_stream.data().await {
+                if body.len() + chunk.len() <= 4 * 1024 * 1024 {
+                    body.extend_from_slice(&chunk);
+                }
+                let _ = body_stream.flow_control().release_capacity(chunk.len());
+            }
+            eprintln!("[gateway H2] {method} {target} from={peer}");
+            if watch_requested(&query) {
+                if let Err(err) = proxy_watch_h2(
+                    &upstream,
+                    &method,
+                    &target,
+                    authorization.as_deref(),
+                    accept.as_deref(),
+                    &mut respond,
+                )
+                .await
+                {
+                    eprintln!("[gateway H2] watch {target}: {err}");
+                }
+                return;
+            }
+            match upstream
+                .exchange_with_auth(
+                    &method,
+                    &target,
+                    &body,
+                    authorization.as_deref(),
+                    content_type.as_deref(),
+                    accept.as_deref(),
+                )
+                .await
+            {
+                Ok((status, resp_ct, payload)) => {
+                    let Ok(resp) = http::Response::builder()
+                        .status(status)
+                        .header("content-type", resp_ct)
+                        .body(())
+                    else {
+                        return;
+                    };
+                    if let Ok(mut send) = respond.send_response(resp, payload.is_empty()) {
+                        if !payload.is_empty() {
+                            let _ = send.send_data(Bytes::from(payload), true);
+                        }
+                    }
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    let Ok(resp) = http::Response::builder()
+                        .status(502)
+                        .header("content-type", "text/plain")
+                        .body(())
+                    else {
+                        return;
+                    };
+                    if let Ok(mut send) = respond.send_response(resp, false) {
+                        let _ = send.send_data(Bytes::from(msg), true);
+                    }
+                }
+            }
+        });
+    }
+    Ok(())
+}
+
+async fn proxy_watch_h2(
+    upstream: &Client,
+    method: &str,
+    target: &str,
+    authorization: Option<&str>,
+    accept: Option<&str>,
+    respond: &mut h2::server::SendResponse<Bytes>,
+) -> Result<(), ApiError> {
+    if method != "GET" {
+        let Ok(resp) = http::Response::builder().status(405).body(()) else {
+            return Ok(());
+        };
+        let _ = respond.send_response(resp, true);
+        return Ok(());
+    }
+    let mut stream = upstream
+        .open_watch_stream(target, authorization, accept)
+        .await?;
+    let Ok(resp) = http::Response::builder()
+        .status(stream.status)
+        .header("content-type", "application/json")
+        .body(())
+    else {
+        return Ok(());
+    };
+    let Ok(mut send) = respond.send_response(resp, false) else {
+        return Ok(());
+    };
+    if stream.status >= 400 {
+        let body = stream.drain_remaining().await.unwrap_or_default();
+        let _ = send.send_data(Bytes::from(body), true);
+        return Ok(());
+    }
+    loop {
+        match stream.next_chunk().await {
+            Ok(Some(chunk)) => {
+                if send.send_data(chunk, false).is_err() {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(err) => {
+                eprintln!("[gateway H2] watch stream: {err}");
+                break;
+            }
+        }
+    }
+    let _ = send.send_data(Bytes::new(), true);
+    Ok(())
+}
+
+async fn serve_h1(
+    upstream: Arc<Client>,
+    mut tls: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+    peer: SocketAddr,
+) -> Result<(), ApiError> {
+    let mut reader = BufReader::new(&mut tls);
+    let mut request_line = String::new();
+    if reader
+        .read_line(&mut request_line)
+        .await
+        .map_err(ApiError::message)?
+        == 0
+    {
+        return Ok(());
+    }
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET").to_string();
+    let raw_target = parts.next().unwrap_or("/").to_string();
+    let mut content_length = 0usize;
+    let mut authorization = None;
+    let mut content_type = None;
+    let mut accept = None;
+    loop {
+        let mut line = String::new();
+        if reader
+            .read_line(&mut line)
+            .await
+            .map_err(ApiError::message)?
+            == 0
+        {
+            break;
+        }
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let k = k.trim();
+            let v = v.trim();
+            if k.eq_ignore_ascii_case("content-length") {
+                content_length = v.parse().unwrap_or(0);
+            } else if k.eq_ignore_ascii_case("authorization") {
+                authorization = Some(v.to_string());
+            } else if k.eq_ignore_ascii_case("content-type") {
+                content_type = Some(v.to_string());
+            } else if k.eq_ignore_ascii_case("accept") {
+                accept = Some(v.to_string());
+            }
+        }
+    }
+    let (path, query) = match raw_target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (raw_target.clone(), String::new()),
+    };
+    if is_streaming_upgrade(&path, &query) {
+        let body = b"gateway does not proxy exec/attach/port-forward; use HTTP/3 clients\n";
+        let header = format!(
+            "HTTP/1.1 501 Not Implemented\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        );
+        tls.write_all(header.as_bytes())
+            .await
+            .map_err(ApiError::message)?;
+        tls.write_all(body).await.map_err(ApiError::message)?;
+        return Ok(());
+    }
+    let mut body = vec![0u8; content_length.min(4 * 1024 * 1024)];
+    if !body.is_empty() {
+        reader
+            .read_exact(&mut body)
+            .await
+            .map_err(ApiError::message)?;
+    }
+    let target = if query.is_empty() {
+        path.clone()
+    } else {
+        format!("{path}?{query}")
+    };
+    eprintln!("[gateway H1] {method} {target} from={peer}");
+    if watch_requested(&query) {
+        // HTTP/1.1 chunked watch: stream until upstream ends.
+        match upstream
+            .open_watch_stream(&target, authorization.as_deref(), accept.as_deref())
+            .await
+        {
+            Ok(mut stream) if stream.status < 400 => {
+                let header = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n";
+                tls.write_all(header.as_bytes())
+                    .await
+                    .map_err(ApiError::message)?;
+                loop {
+                    match stream.next_chunk().await {
+                        Ok(Some(chunk)) if !chunk.is_empty() => {
+                            let head = format!("{:x}\r\n", chunk.len());
+                            tls.write_all(head.as_bytes())
+                                .await
+                                .map_err(ApiError::message)?;
+                            tls.write_all(&chunk).await.map_err(ApiError::message)?;
+                            tls.write_all(b"\r\n").await.map_err(ApiError::message)?;
+                        }
+                        Ok(Some(_)) => continue,
+                        Ok(None) => break,
+                        Err(_) => break,
+                    }
+                }
+                tls.write_all(b"0\r\n\r\n")
+                    .await
+                    .map_err(ApiError::message)?;
+            }
+            Ok(mut stream) => {
+                let payload = stream.drain_remaining().await.unwrap_or_default();
+                write_h1_response(&mut tls, stream.status, "application/json", &payload).await?;
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                write_h1_response(&mut tls, 502, "text/plain", msg.as_bytes()).await?;
+            }
+        }
+        return Ok(());
+    }
+    match upstream
+        .exchange_with_auth(
+            &method,
+            &target,
+            &body,
+            authorization.as_deref(),
+            content_type.as_deref(),
+            accept.as_deref(),
+        )
+        .await
+    {
+        Ok((status, ct, payload)) => write_h1_response(&mut tls, status, &ct, &payload).await?,
+        Err(err) => {
+            let msg = err.to_string();
+            write_h1_response(&mut tls, 502, "text/plain", msg.as_bytes()).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn write_h1_response(
+    tls: &mut tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+) -> Result<(), ApiError> {
+    let reason = match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        502 => "Bad Gateway",
+        _ => "Error",
+    };
+    let header = format!(
+        "HTTP/1.1 {status} {reason}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    );
+    tls.write_all(header.as_bytes())
+        .await
+        .map_err(ApiError::message)?;
+    if !body.is_empty() {
+        tls.write_all(body).await.map_err(ApiError::message)?;
+    }
+    Ok(())
+}
+
+fn watch_requested(query: &str) -> bool {
+    query.split('&').any(|pair| {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        key == "watch" && matches!(value, "1" | "true" | "True" | "TRUE" | "")
+    })
+}
+
+fn is_streaming_upgrade(path: &str, query: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with("/exec")
+        || lower.ends_with("/attach")
+        || lower.ends_with("/portforward")
+        || query.contains("stream=")
+}

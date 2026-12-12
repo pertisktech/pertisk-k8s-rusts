@@ -24,9 +24,9 @@ ssh_n "$PRIMARY" 'set -e
   cd ~/pertisk-k8s-rusts && source ~/.cargo/env
   cargo build --release -p kubeadm --bin kubeadm 2>&1 | tail -n 5
   cargo build --release -p k8s-api \
-    --bin kube-apiserver --bin kubelet --bin kube-controller-manager \
+    --bin kube-apiserver --bin kube-api-gateway --bin kubelet --bin kube-controller-manager \
     --bin kube-scheduler --bin kubectl 2>&1 | tail -n 8
-  for b in kubeadm kube-apiserver kubelet kube-controller-manager kube-scheduler kubectl; do
+  for b in kubeadm kube-apiserver kube-api-gateway kubelet kube-controller-manager kube-scheduler kubectl; do
     sudo install -m 0755 target/release/$b /usr/local/bin/$b
     sudo restorecon /usr/local/bin/$b 2>/dev/null || true
   done
@@ -36,14 +36,14 @@ ssh_n "$PRIMARY" 'set -e
 
 echo "== distribute binaries =="
 tmpdir=$(mktemp -d)
-for b in kubeadm kube-apiserver kubelet kube-controller-manager kube-scheduler kubectl; do
+for b in kubeadm kube-apiserver kube-api-gateway kubelet kube-controller-manager kube-scheduler kubectl; do
   "${SCP[@]}" "almalinux@${PRIMARY}:/usr/local/bin/$b" "$tmpdir/$b"
 done
 for ip in "${NODES_CP[@]:1}" "${NODES_W[@]}"; do
-  for b in kubeadm kube-apiserver kubelet kube-controller-manager kube-scheduler kubectl; do
+  for b in kubeadm kube-apiserver kube-api-gateway kubelet kube-controller-manager kube-scheduler kubectl; do
     "${SCP[@]}" "$tmpdir/$b" "almalinux@$ip:/tmp/$b.new"
   done
-  ssh_n "$ip" 'for b in kubeadm kube-apiserver kubelet kube-controller-manager kube-scheduler kubectl; do
+  ssh_n "$ip" 'for b in kubeadm kube-apiserver kube-api-gateway kubelet kube-controller-manager kube-scheduler kubectl; do
     sudo install -m 0755 /tmp/$b.new /usr/local/bin/$b
     sudo restorecon /usr/local/bin/$b 2>/dev/null || true
     rm -f /tmp/$b.new
@@ -79,11 +79,33 @@ Wants=network-online.target
 ExecStart=/usr/local/bin/kube-apiserver --root-dir /etc/kubernetes --bind [::]:6443 --allow-tcp
 Restart=always
 RestartSec=2
+CPUQuota=200%
+MemoryMax=3G
+MemoryHigh=2500M
 StandardOutput=append:/var/log/k8s-rust/kube-apiserver.log
 StandardError=append:/var/log/k8s-rust/kube-apiserver.log
 [Install]
 WantedBy=multi-user.target
 EOF
+    # kube-api-gateway (H2→H3) is installed but left disabled: watch fan-out
+    # pegged primary CPU/RAM. Re-enable only after connection pooling lands.
+    sudo tee /etc/systemd/system/kube-api-gateway.service >/dev/null <<EOF
+[Unit]
+Description=Kubernetes API TCP gateway (HTTP/2 to HTTP/3) — DISABLED by default
+After=kube-apiserver.service
+Wants=kube-apiserver.service
+[Service]
+ExecStart=/usr/local/bin/kube-api-gateway --root-dir /etc/kubernetes --listen [::]:6443 --upstream 127.0.0.1:6443 --kubeconfig /etc/kubernetes/admin.conf
+Restart=always
+RestartSec=2
+CPUQuota=100%
+MemoryMax=1G
+StandardOutput=append:/var/log/k8s-rust/kube-api-gateway.log
+StandardError=append:/var/log/k8s-rust/kube-api-gateway.log
+[Install]
+WantedBy=multi-user.target
+EOF
+    sudo systemctl disable kube-api-gateway 2>/dev/null || true
     sudo tee /etc/systemd/system/kube-controller-manager.service >/dev/null <<EOF
 [Unit]
 Description=Kubernetes Controller Manager (pertisk-k8s-rusts)
@@ -142,7 +164,7 @@ reset_node() {
   local ip=$1
   echo "--- reset $ip ---"
   ssh_n "$ip" 'set -e
-    sudo systemctl stop kubelet kube-apiserver kube-controller-manager kube-scheduler 2>/dev/null || true
+    sudo systemctl stop kubelet kube-api-gateway kube-apiserver kube-controller-manager kube-scheduler 2>/dev/null || true
     sudo /usr/local/bin/kubeadm reset --root-dir /etc/kubernetes 2>&1 | tail -n 5 || true
     sudo rm -rf /etc/kubernetes/pki /etc/kubernetes/manifests /etc/kubernetes/*.conf \
       /etc/kubernetes/addons /etc/kubernetes/etcd-data /etc/kubernetes/bootstrap-token \
@@ -176,7 +198,7 @@ ssh_n "$PRIMARY" "sudo /usr/local/bin/kubeadm init \
   --certificate-key '$CERT_KEY' \
   --skip-phases wait-control-plane,upload-config,upload-certs,mark-control-plane,addon 2>&1 | tee /tmp/kubeadm-init1.log | tail -n 25"
 
-ssh_n "$PRIMARY" 'sudo systemctl enable --now kube-apiserver; sleep 5; systemctl is-active kube-apiserver; curl -sk --max-time 5 https://127.0.0.1:6443/healthz; echo'
+ssh_n "$PRIMARY" 'sudo systemctl enable --now kube-apiserver; sudo systemctl disable --now kube-api-gateway 2>/dev/null || true; sleep 5; systemctl is-active kube-apiserver; curl -sk --max-time 5 https://127.0.0.1:6443/healthz; echo'
 
 echo "== kubeadm init (upload) =="
 ssh_n "$PRIMARY" "sudo /usr/local/bin/kubeadm init \
@@ -224,6 +246,7 @@ for i in 1 2; do
     --certificate-key $CERT_KEY \
     --skip-phases kubelet-wait-bootstrap 2>&1 | tee /tmp/join-cp.log | tail -n 40"
   ssh_n "$ip" 'sudo systemctl enable --now kube-apiserver kube-controller-manager kube-scheduler kubelet
+    sudo systemctl disable --now kube-api-gateway 2>/dev/null || true
     sleep 4
     systemctl is-active kubelet kube-apiserver kube-controller-manager kube-scheduler || true
     # ensure control-plane role if join marked it
