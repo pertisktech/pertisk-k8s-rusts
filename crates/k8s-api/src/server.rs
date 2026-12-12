@@ -8,7 +8,7 @@ use bytes::Bytes;
 use h3::server::RequestResolver;
 use h3_quinn::quinn::{self, crypto::rustls::QuicServerConfig};
 use rustls::pki_types::CertificateDer;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 
 use crate::client::{install_crypto, load_certs, load_key};
 use crate::exec::{self, PROTOCOL_HEADER};
@@ -191,6 +191,17 @@ pub fn spawn_background_with_tcp(
                         tokio::select! {
                             _ = tick.tick() => {
                                 reap_service.store.reap_closed_watchers();
+                                // glibc often keeps freed arenas; ask it to return pages
+                                // after watch/list churn (seen multi-GB RSS with ~6MB store).
+                                #[cfg(target_os = "linux")]
+                                {
+                                    extern "C" {
+                                        fn malloc_trim(pad: usize) -> i32;
+                                    }
+                                    unsafe {
+                                        let _ = malloc_trim(0);
+                                    }
+                                }
                             }
                             changed = reap_shutdown.changed() => {
                                 if changed.is_err() || *reap_shutdown.borrow() {
@@ -243,8 +254,15 @@ fn bind(config: ServerConfig) -> impl std::future::Future<Output = Result<quinn:
             QuicServerConfig::try_from(tls).map_err(ApiError::message)?,
         ));
         let mut transport = quinn::TransportConfig::default();
-        transport.keep_alive_interval(Some(std::time::Duration::from_secs(10)));
-        transport.max_idle_timeout(None);
+        // Keep-alive must be well below idle timeout so live watches stay up, but
+        // idle timeout must be finite — None let dead QUIC sessions (and their
+        // stream/task state) accumulate without bound under Cilium reconnects.
+        transport.keep_alive_interval(Some(std::time::Duration::from_secs(20)));
+        transport.max_idle_timeout(Some(
+            std::time::Duration::from_secs(90)
+                .try_into()
+                .expect("90s idle timeout fits IdleTimeout"),
+        ));
         server.transport_config(Arc::new(transport));
         quinn::Endpoint::server(server, config.bind).map_err(ApiError::message)
     }
@@ -326,7 +344,11 @@ where
     } else {
         format!("{path}?{query}")
     };
-    eprintln!("[{proto:?} QUIC] {method} {target} user={who}");
+    // Avoid logging every watch/list probe — at Cilium rates this alone was
+    // hundreds of allocs/sec into a multi-hundred-MB log.
+    if !query.contains("watch=") {
+        eprintln!("[{proto:?} QUIC] {method} {target} user={who}");
+    }
     let authorization = request
         .headers()
         .get("authorization")
@@ -362,9 +384,10 @@ where
         } => send_bytes::<C>(&mut stream, status, content_type, &body).await,
         Dispatch::Watch {
             path,
+            query,
             node,
             partial_meta,
-        } => serve_watch::<C>(service, stream, &path, node, partial_meta).await,
+        } => serve_watch::<C>(service, stream, &path, &query, node, partial_meta).await,
     }
 }
 
@@ -376,6 +399,7 @@ enum Dispatch {
     },
     Watch {
         path: String,
+        query: String,
         node: Option<String>,
         partial_meta: bool,
     },
@@ -402,15 +426,23 @@ fn watch_bookmark_object(
     partial_meta: bool,
     resource_kind: &str,
     resource_api_version: &str,
+    initial_events_end: bool,
 ) -> serde_json::Value {
-    // client-go WatchList / sendInitialEvents requires this annotation on the
-    // terminal BOOKMARK or HasSynced never becomes true.
-    let meta = serde_json::json!({
-        "resourceVersion": resource_version.to_string(),
-        "annotations": {
-            "k8s.io/initial-events-end": "true"
-        }
-    });
+    // client-go WatchList / sendInitialEvents requires this annotation ONLY on
+    // the terminal BOOKMARK after the initial ADDED burst. Putting it on
+    // keepalives / RV watches makes reflectors churn and leak watchers.
+    let meta = if initial_events_end {
+        serde_json::json!({
+            "resourceVersion": resource_version.to_string(),
+            "annotations": {
+                "k8s.io/initial-events-end": "true"
+            }
+        })
+    } else {
+        serde_json::json!({
+            "resourceVersion": resource_version.to_string()
+        })
+    };
     if partial_meta {
         return serde_json::json!({
             "kind": "PartialObjectMetadata",
@@ -667,6 +699,7 @@ async fn dispatch(
         });
         return Dispatch::Watch {
             path: path.to_string(),
+            query: query.to_string(),
             node,
             partial_meta: wants_partial_object_metadata(accept),
         };
@@ -783,7 +816,9 @@ async fn serve_h2_connection(
                 let _ = body_stream.flow_control().release_capacity(chunk.len());
             }
             let who = request_user_label(cert_user.as_ref(), authorization.as_deref(), &service);
-            eprintln!("[HTTP/2.0 TCP] {method} {target} user={who}");
+            if !query.contains("watch=") {
+                eprintln!("[HTTP/2.0 TCP] {method} {target} user={who}");
+            }
             match dispatch(
                 &service,
                 cert_user,
@@ -810,11 +845,13 @@ async fn serve_h2_connection(
                 }
                 Dispatch::Watch {
                     path,
+                    query,
                     node,
                     partial_meta,
                 } => {
+                    let replay = watch_replay_current_objects(&query);
                     let Ok((initial, list_rv, kind, api_version, mut updates)) =
-                        service.store.open_watch(&path)
+                        service.store.open_watch_with_items(&path, replay)
                     else {
                         let Ok(resp) = http::Response::builder().status(404).body(()) else { return };
                         let _ = respond.send_response(resp, true);
@@ -827,37 +864,40 @@ async fn serve_h2_connection(
                     let Ok(mut send) = respond.send_response(resp, false) else { return };
                     let sample = initial.first().cloned();
                     let mut max_rv = list_rv;
-                    for item in initial {
-                        if node.as_deref().is_some_and(|n| !crate::authz::node_sees(&item, n)) {
-                            continue;
+                    if replay {
+                        for item in initial {
+                            if node.as_deref().is_some_and(|n| !crate::authz::node_sees(&item, n)) {
+                                continue;
+                            }
+                            if let Some(rv) = item["metadata"]["resourceVersion"]
+                                .as_str()
+                                .and_then(|s| s.parse::<u64>().ok())
+                            {
+                                max_rv = max_rv.max(rv);
+                            }
+                            let obj = if partial_meta {
+                                to_partial_object_metadata(&item)
+                            } else {
+                                item
+                            };
+                            if send.send_data(Bytes::from(watch_line("ADDED", &obj)), false).is_err() {
+                                return;
+                            }
                         }
-                        if let Some(rv) = item["metadata"]["resourceVersion"]
-                            .as_str()
-                            .and_then(|s| s.parse::<u64>().ok())
+                        let bookmark = watch_bookmark_object(
+                            sample.as_ref(),
+                            max_rv,
+                            partial_meta,
+                            kind,
+                            api_version,
+                            true,
+                        );
+                        if send
+                            .send_data(Bytes::from(watch_line("BOOKMARK", &bookmark)), false)
+                            .is_err()
                         {
-                            max_rv = max_rv.max(rv);
-                        }
-                        let obj = if partial_meta {
-                            to_partial_object_metadata(&item)
-                        } else {
-                            item
-                        };
-                        if send.send_data(Bytes::from(watch_line("ADDED", &obj)), false).is_err() {
                             return;
                         }
-                    }
-                    let bookmark = watch_bookmark_object(
-                        sample.as_ref(),
-                        max_rv,
-                        partial_meta,
-                        kind,
-                        api_version,
-                    );
-                    if send
-                        .send_data(Bytes::from(watch_line("BOOKMARK", &bookmark)), false)
-                        .is_err()
-                    {
-                        return;
                     }
                     let mut shutdown = service.shutdown.clone();
                     loop {
@@ -871,10 +911,14 @@ async fn serve_h2_connection(
                                         if node.as_deref().is_some_and(|n| !crate::authz::node_sees(&change.object, n)) {
                                             continue;
                                         }
+                                        let projected = crate::store::project_event_for_api(
+                                            (*change.object).clone(),
+                                            api_version,
+                                        );
                                         let obj = if partial_meta {
-                                            to_partial_object_metadata(&change.object)
+                                            to_partial_object_metadata(&projected)
                                         } else {
-                                            (*change.object).clone()
+                                            projected
                                         };
                                         if send.send_data(Bytes::from(watch_line(change.action, &obj)), false).is_err() {
                                             break;
@@ -967,11 +1011,13 @@ async fn serve_h1_connection(
         }
         Dispatch::Watch {
             path,
+            query,
             node,
             partial_meta,
         } => {
+            let replay = watch_replay_current_objects(&query);
             let Ok((initial, list_rv, kind, api_version, mut updates)) =
-                service.store.open_watch(&path)
+                service.store.open_watch_with_items(&path, replay)
             else {
                 tls.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
                     .await
@@ -983,40 +1029,43 @@ async fn serve_h1_connection(
                 .map_err(ApiError::message)?;
             let sample = initial.first().cloned();
             let mut max_rv = list_rv;
-            for item in initial {
-                if node.as_deref().is_some_and(|n| !crate::authz::node_sees(&item, n)) {
-                    continue;
+            if replay {
+                for item in initial {
+                    if node.as_deref().is_some_and(|n| !crate::authz::node_sees(&item, n)) {
+                        continue;
+                    }
+                    if let Some(rv) = item["metadata"]["resourceVersion"]
+                        .as_str()
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        max_rv = max_rv.max(rv);
+                    }
+                    let obj = if partial_meta {
+                        to_partial_object_metadata(&item)
+                    } else {
+                        item
+                    };
+                    let line = watch_line("ADDED", &obj);
+                    let chunk = format!("{:x}\r\n", line.len());
+                    tls.write_all(chunk.as_bytes()).await.map_err(ApiError::message)?;
+                    tls.write_all(&line).await.map_err(ApiError::message)?;
+                    tls.write_all(b"\r\n").await.map_err(ApiError::message)?;
                 }
-                if let Some(rv) = item["metadata"]["resourceVersion"]
-                    .as_str()
-                    .and_then(|s| s.parse::<u64>().ok())
                 {
-                    max_rv = max_rv.max(rv);
+                    let bookmark_obj = watch_bookmark_object(
+                        sample.as_ref(),
+                        max_rv,
+                        partial_meta,
+                        kind,
+                        api_version,
+                        true,
+                    );
+                    let line = watch_line("BOOKMARK", &bookmark_obj);
+                    let chunk = format!("{:x}\r\n", line.len());
+                    tls.write_all(chunk.as_bytes()).await.map_err(ApiError::message)?;
+                    tls.write_all(&line).await.map_err(ApiError::message)?;
+                    tls.write_all(b"\r\n").await.map_err(ApiError::message)?;
                 }
-                let obj = if partial_meta {
-                    to_partial_object_metadata(&item)
-                } else {
-                    item
-                };
-                let line = watch_line("ADDED", &obj);
-                let chunk = format!("{:x}\r\n", line.len());
-                tls.write_all(chunk.as_bytes()).await.map_err(ApiError::message)?;
-                tls.write_all(&line).await.map_err(ApiError::message)?;
-                tls.write_all(b"\r\n").await.map_err(ApiError::message)?;
-            }
-            {
-                let bookmark_obj = watch_bookmark_object(
-                    sample.as_ref(),
-                    max_rv,
-                    partial_meta,
-                    kind,
-                    api_version,
-                );
-                let line = watch_line("BOOKMARK", &bookmark_obj);
-                let chunk = format!("{:x}\r\n", line.len());
-                tls.write_all(chunk.as_bytes()).await.map_err(ApiError::message)?;
-                tls.write_all(&line).await.map_err(ApiError::message)?;
-                tls.write_all(b"\r\n").await.map_err(ApiError::message)?;
             }
             tls.flush().await.map_err(ApiError::message)?;
             let mut shutdown = service.shutdown.clone();
@@ -1363,10 +1412,50 @@ fn watch_requested(query: &str) -> bool {
     })
 }
 
+/// When `resourceVersion` is set and `sendInitialEvents` is not, stream only
+/// new changes (kube-apiserver semantics). Replaying the full list on every
+/// reconnect burns memory and makes empty-collection BOOKMARKs regress RV.
+fn watch_replay_current_objects(query: &str) -> bool {
+    let mut has_rv = false;
+    let mut send_initial = false;
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if key == "resourceVersion" && !value.is_empty() && value != "0" {
+            has_rv = true;
+        }
+        if key == "sendInitialEvents" && matches!(value, "1" | "true" | "True" | "TRUE") {
+            send_initial = true;
+        }
+    }
+    send_initial || !has_rv
+}
+
+fn watch_timeout(query: &str) -> std::time::Duration {
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if key == "timeoutSeconds" {
+            if let Ok(secs) = value.parse::<u64>() {
+                return std::time::Duration::from_secs(secs.max(1));
+            }
+        }
+    }
+    // client-go default when unset is effectively ~7-10m; keep a bound so
+    // abandoned watches cannot live forever.
+    std::time::Duration::from_secs(600)
+}
+
+/// Only a few sendInitialEvents replays may materialize full collections at once.
+/// Parallel Secret/CRD WatchLists were each holding multi-MB Value trees.
+fn watch_replay_limiter() -> &'static Semaphore {
+    static LIMIT: std::sync::OnceLock<Semaphore> = std::sync::OnceLock::new();
+    LIMIT.get_or_init(|| Semaphore::new(2))
+}
+
 async fn serve_watch<C>(
     service: Arc<Service>,
     mut stream: h3::server::RequestStream<C::BidiStream, Bytes>,
     path: &str,
+    query: &str,
     node: Option<String>,
     partial_meta: bool,
 ) -> Result<(), ApiError>
@@ -1374,8 +1463,11 @@ where
     C: h3::quic::Connection<Bytes>,
 {
     let mut shutdown = service.shutdown.clone();
-    let opened = service.store.open_watch(path);
-    let (items, list_rv, kind, api_version, mut events) = match opened {
+    let replay = watch_replay_current_objects(query);
+    // Subscribe first without materializing items — load the snapshot only while
+    // holding a replay permit so dozens of WatchLists cannot pin GB of JSON.
+    let opened = service.store.open_watch_with_items(path, false);
+    let (_empty, mut list_rv, kind, api_version, mut events) = match opened {
         Ok(opened) => opened,
         Err((status, payload)) => {
             let response = http::Response::builder()
@@ -1395,34 +1487,50 @@ where
         .body(())
         .map_err(ApiError::message)?;
     stream.send_response(response).await.map_err(ApiError::message)?;
-    let sample = items.first().cloned();
+    let mut sample = None;
     let mut max_rv = list_rv;
-    for object in items {
-        if node.as_deref().is_some_and(|name| !crate::authz::node_sees(&object, name)) {
-            continue;
+    if replay {
+        let _permit = watch_replay_limiter()
+            .acquire()
+            .await
+            .map_err(|_| ApiError::message("watch replay limiter closed"))?;
+        let (items, snap_rv, _, _) = service
+            .store
+            .snapshot_collection_at(path)
+            .map_err(|(status, payload)| {
+                ApiError::message(format!(
+                    "watch snapshot failed ({status}): {}",
+                    String::from_utf8_lossy(&payload)
+                ))
+            })?;
+        list_rv = snap_rv;
+        max_rv = list_rv;
+        sample = items.first().cloned();
+        for object in items {
+            if node.as_deref().is_some_and(|name| !crate::authz::node_sees(&object, name)) {
+                continue;
+            }
+            if let Some(rv) = object["metadata"]["resourceVersion"]
+                .as_str()
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                max_rv = max_rv.max(rv);
+            }
+            let object = if partial_meta {
+                to_partial_object_metadata(&object)
+            } else {
+                object
+            };
+            let line = crate::store::Change {
+                action: "ADDED",
+                object: std::sync::Arc::new(object),
+            }
+            .line();
+            if stream.send_data(Bytes::from(line)).await.is_err() {
+                return Ok(());
+            }
         }
-        if let Some(rv) = object["metadata"]["resourceVersion"]
-            .as_str()
-            .and_then(|s| s.parse::<u64>().ok())
-        {
-            max_rv = max_rv.max(rv);
-        }
-        let object = if partial_meta {
-            to_partial_object_metadata(&object)
-        } else {
-            object
-        };
-        let line = crate::store::Change {
-            action: "ADDED",
-            object: std::sync::Arc::new(object),
-        }
-        .line();
-        if stream.send_data(Bytes::from(line)).await.is_err() {
-            return Ok(());
-        }
-    }
-    // client-go / Cilium wait for BOOKMARK after sendInitialEvents / list+watch.
-    {
+        // client-go / Cilium wait for BOOKMARK after sendInitialEvents / list+watch.
         let bookmark = crate::store::Change {
             action: "BOOKMARK",
             object: std::sync::Arc::new(watch_bookmark_object(
@@ -1431,6 +1539,26 @@ where
                 partial_meta,
                 kind,
                 api_version,
+                true,
+            )),
+        }
+        .line();
+        if stream.send_data(Bytes::from(bookmark)).await.is_err() {
+            return Ok(());
+        }
+    } else {
+        // resourceVersion watch: still emit one BOOKMARK so the response body
+        // starts (some clients retry if headers arrive with a silent stream)
+        // and so lastSyncResourceVersion advances to the cluster RV.
+        let bookmark = crate::store::Change {
+            action: "BOOKMARK",
+            object: std::sync::Arc::new(watch_bookmark_object(
+                None,
+                list_rv,
+                partial_meta,
+                kind,
+                api_version,
+                false,
             )),
         }
         .line();
@@ -1438,6 +1566,15 @@ where
             return Ok(());
         }
     }
+    // Do NOT call stream.recv_data() here: handle_resolver already drained the
+    // request body, so recv_data returns Ok(None) immediately and would tear
+    // down every watch → client reconnect storms → multi-GB RSS.
+    // Detect dead clients by periodic keepalive BOOKMARKs (send_data fails).
+    let deadline = tokio::time::sleep(watch_timeout(query));
+    tokio::pin!(deadline);
+    let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(10));
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let _ = keepalive.tick().await; // skip immediate first tick
     loop {
         tokio::select! {
             changed = shutdown.changed() => {
@@ -1445,12 +1582,30 @@ where
                     break;
                 }
             }
-            // Detect client disconnect even when no watch events are flowing;
-            // otherwise dead Receivers keep Senders alive forever.
-            inbound = stream.recv_data() => {
-                match inbound {
-                    Ok(None) | Err(_) => break,
-                    Ok(Some(_)) => {}
+            _ = &mut deadline => break,
+            _ = keepalive.tick() => {
+                let bookmark = crate::store::Change {
+                    action: "BOOKMARK",
+                    object: std::sync::Arc::new(watch_bookmark_object(
+                        None,
+                        list_rv,
+                        partial_meta,
+                        kind,
+                        api_version,
+                        false,
+                    )),
+                }
+                .line();
+                // Time out stuck sends — quinn may buffer to a dead peer without
+                // returning Err promptly, which previously leaked watchers.
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    stream.send_data(Bytes::from(bookmark)),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    _ => break,
                 }
             }
             event = events.recv() => {
@@ -1464,17 +1619,29 @@ where
                 {
                     continue;
                 }
+                let projected =
+                    crate::store::project_event_for_api((*event.object).clone(), api_version);
                 let line = if partial_meta {
                     crate::store::Change {
                         action: event.action,
-                        object: std::sync::Arc::new(to_partial_object_metadata(&event.object)),
+                        object: std::sync::Arc::new(to_partial_object_metadata(&projected)),
                     }
                     .line()
                 } else {
-                    event.line()
+                    crate::store::Change {
+                        action: event.action,
+                        object: std::sync::Arc::new(projected),
+                    }
+                    .line()
                 };
-                if stream.send_data(Bytes::from(line)).await.is_err() {
-                    return Ok(());
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    stream.send_data(Bytes::from(line)),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    _ => return Ok(()),
                 }
             }
         }

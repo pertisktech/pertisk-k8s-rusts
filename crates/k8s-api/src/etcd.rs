@@ -20,7 +20,9 @@ use tokio::sync::{mpsc as async_mpsc, watch};
 
 use crate::ApiError;
 
-const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+// Must exceed worst-case kv.json encode+flush under memory pressure; 5s caused
+// cascading "etcd call timed out" on ordinary GETs while a flush held the lock.
+const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) struct Server {
     addr: SocketAddr,
@@ -156,6 +158,17 @@ impl Client {
 
     pub(crate) fn range_prefix(&self, prefix: &str) -> Result<Vec<Kv>, String> {
         self.range(prefix, &prefix_end(prefix))
+    }
+
+    /// Current cluster-wide etcd revision (ResponseHeader.revision).
+    /// Empty lists must advertise this so watches do not regress to "0".
+    pub(crate) fn revision(&self) -> Result<u64, String> {
+        // Range a key that will not exist; the header still carries the cluster rev.
+        let body = self.call(
+            "/etcdserverpb.KV/Range",
+            encode_range("\0", ""),
+        )?;
+        revision_of(&body)
     }
 
     pub(crate) fn delete(&self, key: &str) -> Result<bool, String> {
@@ -343,11 +356,42 @@ async fn accept_loop(
     db: std::sync::Arc<tokio::sync::Mutex<Db>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    // Rare flushes: encoding ~5MB kv.json under the Db mutex stalls every Range/Put
+    // and surfaces as multi-second API latency / "etcd call timed out".
+    let mut flush_tick = tokio::time::interval(Duration::from_secs(30));
+    flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     break;
+                }
+            }
+            _ = flush_tick.tick() => {
+                // Encode + clear dirty under the lock; write outside so Range/Put
+                // are not stalled on disk I/O. Re-mark dirty if the write fails.
+                let snapshot = {
+                    let mut db = db.lock().await;
+                    match db.take_flush_bytes() {
+                        Ok(bytes) => bytes,
+                        Err(err) => {
+                            eprintln!("[etcd] flush encode failed: {err}");
+                            None
+                        }
+                    }
+                };
+                if let Some((path, bytes)) = snapshot {
+                    let write = tokio::task::spawn_blocking(move || {
+                        let tmp = path.with_extension("json.tmp");
+                        fs::write(&tmp, &bytes)
+                            .and_then(|_| fs::rename(&tmp, &path))
+                            .map_err(|err| err.to_string())
+                    });
+                    if let Err(err) = write.await.unwrap_or_else(|err| Err(err.to_string())) {
+                        eprintln!("[etcd] flush write failed: {err}");
+                        let mut db = db.lock().await;
+                        db.dirty = true;
+                    }
                 }
             }
             accepted = listener.accept() => {
@@ -365,6 +409,16 @@ async fn accept_loop(
                     }
                 });
             }
+        }
+    }
+    let snapshot = {
+        let mut db = db.lock().await;
+        db.take_flush_bytes().ok().flatten()
+    };
+    if let Some((path, bytes)) = snapshot {
+        let tmp = path.with_extension("json.tmp");
+        if let Err(err) = fs::write(&tmp, &bytes).and_then(|_| fs::rename(&tmp, &path)) {
+            eprintln!("[etcd] final flush failed: {err}");
         }
     }
 }
@@ -419,6 +473,7 @@ struct Db {
     path: PathBuf,
     revision: u64,
     keys: BTreeMap<String, Record>,
+    dirty: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -442,6 +497,7 @@ impl Db {
                 path,
                 revision: 0,
                 keys: BTreeMap::new(),
+                dirty: false,
             });
         }
         let bytes = fs::read(&path).map_err(|err| format!("read {}: {err}", path.display()))?;
@@ -451,18 +507,28 @@ impl Db {
             path,
             revision: snapshot.revision,
             keys: snapshot.keys,
+            dirty: false,
         })
     }
 
-    fn save(&self) -> Result<(), String> {
-        let snapshot = Snapshot {
+    /// If dirty, encode the snapshot and clear dirty. Disk write happens outside
+    /// the Db mutex (see accept_loop); caller must set dirty again on write fail.
+    fn take_flush_bytes(&mut self) -> Result<Option<(PathBuf, Vec<u8>)>, String> {
+        if !self.dirty {
+            return Ok(None);
+        }
+        #[derive(Serialize)]
+        struct SnapshotRef<'a> {
+            revision: u64,
+            keys: &'a BTreeMap<String, Record>,
+        }
+        let bytes = serde_json::to_vec(&SnapshotRef {
             revision: self.revision,
-            keys: self.keys.clone(),
-        };
-        let bytes = serde_json::to_vec(&snapshot).map_err(|err| err.to_string())?;
-        let tmp = self.path.with_extension("json.tmp");
-        fs::write(&tmp, &bytes).map_err(|err| format!("write {}: {err}", tmp.display()))?;
-        fs::rename(&tmp, &self.path).map_err(|err| format!("rename {}: {err}", self.path.display()))
+            keys: &self.keys,
+        })
+        .map_err(|err| err.to_string())?;
+        self.dirty = false;
+        Ok(Some((self.path.clone(), bytes)))
     }
 
     fn put(&mut self, message: &[u8]) -> Result<Vec<u8>, String> {
@@ -483,29 +549,24 @@ impl Db {
                 value,
             },
         );
-        self.save()?;
+        self.dirty = true;
         Ok(encode_header_message(revision))
     }
 
     fn range(&self, message: &[u8]) -> Result<Vec<u8>, String> {
         let (key, range_end) = range_parts(message)?;
-        let matched: Vec<(String, Record)> = if range_end.is_empty() {
-            self.keys
-                .get(&key)
-                .cloned()
-                .into_iter()
-                .map(|record| (key.clone(), record))
-                .collect()
-        } else {
-            self.keys
-                .range(key..range_end)
-                .map(|(key, record)| (key.clone(), record.clone()))
-                .collect()
-        };
         let mut out = encode_header_message(self.revision);
-        for (key, record) in &matched {
-            let kv = encode_kv(key, record.value.as_bytes(), record.mod_revision);
-            append_bytes(&mut out, 2, &kv);
+        // Encode directly from the map — avoid cloning every Record/String.
+        if range_end.is_empty() {
+            if let Some(record) = self.keys.get(&key) {
+                let kv = encode_kv(&key, record.value.as_bytes(), record.mod_revision);
+                append_bytes(&mut out, 2, &kv);
+            }
+        } else {
+            for (k, record) in self.keys.range(key..range_end) {
+                let kv = encode_kv(k, record.value.as_bytes(), record.mod_revision);
+                append_bytes(&mut out, 2, &kv);
+            }
         }
         Ok(out)
     }
@@ -515,11 +576,20 @@ impl Db {
         let removed = self.keys.remove(&key).is_some();
         if removed {
             self.revision += 1;
-            self.save()?;
+            self.dirty = true;
         }
         let mut out = encode_header_message(self.revision);
         append_varint(&mut out, 2, u64::from(removed));
         Ok(out)
+    }
+}
+
+impl Drop for Db {
+    fn drop(&mut self) {
+        if let Ok(Some((path, bytes))) = self.take_flush_bytes() {
+            let tmp = path.with_extension("json.tmp");
+            let _ = fs::write(&tmp, &bytes).and_then(|_| fs::rename(&tmp, &path));
+        }
     }
 }
 

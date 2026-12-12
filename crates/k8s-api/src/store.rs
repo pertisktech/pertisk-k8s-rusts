@@ -94,7 +94,17 @@ impl Change {
         let Some(Target::List(resource, namespace)) = route(path) else {
             return false;
         };
-        if self.object["kind"] != resource.kind || self.object["apiVersion"] != resource.api_version {
+        if self.object["kind"] != resource.kind {
+            return false;
+        }
+        let obj_api = self.object["apiVersion"].as_str().unwrap_or("");
+        let api_ok = obj_api == resource.api_version
+            || (resource.kind == "Event"
+                && matches!(
+                    (obj_api, resource.api_version),
+                    ("v1", "events.k8s.io/v1") | ("events.k8s.io/v1", "v1")
+                ));
+        if !api_ok {
             return false;
         }
         if !resource.namespaced || namespace.is_empty() {
@@ -518,6 +528,7 @@ impl Store {
             "GET" => match self.get(resource, namespace, name) {
                 Ok(Some(mut object)) => {
                     normalize_quantities(&mut object);
+                    object = project_event_for_api(object, resource.api_version);
                     json_response(200, &object)
                 }
                 Ok(None) => status(404, format!("{} {name} not found", resource.kind)),
@@ -705,6 +716,9 @@ impl Store {
         }
         object["apiVersion"] = json!(resource.api_version);
         object["kind"] = json!(resource.kind);
+        if resource.kind == "Event" {
+            normalize_event_for_storage(&mut object);
+        }
         if resource.kind == "Namespace" {
             if !object.get("status").map(|s| s.is_object()).unwrap_or(false) {
                 object["status"] = json!({});
@@ -769,7 +783,8 @@ impl Store {
             self.publish("ADDED", &namespace);
         }
         self.publish(action, &object);
-        json_response(if existing.is_some() { 200 } else { 201 }, &object)
+        let response = project_event_for_api(object, resource.api_version);
+        json_response(if existing.is_some() { 200 } else { 201 }, &response)
     }
 
     fn ensure_namespace(&self, namespace: &str) -> Result<Option<Value>, String> {
@@ -913,7 +928,8 @@ impl Store {
         match self.etcd.delete(&key) {
             Ok(true) => {
                 self.publish("DELETED", &object);
-                json_response(200, &object)
+                let response = project_event_for_api(object, resource.api_version);
+                json_response(200, &response)
             }
             Ok(false) => status(404, format!("{} {name} not found", resource.kind)),
             Err(err) => etcd_status(err),
@@ -940,7 +956,10 @@ impl Store {
                 if object["kind"] != resource.kind {
                     return None;
                 }
-                Some(stamp(object, item.mod_revision))
+                Some(project_event_for_api(
+                    stamp(object, item.mod_revision),
+                    resource.api_version,
+                ))
             })
             .collect();
         items.sort_by(|left, right| {
@@ -949,7 +968,7 @@ impl Store {
                 .unwrap_or("")
                 .cmp(right["metadata"]["name"].as_str().unwrap_or(""))
         });
-        let max_rv = items
+        let max_item_rv = items
             .iter()
             .filter_map(|v| {
                 v.pointer("/metadata/resourceVersion")
@@ -958,6 +977,10 @@ impl Store {
             })
             .max()
             .unwrap_or(0);
+        // Never advertise RV=0 for an empty collection — client-go then watches
+        // from a stale RV (or fights a BOOKMARK that went backwards) and storms.
+        let cluster_rv = self.etcd.revision().unwrap_or(max_item_rv);
+        let max_rv = max_item_rv.max(cluster_rv);
         Ok(json!({
             "apiVersion": resource.api_version,
             "kind": format!("{}List", resource.kind),
@@ -974,9 +997,22 @@ impl Store {
     /// Returns `(items, list_resource_version, kind, api_version, events)`.
     /// `kind`/`api_version` are required for empty-list BOOKMARKs — client-go
     /// rejects a BOOKMARK typed as `Status` when watching another resource.
+    ///
+    /// When `include_items` is false (watch with a non-zero resourceVersion and
+    /// no sendInitialEvents), skip materializing the collection to avoid
+    /// multi-MB JSON clones on reconnect storms.
     pub(crate) fn open_watch(
         &self,
         path: &str,
+    ) -> Result<(Vec<Value>, u64, &'static str, &'static str, Receiver<Change>), (u16, Vec<u8>)>
+    {
+        self.open_watch_with_items(path, true)
+    }
+
+    pub(crate) fn open_watch_with_items(
+        &self,
+        path: &str,
+        include_items: bool,
     ) -> Result<(Vec<Value>, u64, &'static str, &'static str, Receiver<Change>), (u16, Vec<u8>)>
     {
         let (resource, namespace) = match route(path) {
@@ -985,13 +1021,18 @@ impl Store {
             None => return Err(status(404, format!("unknown path {path}"))),
         };
         let _gate = self.read_lock();
-        let events = self.subscribe(resource.kind, &namespace);
-        let list = self.list(resource, &namespace).map_err(etcd_status)?;
-        let list_rv = list["metadata"]["resourceVersion"]
-            .as_str()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
-        let items = list["items"].as_array().cloned().unwrap_or_default();
+        let events = self.subscribe(resource.kind, &namespace)?;
+        if !include_items {
+            let list_rv = self.etcd.revision().unwrap_or(0);
+            return Ok((
+                Vec::new(),
+                list_rv,
+                resource.kind,
+                resource.api_version,
+                events,
+            ));
+        }
+        let (items, list_rv) = self.snapshot_collection(resource, &namespace)?;
         Ok((
             items,
             list_rv,
@@ -1001,22 +1042,78 @@ impl Store {
         ))
     }
 
-    fn subscribe(&self, kind: &str, namespace: &str) -> Receiver<Change> {
-        let (tx, rx) = channel(256);
+    /// Materialize a collection snapshot without creating another watch subscription.
+    pub(crate) fn snapshot_collection_at(
+        &self,
+        path: &str,
+    ) -> Result<(Vec<Value>, u64, &'static str, &'static str), (u16, Vec<u8>)> {
+        let (resource, namespace) = match route(path) {
+            Some(Target::List(resource, namespace)) => (resource, namespace),
+            Some(_) => return Err(status(400, "watch requires a collection".into())),
+            None => return Err(status(404, format!("unknown path {path}"))),
+        };
+        let _gate = self.read_lock();
+        let (items, list_rv) = self.snapshot_collection(resource, &namespace)?;
+        Ok((items, list_rv, resource.kind, resource.api_version))
+    }
+
+    fn snapshot_collection(
+        &self,
+        resource: Resource,
+        namespace: &str,
+    ) -> Result<(Vec<Value>, u64), (u16, Vec<u8>)> {
+        let list = self.list(resource, namespace).map_err(etcd_status)?;
+        let list_rv = list["metadata"]["resourceVersion"]
+            .as_str()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        // Move items out of the list Value to avoid cloning the whole array.
+        let items = match list {
+            Value::Object(mut map) => match map.remove("items") {
+                Some(Value::Array(items)) => items,
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
+        Ok((items, list_rv))
+    }
+
+    fn subscribe(
+        &self,
+        kind: &str,
+        namespace: &str,
+    ) -> Result<Receiver<Change>, (u16, Vec<u8>)> {
+        // Small buffer: large Secret/CRD Values queued across many watchers was a
+        // multi-hundred-MB RSS contributor under Cilium update rates.
+        let (tx, rx) = channel(4);
         let mut watchers = self.watchers.lock().expect("watchers");
         // Opportunistic reap so reconnect storms do not retain dead senders until
         // an unrelated publish happens.
         let before = watchers.len();
         watchers.retain(|(_, _, tx)| !tx.is_closed());
         let reaped = before - watchers.len();
+        // Hard cap: reject new watches (503) instead of silently dropping the
+        // oldest — eviction forced immediate client reconnects and pegged us at
+        // MAX forever while RSS climbed from churn allocations.
+        const MAX_WATCHERS: usize = 256;
+        if watchers.len() >= MAX_WATCHERS {
+            eprintln!(
+                "[watch] watchers={} at cap; rejecting {kind} ns={namespace}",
+                watchers.len()
+            );
+            return Err(status(
+                503,
+                format!("too many watches (max {MAX_WATCHERS}); retry later"),
+            ));
+        }
         watchers.push((kind.to_string(), namespace.to_string(), tx));
         let n = watchers.len();
         if reaped > 0 && (reaped >= 10 || n % 25 == 0) {
             eprintln!("[watch] watchers={n} (reaped {reaped} closed; subscribed {kind} ns={namespace})");
-        } else if n == 1 || n % 25 == 0 || n > 100 {
+        } else if n == 1 || n % 25 == 0 || n > 200 {
             eprintln!("[watch] watchers={n} (subscribed {kind} ns={namespace})");
         }
-        rx
+        Ok(rx)
     }
 
     #[allow(dead_code)]
@@ -1446,8 +1543,18 @@ fn api_versions_body() -> Value {
     })
 }
 
-fn api_group_body(group: &str) -> Value {
-    let mut versions: Vec<&str> = Vec::new();
+fn prefer_api_version(versions: &mut Vec<&'static str>) {
+    // client-go / Helm map kinds via preferredVersion; prefer GA over alpha so
+    // ServiceMonitor (v1) is not hidden behind AlertmanagerConfig (v1alpha1).
+    versions.sort_by_key(|ver| match *ver {
+        v if v.starts_with('v') && !v.contains("alpha") && !v.contains("beta") => 0u8,
+        v if v.contains("beta") => 1,
+        _ => 2,
+    });
+}
+
+fn group_versions(group: &str) -> Vec<&'static str> {
+    let mut versions: Vec<&'static str> = Vec::new();
     for resource in RESOURCES {
         if let Some((g, ver)) = resource.api_version.split_once('/') {
             if g == group && !versions.contains(&ver) {
@@ -1468,6 +1575,12 @@ fn api_group_body(group: &str) -> Value {
     if versions.is_empty() {
         versions.push("v1");
     }
+    prefer_api_version(&mut versions);
+    versions
+}
+
+fn api_group_body(group: &str) -> Value {
+    let versions = group_versions(group);
     let preferred = versions[0];
     let version_objs: Vec<Value> = versions
         .iter()
@@ -1486,30 +1599,45 @@ fn api_group_body(group: &str) -> Value {
 }
 
 fn api_group_list_body() -> Value {
-    let mut seen = Vec::new();
+    let mut groups_seen: Vec<&str> = Vec::new();
     for resource in RESOURCES {
-        if let Some((group, version)) = resource.api_version.split_once('/') {
-            if !seen.iter().any(|(g, _)| *g == group) {
-                seen.push((group, version));
+        if let Some((group, _)) = resource.api_version.split_once('/') {
+            if !groups_seen.contains(&group) {
+                groups_seen.push(group);
             }
         }
     }
     for resource in dynamic_crds().lock().unwrap_or_else(|e| e.into_inner()).iter() {
-        if let Some((group, version)) = resource.api_version.split_once('/') {
-            if !seen.iter().any(|(g, _)| *g == group) {
-                seen.push((group, version));
+        if let Some((group, _)) = resource.api_version.split_once('/') {
+            if !groups_seen.contains(&group) {
+                groups_seen.push(group);
             }
         }
     }
-    seen.push(("metrics.k8s.io", "v1beta1"));
-    let groups: Vec<Value> = seen
+    if !groups_seen.contains(&"metrics.k8s.io") {
+        groups_seen.push("metrics.k8s.io");
+    }
+    // Must list *every* served version — a single-version APIGroupList made Helm
+    // / client-go only discover monitoring.coreos.com/v1alpha1 and miss ServiceMonitor v1.
+    let groups: Vec<Value> = groups_seen
         .into_iter()
-        .map(|(group, version)| {
-            let gv = format!("{group}/{version}");
+        .map(|group| {
+            let versions = group_versions(group);
+            let preferred = versions[0];
+            let version_objs: Vec<Value> = versions
+                .iter()
+                .map(|ver| {
+                    let gv = format!("{group}/{ver}");
+                    json!({ "groupVersion": gv, "version": *ver })
+                })
+                .collect();
             json!({
                 "name": group,
-                "versions": [{ "groupVersion": gv, "version": version }],
-                "preferredVersion": { "groupVersion": gv, "version": version }
+                "versions": version_objs,
+                "preferredVersion": {
+                    "groupVersion": format!("{group}/{preferred}"),
+                    "version": preferred
+                }
             })
         })
         .collect();
@@ -1774,6 +1902,145 @@ fn stamp(mut object: Value, revision: u64) -> Value {
         .expect("metadata")
         .insert("resourceVersion".into(), json!(revision.to_string()));
     object
+}
+
+/// Store Events in core/v1 shape so `/api/v1/events` and `events.k8s.io/v1`
+/// share one etcd key (`/registry/events/...`).
+fn normalize_event_for_storage(object: &mut Value) {
+    if object["kind"] != "Event" {
+        return;
+    }
+    // events.k8s.io/v1 → core/v1
+    if object.get("regarding").is_some() && object.get("involvedObject").is_none() {
+        object["involvedObject"] = object["regarding"].clone();
+    }
+    if object.get("note").is_some() && object.get("message").is_none() {
+        object["message"] = object["note"].clone();
+    }
+    if object.get("reportingController").is_some() && object.get("source").is_none() {
+        let mut source = serde_json::Map::new();
+        if let Some(c) = object["reportingController"].as_str() {
+            source.insert("component".into(), json!(c));
+        }
+        if let Some(h) = object["reportingInstance"].as_str() {
+            source.insert("host".into(), json!(h));
+        }
+        if !source.is_empty() {
+            object["source"] = Value::Object(source);
+        }
+    }
+    if object.get("eventTime").is_some() {
+        let et = object["eventTime"].clone();
+        if object.get("firstTimestamp").is_none() {
+            object["firstTimestamp"] = et.clone();
+        }
+        if object.get("lastTimestamp").is_none() {
+            object["lastTimestamp"] = et;
+        }
+    }
+    object["apiVersion"] = json!("v1");
+    // Drop new-API-only fields from stored form (projected back on read).
+    if let Some(obj) = object.as_object_mut() {
+        for k in [
+            "regarding",
+            "related",
+            "note",
+            "reportingController",
+            "reportingInstance",
+            "action",
+            "series",
+            "deprecatedSource",
+            "deprecatedFirstTimestamp",
+            "deprecatedLastTimestamp",
+            "deprecatedCount",
+        ] {
+            obj.remove(k);
+        }
+    }
+}
+
+/// Project a stored core/v1 Event into the API version the client asked for.
+pub(crate) fn project_event_for_api(mut object: Value, api_version: &str) -> Value {
+    if object["kind"] != "Event" {
+        return object;
+    }
+    if api_version != "events.k8s.io/v1" {
+        object["apiVersion"] = json!("v1");
+        return object;
+    }
+    let involved = object
+        .get("involvedObject")
+        .cloned()
+        .or_else(|| object.get("regarding").cloned())
+        .unwrap_or(Value::Null);
+    let message = object
+        .get("message")
+        .or_else(|| object.get("note"))
+        .cloned()
+        .unwrap_or(json!(""));
+    let event_time = object
+        .get("eventTime")
+        .or_else(|| object.get("lastTimestamp"))
+        .or_else(|| object.get("firstTimestamp"))
+        .cloned()
+        .unwrap_or_else(|| json!(now_rfc3339()));
+    // MicroTime for events.k8s.io prefers fractional seconds.
+    let event_time = match event_time.as_str() {
+        Some(ts) if ts.ends_with('Z') && !ts.contains('.') => {
+            json!(format!("{}.000000Z", ts.trim_end_matches('Z')))
+        }
+        _ => event_time,
+    };
+    let component = object
+        .pointer("/source/component")
+        .or_else(|| object.get("reportingController"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let host = object
+        .pointer("/source/host")
+        .or_else(|| object.get("reportingInstance"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let typ = object
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("Normal")
+        .to_string();
+    let reason = object
+        .get("reason")
+        .cloned()
+        .unwrap_or(json!(""));
+    let count = object.get("count").cloned().unwrap_or(json!(1));
+    let first = object.get("firstTimestamp").cloned();
+    let last = object.get("lastTimestamp").cloned();
+    let source = object.get("source").cloned();
+    let meta = object.get("metadata").cloned().unwrap_or(json!({}));
+    let mut out = json!({
+        "apiVersion": "events.k8s.io/v1",
+        "kind": "Event",
+        "metadata": meta,
+        "eventTime": event_time,
+        "reportingController": component,
+        "reportingInstance": host,
+        "action": object.get("action").cloned().unwrap_or(json!("")),
+        "reason": reason,
+        "regarding": involved,
+        "note": message,
+        "type": typ,
+    });
+    if let Some(s) = source {
+        out["deprecatedSource"] = s;
+    }
+    if let Some(f) = first {
+        out["deprecatedFirstTimestamp"] = f;
+    }
+    if let Some(l) = last {
+        out["deprecatedLastTimestamp"] = l;
+    }
+    out["deprecatedCount"] = count;
+    out
 }
 
 fn ensure_service_dual_stack(object: &mut Value) {
@@ -2618,6 +2885,88 @@ mod tests {
         assert_eq!(crds["items"].as_array().unwrap().len(), 0);
         let (code, _) = store.handle("GET", "/apis/metrics.k8s.io/v1beta1/pods", b"");
         assert_eq!(code, 200);
+    }
+
+    #[test]
+    fn empty_list_resource_version_tracks_cluster_revision() {
+        let store = Store::default();
+        let (code, _) = store.handle(
+            "PUT",
+            "/api/v1/namespaces/default/configmaps/bump",
+            br#"{"metadata":{"name":"bump","namespace":"default"}}"#,
+        );
+        assert_eq!(code, 201);
+        let (code, body) = store.handle("GET", "/apis/networking.k8s.io/v1/ingresses", b"");
+        assert_eq!(code, 200);
+        let list: Value = serde_json::from_slice(&body).unwrap();
+        assert!(list["items"].as_array().unwrap().is_empty());
+        let rv: u64 = list["metadata"]["resourceVersion"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(rv > 0, "empty list must not advertise resourceVersion=0");
+    }
+
+    #[test]
+    fn events_project_between_core_and_events_group() {
+        let store = Store::default();
+        let body = br#"{
+            "metadata":{"name":"pod.abc","namespace":"default"},
+            "involvedObject":{"kind":"Pod","name":"web","namespace":"default"},
+            "reason":"Started","message":"Started container","type":"Normal",
+            "lastTimestamp":"2026-05-01T12:00:00Z"
+        }"#;
+        let (code, _) = store.handle(
+            "POST",
+            "/api/v1/namespaces/default/events",
+            body,
+        );
+        assert_eq!(code, 201);
+
+        let (code, core) = store.handle("GET", "/api/v1/namespaces/default/events", b"");
+        assert_eq!(code, 200);
+        let core: Value = serde_json::from_slice(&core).unwrap();
+        assert_eq!(core["items"][0]["apiVersion"], "v1");
+        assert_eq!(core["items"][0]["involvedObject"]["name"], "web");
+        assert_eq!(core["items"][0]["message"], "Started container");
+
+        let (code, group) = store.handle(
+            "GET",
+            "/apis/events.k8s.io/v1/namespaces/default/events",
+            b"",
+        );
+        assert_eq!(code, 200);
+        let group: Value = serde_json::from_slice(&group).unwrap();
+        assert_eq!(group["items"][0]["apiVersion"], "events.k8s.io/v1");
+        assert_eq!(group["items"][0]["regarding"]["name"], "web");
+        assert_eq!(group["items"][0]["note"], "Started container");
+        assert!(group["items"][0].get("involvedObject").is_none());
+
+        let body_v1b = br#"{
+            "metadata":{"name":"pod.def","namespace":"default"},
+            "regarding":{"kind":"Pod","name":"db","namespace":"default"},
+            "reason":"Pulled","note":"Successfully pulled","type":"Normal",
+            "eventTime":"2026-05-01T12:01:00.000000Z",
+            "reportingController":"kubelet","reportingInstance":"node-1"
+        }"#;
+        let (code, created) = store.handle(
+            "POST",
+            "/apis/events.k8s.io/v1/namespaces/default/events",
+            body_v1b,
+        );
+        assert_eq!(code, 201);
+        let created: Value = serde_json::from_slice(&created).unwrap();
+        assert_eq!(created["apiVersion"], "events.k8s.io/v1");
+        assert_eq!(created["regarding"]["name"], "db");
+        assert_eq!(created["note"], "Successfully pulled");
+
+        let (code, core2) = store.handle("GET", "/api/v1/namespaces/default/events/pod.def", b"");
+        assert_eq!(code, 200);
+        let core2: Value = serde_json::from_slice(&core2).unwrap();
+        assert_eq!(core2["apiVersion"], "v1");
+        assert_eq!(core2["involvedObject"]["name"], "db");
+        assert_eq!(core2["message"], "Successfully pulled");
     }
 
     #[test]

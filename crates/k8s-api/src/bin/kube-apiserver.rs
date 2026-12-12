@@ -4,6 +4,9 @@ use std::path::PathBuf;
 use clap::Parser;
 use k8s_api::{config_from_root, ServerConfig};
 
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 #[derive(Parser)]
 #[command(name = "kube-apiserver", about = "Native Kubernetes API on HTTP/3")]
 struct Cli {

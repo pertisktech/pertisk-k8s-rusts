@@ -98,6 +98,11 @@ pub fn watch_get(
         match stream.recv_timeout(Duration::from_secs(3600)) {
             Ok(event) => {
                 let kind = event["type"].as_str().unwrap_or("EVENT");
+                // BOOKMARKs are sync markers (often no timestamps / name); printing
+                // them as Events yields `LAST SEEN=<unknown> TYPE=Normal`.
+                if matches!(kind, "BOOKMARK" | "ERROR") {
+                    continue;
+                }
                 let obj = &event["object"];
                 let ns = obj["metadata"]["namespace"].as_str().unwrap_or("");
                 let name = obj["metadata"]["name"].as_str().unwrap_or("");
@@ -1125,14 +1130,21 @@ fn event_columns(item: &Value) -> String {
     let age = format_age(event_last_seen(item));
     let typ = item["type"].as_str().unwrap_or("Normal");
     let reason = item["reason"].as_str().unwrap_or("");
-    let obj_kind = item["involvedObject"]["kind"].as_str().unwrap_or("");
-    let obj_name = item["involvedObject"]["name"].as_str().unwrap_or("");
+    let regarding = item
+        .get("involvedObject")
+        .or_else(|| item.get("regarding"))
+        .unwrap_or(&Value::Null);
+    let obj_kind = regarding["kind"].as_str().unwrap_or("");
+    let obj_name = regarding["name"].as_str().unwrap_or("");
     let obj = if obj_kind.is_empty() {
         obj_name.to_string()
     } else {
         format!("{}/{obj_name}", obj_kind.to_lowercase())
     };
-    let msg = item["message"].as_str().unwrap_or("");
+    let msg = item["message"]
+        .as_str()
+        .or_else(|| item["note"].as_str())
+        .unwrap_or("");
     format!("{ns}\t{age}\t{typ}\t{reason}\t{obj}\t{msg}")
 }
 
