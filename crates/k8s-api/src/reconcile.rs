@@ -322,58 +322,103 @@ pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiE
             crate::cri::stop_pod(&ns, &name);
             continue;
         }
-        let already = pod["status"]["phase"].as_str() == Some("Running")
+        let phase_running = pod["status"]["phase"].as_str() == Some("Running")
             && pod["status"]["podIP"].as_str().is_some()
             && pod["status"]["containerStatuses"].is_array();
-        let mut ip = pod_ip(&name);
-        let ipv6 = pod_ipv6(&name);
+        let runtime_state = crate::cri::inspect_app_container(&ns, &name);
+        // Only "already" when CRI still shows the container running. Exited
+        // containers must restart (Always) instead of staying Ready forever.
+        let already = phase_running && runtime_state.as_ref().is_some_and(|s| s.running);
+        let host_network = pod["spec"]["hostNetwork"].as_bool().unwrap_or(false);
+        // Prefer live CNI addresses; never invent a second dual-stack pair.
+        let (mut ip, mut ipv6) = if host_network {
+            (host_ip.clone(), host_ipv6.clone().unwrap_or_default())
+        } else {
+            let (cni_v4, cni_v6) = crate::cri::sandbox_network_ips(&ns, &name);
+            (
+                cni_v4.unwrap_or_else(|| {
+                    pod["status"]["podIP"]
+                        .as_str()
+                        .filter(|s| !s.is_empty() && !s.starts_with("10.244."))
+                        .unwrap_or("")
+                        .to_string()
+                }),
+                cni_v6.unwrap_or_default(),
+            )
+        };
         let started_at = pod["status"]["startTime"]
             .as_str()
             .or_else(|| pod["metadata"]["creationTimestamp"].as_str())
             .unwrap_or("2026-01-01T00:00:00Z")
             .to_string();
 
+        let mut restart_count = pod["status"]["containerStatuses"][0]["restartCount"]
+            .as_u64()
+            .unwrap_or(0);
+        let restart_policy = pod["spec"]["restartPolicy"].as_str().unwrap_or("Always");
+        let exited = runtime_state.as_ref().is_some_and(|s| !s.running);
+
         let start_error: Option<(&'static str, String)> = if !already {
-            match crate::cri::start_container(&ns, &name, &pod) {
-                crate::cri::StartOutcome::Started { image, pod_ip: cni_ip } => {
-                    if let Some(real_ip) = cni_ip {
-                        ip = real_ip;
+            if exited && restart_policy == "Always" {
+                restart_count = restart_count.saturating_add(1);
+                // Tear down so recreate picks up fixed env/args (e.g. $(CILIUM_DEBUG)).
+                crate::cri::stop_pod(&ns, &name);
+            }
+            if exited && restart_policy != "Always" {
+                let code = runtime_state
+                    .as_ref()
+                    .and_then(|s| s.exit_code)
+                    .unwrap_or(-1);
+                Some((
+                    "Error",
+                    format!("container exited with code {code} (restartPolicy={restart_policy})"),
+                ))
+            } else {
+                match crate::cri::start_container(&ns, &name, &pod) {
+                    crate::cri::StartOutcome::Started {
+                        image,
+                        pod_ip: cni_ip,
+                        pod_ipv6: cni_v6,
+                    } => {
+                        if let Some(real_ip) = cni_ip {
+                            ip = real_ip;
+                        }
+                        if let Some(real_v6) = cni_v6 {
+                            ipv6 = real_v6;
+                        }
+                        emit_event(
+                            client,
+                            &ns,
+                            "Pod",
+                            &name,
+                            "Pulled",
+                            &format!("Container image \"{image}\" started via host runtime"),
+                            "kubelet",
+                        );
+                        None
                     }
-                    emit_event(
-                        client,
-                        &ns,
-                        "Pod",
-                        &name,
-                        "Pulled",
-                        &format!("Container image \"{image}\" started via host runtime"),
-                        "kubelet",
-                    );
-                    None
+                    crate::cri::StartOutcome::ImagePullError(msg) => {
+                        emit_event(client, &ns, "Pod", &name, "Failed", &msg, "kubelet");
+                        Some(("ImagePullBackOff", msg))
+                    }
+                    crate::cri::StartOutcome::CreateError(msg) => {
+                        emit_event(client, &ns, "Pod", &name, "Failed", &msg, "kubelet");
+                        Some(("CreateContainerError", msg))
+                    }
+                    crate::cri::StartOutcome::NoRuntime => None,
                 }
-                crate::cri::StartOutcome::ImagePullError(msg) => {
-                    emit_event(client, &ns, "Pod", &name, "Failed", &msg, "kubelet");
-                    Some(("ImagePullBackOff", msg))
-                }
-                crate::cri::StartOutcome::CreateError(msg) => {
-                    emit_event(client, &ns, "Pod", &name, "Failed", &msg, "kubelet");
-                    Some(("CreateContainerError", msg))
-                }
-                crate::cri::StartOutcome::NoRuntime => None,
             }
         } else {
             None
         };
 
-        let mut restart_count = pod["status"]["containerStatuses"][0]["restartCount"]
-            .as_u64()
-            .unwrap_or(0);
-        let probe_ready = if already && start_error.is_none() {
+        let probe_ready = if start_error.is_some() {
+            false
+        } else {
             let first = pod["spec"]["containers"].as_array().and_then(|c| c.first());
             first
                 .map(|c| crate::cri::run_probe(&c["readinessProbe"], c, &ip))
                 .unwrap_or(true)
-        } else {
-            start_error.is_none()
         };
 
         let container_statuses: Vec<Value> = pod["spec"]["containers"]
@@ -384,6 +429,23 @@ pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiE
                 let cname = c["name"].as_str().unwrap_or("app");
                 let image = c["image"].as_str().unwrap_or("");
                 if let Some((reason, ref msg)) = start_error {
+                    let state = if reason == "Error" {
+                        json!({
+                            "terminated": {
+                                "exitCode": runtime_state.as_ref().and_then(|s| s.exit_code).unwrap_or(1),
+                                "reason": reason,
+                                "message": msg,
+                                "finishedAt": started_at
+                            }
+                        })
+                    } else {
+                        json!({
+                            "waiting": {
+                                "reason": reason,
+                                "message": msg
+                            }
+                        })
+                    };
                     json!({
                         "name": cname,
                         "image": image,
@@ -391,12 +453,7 @@ pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiE
                         "ready": false,
                         "started": false,
                         "restartCount": restart_count,
-                        "state": {
-                            "waiting": {
-                                "reason": reason,
-                                "message": msg
-                            }
-                        }
+                        "state": state
                     })
                 } else {
                     json!({
@@ -415,11 +472,28 @@ pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiE
                 }
             })
             .collect();
-        let phase = if start_error.is_some() { "Pending" } else { "Running" };
+        let phase = if start_error.as_ref().is_some_and(|(r, _)| *r == "Error") {
+            "Failed"
+        } else if start_error.is_some() {
+            "Pending"
+        } else {
+            "Running"
+        };
         let ready_str = if probe_ready { "True" } else { "False" };
         pod["status"]["phase"] = json!(phase);
+        // Fall back only when CNI has not assigned an address yet.
+        if ip.is_empty() && !host_network {
+            ip = pod_ip(&name);
+        }
         pod["status"]["podIP"] = json!(ip);
-        pod["status"]["podIPs"] = json!([{"ip": ip}, {"ip": ipv6}]);
+        let mut pod_ips = Vec::new();
+        if !ip.is_empty() {
+            pod_ips.push(json!({"ip": ip}));
+        }
+        if !ipv6.is_empty() {
+            pod_ips.push(json!({"ip": ipv6}));
+        }
+        pod["status"]["podIPs"] = json!(pod_ips);
         pod["status"]["hostIP"] = json!(host_ip);
         let mut host_ips = vec![json!({"ip": host_ip})];
         if let Some(ref v6) = host_ipv6 {
@@ -461,13 +535,14 @@ fn ensure_deployment_pods(client: &Client, deployment: &Value) -> Result<usize, 
     let namespace = namespace_of(deployment);
     let name = deployment["metadata"]["name"].as_str().unwrap_or("deploy");
     let labels = template_labels(deployment, name);
-    let containers = deployment["spec"]["template"]["spec"]["containers"].clone();
     let restarted_at = deployment["spec"]["template"]["metadata"]["annotations"]
         ["kubectl.kubernetes.io/restartedAt"]
         .as_str()
         .unwrap_or("");
     let mut created = 0usize;
     let mut ready = 0u64;
+    let mut current = 0u64;
+    let mut updated = 0u64;
     for index in 0..replicas {
         let pod_name = format!("{name}-{index}");
         let path = format!("/api/v1/namespaces/{namespace}/pods/{pod_name}");
@@ -477,17 +552,20 @@ fn ensure_deployment_pods(client: &Client, deployment: &Value) -> Result<usize, 
                 .as_str()
                 .unwrap_or("");
             if pod_restarted == restarted_at {
+                current += 1;
+                updated += 1;
                 if existing["metadata"]["ownerReferences"].is_null() {
                     existing["metadata"]["ownerReferences"] =
                         json!([owner_ref(deployment, "apps/v1", "Deployment")]);
                     let _ = client.put_json(&path, &existing);
                 }
-                if existing["status"]["phase"].as_str() == Some("Running") {
+                if pod_is_ready(&existing) {
                     ready += 1;
                 }
                 continue;
             }
             let _ = client.request("DELETE", &path, &[], std::time::Duration::from_secs(5));
+            crate::cri::stop_pod(&namespace, &pod_name);
         }
         let mut metadata = json!({
             "name": pod_name,
@@ -504,7 +582,7 @@ fn ensure_deployment_pods(client: &Client, deployment: &Value) -> Result<usize, 
             "apiVersion": "v1",
             "kind": "Pod",
             "metadata": metadata,
-            "spec": {"containers": containers},
+            "spec": pod_spec_from_template(&deployment["spec"]["template"]["spec"], None),
             "status": {"phase": "Pending"}
         });
         client.put_json(&path, &pod)?;
@@ -518,23 +596,25 @@ fn ensure_deployment_pods(client: &Client, deployment: &Value) -> Result<usize, 
             "deployment-controller",
         );
         created += 1;
+        current += 1;
+        updated += 1;
     }
     let desired_status = json!({
-        "replicas": replicas,
-        "updatedReplicas": replicas,
+        "replicas": current,
+        "updatedReplicas": updated,
         "readyReplicas": ready,
         "availableReplicas": ready
     });
     if deployment["status"] != desired_status {
-        let mut updated = deployment.clone();
-        updated["status"] = desired_status.clone();
+        let mut updated_obj = deployment.clone();
+        updated_obj["status"] = desired_status.clone();
         let deploy_path = format!("/apis/apps/v1/namespaces/{namespace}/deployments/{name}");
-        let _ = client.put_json(&deploy_path, &updated);
+        let _ = client.put_json(&deploy_path, &updated_obj);
     }
     let rs_name = format!("{name}-rs");
     let rs_path = format!("/apis/apps/v1/namespaces/{namespace}/replicasets/{rs_name}");
     let rs_status = json!({
-        "replicas": replicas,
+        "replicas": current,
         "readyReplicas": ready,
         "availableReplicas": ready
     });
@@ -571,7 +651,6 @@ fn ensure_statefulset_pods(client: &Client, sts: &Value) -> Result<usize, ApiErr
     let name = sts["metadata"]["name"].as_str().unwrap_or("sts");
     let service_name = sts["spec"]["serviceName"].as_str().unwrap_or(name);
     let labels = template_labels(sts, name);
-    let containers = sts["spec"]["template"]["spec"]["containers"].clone();
     let restarted_at = sts["spec"]["template"]["metadata"]["annotations"]
         ["kubectl.kubernetes.io/restartedAt"]
         .as_str()
@@ -583,6 +662,8 @@ fn ensure_statefulset_pods(client: &Client, sts: &Value) -> Result<usize, ApiErr
     let owner = owner_ref(sts, "apps/v1", "StatefulSet");
     let mut created = 0usize;
     let mut ready = 0u64;
+    let mut current = 0u64;
+    let mut updated_count = 0u64;
     for index in 0..replicas {
         let pod_name = format!("{name}-{index}");
         // Create per-pod PVCs from volumeClaimTemplates.
@@ -624,11 +705,14 @@ fn ensure_statefulset_pods(client: &Client, sts: &Value) -> Result<usize, ApiErr
             if pod_restarted != restarted_at {
                 let _ = client.request("DELETE", &path, &[], std::time::Duration::from_secs(5));
                 crate::cri::stop_pod(&namespace, &pod_name);
-            } else if existing["status"]["phase"].as_str() == Some("Running") {
-                ready += 1;
-                continue;
             } else {
-                // Ordered rollout: wait until this ordinal is Running before creating higher ordinals.
+                current += 1;
+                updated_count += 1;
+                if pod_is_ready(&existing) {
+                    ready += 1;
+                    continue;
+                }
+                // Ordered rollout: wait until this ordinal is Ready before creating higher ones.
                 break;
             }
         }
@@ -643,16 +727,15 @@ fn ensure_statefulset_pods(client: &Client, sts: &Value) -> Result<usize, ApiErr
                 "kubectl.kubernetes.io/restartedAt": restarted_at
             });
         }
+        let mut spec = pod_spec_from_template(&sts["spec"]["template"]["spec"], None);
+        spec["hostname"] = json!(pod_name);
+        spec["subdomain"] = json!(service_name);
+        spec["volumes"] = json!(volumes);
         let pod = json!({
             "apiVersion": "v1",
             "kind": "Pod",
             "metadata": metadata,
-            "spec": {
-                "hostname": pod_name,
-                "subdomain": service_name,
-                "containers": containers,
-                "volumes": volumes
-            },
+            "spec": spec,
             "status": {"phase": "Pending"}
         });
         client.put_json(&path, &pod)?;
@@ -666,14 +749,17 @@ fn ensure_statefulset_pods(client: &Client, sts: &Value) -> Result<usize, ApiErr
             "statefulset-controller",
         );
         created += 1;
-        // Ordered rollout: create one ordinal per pass until Running.
+        current += 1;
+        updated_count += 1;
+        // Ordered rollout: create one ordinal per pass until Ready.
         break;
     }
     let desired_status = json!({
-        "replicas": replicas,
+        "replicas": current,
         "readyReplicas": ready,
-        "currentReplicas": replicas,
-        "updatedReplicas": replicas
+        "currentReplicas": current,
+        "updatedReplicas": updated_count,
+        "availableReplicas": ready
     });
     if sts["status"] != desired_status {
         let mut updated = sts.clone();
@@ -760,13 +846,17 @@ fn ensure_daemonset_pods(client: &Client, daemonset: &Value, nodes: &[String]) -
     let namespace = namespace_of(daemonset);
     let name = daemonset["metadata"]["name"].as_str().unwrap_or("daemonset");
     let labels = template_labels(daemonset, name);
-    let containers = daemonset["spec"]["template"]["spec"]["containers"].clone();
     let restarted_at = daemonset["spec"]["template"]["metadata"]["annotations"]
         ["kubectl.kubernetes.io/restartedAt"]
         .as_str()
         .unwrap_or("");
+    let want_host_network = daemonset["spec"]["template"]["spec"]["hostNetwork"]
+        .as_bool()
+        .unwrap_or(false);
     let mut created = 0usize;
     let mut ready = 0u64;
+    let mut current = 0u64;
+    let mut updated = 0u64;
     for node in nodes {
         let pod_name = format!("{name}-{node}");
         let path = format!("/api/v1/namespaces/{namespace}/pods/{pod_name}");
@@ -775,13 +865,17 @@ fn ensure_daemonset_pods(client: &Client, daemonset: &Value, nodes: &[String]) -
                 ["kubectl.kubernetes.io/restartedAt"]
                 .as_str()
                 .unwrap_or("");
-            if pod_restarted == restarted_at {
+            let missing_host_net = want_host_network
+                && existing["spec"]["hostNetwork"].as_bool() != Some(true);
+            if pod_restarted == restarted_at && !missing_host_net {
+                current += 1;
+                updated += 1;
                 if existing["metadata"]["ownerReferences"].is_null() {
                     existing["metadata"]["ownerReferences"] =
                         json!([owner_ref(daemonset, "apps/v1", "DaemonSet")]);
                     let _ = client.put_json(&path, &existing);
                 }
-                if existing["status"]["phase"].as_str() == Some("Running") {
+                if pod_is_ready(&existing) {
                     ready += 1;
                 }
                 continue;
@@ -804,10 +898,10 @@ fn ensure_daemonset_pods(client: &Client, daemonset: &Value, nodes: &[String]) -
             "apiVersion": "v1",
             "kind": "Pod",
             "metadata": metadata,
-            "spec": {
-                "containers": containers,
-                "nodeName": node
-            },
+            "spec": pod_spec_from_template(
+                &daemonset["spec"]["template"]["spec"],
+                Some(node),
+            ),
             "status": {"phase": "Pending"}
         });
         client.put_json(&path, &pod)?;
@@ -821,21 +915,25 @@ fn ensure_daemonset_pods(client: &Client, daemonset: &Value, nodes: &[String]) -
             "daemonset-controller",
         );
         created += 1;
+        current += 1;
+        updated += 1;
     }
     let desired = nodes.len() as u64;
+    let unavailable = desired.saturating_sub(ready);
     let desired_status = json!({
         "desiredNumberScheduled": desired,
-        "currentNumberScheduled": desired,
-        "updatedNumberScheduled": desired,
+        "currentNumberScheduled": current,
+        "updatedNumberScheduled": updated,
         "numberReady": ready,
         "numberAvailable": ready,
+        "numberUnavailable": unavailable,
         "numberMisscheduled": 0
     });
     if daemonset["status"] != desired_status {
-        let mut updated = daemonset.clone();
-        updated["status"] = desired_status;
+        let mut updated_obj = daemonset.clone();
+        updated_obj["status"] = desired_status;
         let ds_path = format!("/apis/apps/v1/namespaces/{namespace}/daemonsets/{name}");
-        let _ = client.put_json(&ds_path, &updated);
+        let _ = client.put_json(&ds_path, &updated_obj);
     }
     Ok(created)
 }
@@ -1297,6 +1395,37 @@ fn template_labels(owner: &Value, name: &str) -> Value {
     Value::Object(labels)
 }
 
+/// Copy the full pod template spec so workloads keep hostNetwork, volumes,
+/// serviceAccountName, tolerations, and probes — not only containers.
+fn pod_spec_from_template(template_spec: &Value, node_name: Option<&str>) -> Value {
+    let mut spec = if template_spec.is_object() {
+        template_spec.clone()
+    } else {
+        json!({})
+    };
+    if let Some(node) = node_name {
+        spec["nodeName"] = json!(node);
+    }
+    spec
+}
+
+/// Ready for workload status: Ready condition True, else all containers ready
+/// while phase is Running. Phase alone is not enough (probes can fail).
+fn pod_is_ready(pod: &Value) -> bool {
+    if let Some(conditions) = pod["status"]["conditions"].as_array() {
+        if let Some(ready) = conditions.iter().find(|c| c["type"] == "Ready") {
+            return ready["status"] == "True";
+        }
+    }
+    if pod["status"]["phase"].as_str() != Some("Running") {
+        return false;
+    }
+    match pod["status"]["containerStatuses"].as_array() {
+        Some(statuses) if !statuses.is_empty() => statuses.iter().all(|c| c["ready"] == true),
+        _ => false,
+    }
+}
+
 fn labels_match(pod_labels: &Value, selector: &serde_json::Map<String, Value>) -> bool {
     let Some(pod_labels) = pod_labels.as_object() else {
         return false;
@@ -1350,10 +1479,3 @@ fn pod_ip(name: &str) -> String {
     format!("10.244.0.{}", (hash % 200) + 2)
 }
 
-fn pod_ipv6(name: &str) -> String {
-    let mut hash = 0u32;
-    for byte in name.bytes() {
-        hash = hash.wrapping_mul(31).wrapping_add(u32::from(byte));
-    }
-    format!("fd00:10:244::{:x}", (hash % 0xfe00) + 2)
-}

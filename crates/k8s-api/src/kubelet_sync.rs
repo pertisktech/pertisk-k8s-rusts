@@ -270,10 +270,18 @@ fn publish_static_pods(client: &Client, root: &Path, node_name: &str) -> Result<
         object["metadata"]["ownerReferences"] = node_owner.clone();
         object["metadata"]["annotations"]["kubernetes.io/config.source"] = json!("file");
         object["metadata"]["annotations"]["kubernetes.io/config.mirror"] = json!("static");
-        let name = object["metadata"]["name"]
+        // Mirror naming: etcd -> etcd-<node>. Shared names collide across HA
+        // control-plane nodes and trip Node authz (GET/UPDATE another node's pod).
+        let base = object["metadata"]["name"]
             .as_str()
             .unwrap_or("static-pod")
             .to_string();
+        let name = if base.ends_with(&format!("-{node_name}")) {
+            base
+        } else {
+            format!("{base}-{node_name}")
+        };
+        object["metadata"]["name"] = json!(name);
         let api_path = object_path(&object).map_err(ApiError::message)?;
         match client.get_json(&api_path) {
             Ok(existing)
@@ -293,7 +301,7 @@ fn publish_static_pods(client: &Client, root: &Path, node_name: &str) -> Result<
                 names.push(name);
                 continue;
             }
-            Err(ApiError::Status { code: 404, .. }) => {}
+            Err(ApiError::Status { code: 404 | 403, .. }) => {}
             Err(err) => return Err(err),
         }
         client.put_json(&api_path, &object)?;

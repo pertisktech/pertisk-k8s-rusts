@@ -228,6 +228,27 @@ fn spawn_on_host_network(
         .spawn()
 }
 
+/// True when this pod is already owned by a host process (static manifests /
+/// mirror pods, or a host-network command whose listen port is bound).
+/// The CRI hook must not create sandboxes for these — that remounts cgroup2
+/// under conflicting SELinux labels and tries to pull official kube images.
+pub(crate) fn host_process_managed(pod: &Value) -> bool {
+    if pod["spec"]["hostNetwork"] != true {
+        return false;
+    }
+    let ann = &pod["metadata"]["annotations"];
+    if ann["kubernetes.io/config.source"].as_str() == Some("file")
+        || ann["kubernetes.io/config.mirror"].is_string()
+    {
+        return true;
+    }
+    pod["spec"]["containers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|c| !occupied_listen_addrs(c).is_empty())
+}
+
 fn occupied_listen_addrs(container: &Value) -> Vec<std::net::SocketAddr> {
     listen_addrs(container)
         .into_iter()
@@ -617,6 +638,31 @@ mod tests {
             listen_addrs(&scheduler),
             vec!["127.0.0.1:10259".parse().unwrap()]
         );
+    }
+
+    #[test]
+    fn static_host_network_pod_is_host_process_managed() {
+        let pod = serde_json::json!({
+            "metadata": {
+                "annotations": {
+                    "kubernetes.io/config.source": "file",
+                    "kubernetes.io/config.mirror": "static"
+                }
+            },
+            "spec": {
+                "hostNetwork": true,
+                "containers": [{"name": "kube-apiserver", "image": "registry.k8s.io/kube-apiserver:v1.38.0"}]
+            }
+        });
+        assert!(host_process_managed(&pod));
+        let workload = serde_json::json!({
+            "metadata": {"annotations": {}},
+            "spec": {
+                "hostNetwork": false,
+                "containers": [{"name": "app", "image": "nginx"}]
+            }
+        });
+        assert!(!host_process_managed(&workload));
     }
 
     #[test]

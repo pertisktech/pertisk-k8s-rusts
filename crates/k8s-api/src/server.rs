@@ -317,6 +317,11 @@ where
         .get(PROTOCOL_HEADER)
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
+    let accept = request
+        .headers()
+        .get("accept")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
     match dispatch(
         &service,
         cert_user,
@@ -325,6 +330,7 @@ where
         &query,
         authorization.as_deref(),
         protocol.as_deref(),
+        accept.as_deref(),
         &body,
     )
     .await
@@ -334,7 +340,11 @@ where
             content_type,
             body,
         } => send_bytes::<C>(&mut stream, status, content_type, &body).await,
-        Dispatch::Watch { path, node } => serve_watch::<C>(service, stream, &path, node).await,
+        Dispatch::Watch {
+            path,
+            node,
+            partial_meta,
+        } => serve_watch::<C>(service, stream, &path, node, partial_meta).await,
     }
 }
 
@@ -347,7 +357,73 @@ enum Dispatch {
     Watch {
         path: String,
         node: Option<String>,
+        partial_meta: bool,
     },
+}
+
+fn wants_partial_object_metadata(accept: Option<&str>) -> bool {
+    accept
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .contains("partialobjectmetadata")
+}
+
+fn to_partial_object_metadata(object: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "PartialObjectMetadata",
+        "apiVersion": "meta.k8s.io/v1",
+        "metadata": object.get("metadata").cloned().unwrap_or(serde_json::json!({}))
+    })
+}
+
+fn watch_bookmark_object(
+    _sample: Option<&serde_json::Value>,
+    resource_version: u64,
+    partial_meta: bool,
+    resource_kind: &str,
+    resource_api_version: &str,
+) -> serde_json::Value {
+    // client-go WatchList / sendInitialEvents requires this annotation on the
+    // terminal BOOKMARK or HasSynced never becomes true.
+    let meta = serde_json::json!({
+        "resourceVersion": resource_version.to_string(),
+        "annotations": {
+            "k8s.io/initial-events-end": "true"
+        }
+    });
+    if partial_meta {
+        return serde_json::json!({
+            "kind": "PartialObjectMetadata",
+            "apiVersion": "meta.k8s.io/v1",
+            "metadata": meta
+        });
+    }
+    // Always type the BOOKMARK as the watched resource. Empty lists used to
+    // fall back to Status/v1, which Cilium rejects (`expectedType=*CiliumNode
+    // actualType=*v1.Status`) so HasSynced never completes.
+    let mut bookmark = serde_json::json!({
+        "kind": resource_kind,
+        "apiVersion": resource_api_version,
+        "metadata": meta
+    });
+    // emberstack/reflector SecretWatcher does `item.Type.StartsWith("helm.sh")`
+    // on every WatchList event, including BOOKMARK. A null Type NRE-loops the
+    // session; give BOOKMARK an empty type so it is ignored harmlessly.
+    if resource_kind == "Secret" {
+        bookmark["type"] = serde_json::json!("");
+    }
+    bookmark
+}
+
+fn list_as_partial_object_metadata(mut list: serde_json::Value) -> serde_json::Value {
+    list["kind"] = serde_json::json!("PartialObjectMetadataList");
+    list["apiVersion"] = serde_json::json!("meta.k8s.io/v1");
+    if let Some(items) = list.get_mut("items").and_then(|v| v.as_array_mut()) {
+        for item in items.iter_mut() {
+            *item = to_partial_object_metadata(item);
+        }
+    }
+    list
 }
 
 async fn dispatch(
@@ -358,6 +434,7 @@ async fn dispatch(
     query: &str,
     authorization: Option<&str>,
     protocol: Option<&str>,
+    accept: Option<&str>,
     body: &[u8],
 ) -> Dispatch {
     if method == "POST" && path == "/api/v1/bootstrap/kubelet" {
@@ -571,6 +648,7 @@ async fn dispatch(
         return Dispatch::Watch {
             path: path.to_string(),
             node,
+            partial_meta: wants_partial_object_metadata(accept),
         };
     }
     let (status, content_type, payload) = if exec::pod_action(path).is_some() {
@@ -581,6 +659,17 @@ async fn dispatch(
             if let Some(user) = &user {
                 if let Some(node) = crate::authz::node_identity(&user.username, &user.groups) {
                     payload = crate::authz::limit_node_view(&payload, node);
+                }
+            }
+            if wants_partial_object_metadata(accept) {
+                if let Ok(list) = serde_json::from_slice::<serde_json::Value>(&payload) {
+                    if list.get("items").is_some() {
+                        payload = serde_json::to_vec(&list_as_partial_object_metadata(list))
+                            .unwrap_or(payload);
+                    } else if list.get("kind").is_some() {
+                        payload = serde_json::to_vec(&to_partial_object_metadata(&list))
+                            .unwrap_or(payload);
+                    }
                 }
             }
         }
@@ -659,9 +748,12 @@ async fn serve_h2_connection(
                 .get(PROTOCOL_HEADER)
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
-            let who = cert_user.as_ref().map(|u| u.username.as_str()).unwrap_or("anonymous");
+            let accept = request
+                .headers()
+                .get("accept")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
             let target = if query.is_empty() { path.clone() } else { format!("{path}?{query}") };
-            eprintln!("[HTTP/2.0 TCP] {method} {target} user={who}");
             let mut body_stream = request.into_body();
             let mut body = Vec::new();
             while let Some(Ok(chunk)) = body_stream.data().await {
@@ -670,6 +762,8 @@ async fn serve_h2_connection(
                 }
                 let _ = body_stream.flow_control().release_capacity(chunk.len());
             }
+            let who = request_user_label(cert_user.as_ref(), authorization.as_deref(), &service);
+            eprintln!("[HTTP/2.0 TCP] {method} {target} user={who}");
             match dispatch(
                 &service,
                 cert_user,
@@ -678,6 +772,7 @@ async fn serve_h2_connection(
                 &query,
                 authorization.as_deref(),
                 protocol.as_deref(),
+                accept.as_deref(),
                 &body,
             )
             .await
@@ -693,8 +788,14 @@ async fn serve_h2_connection(
                         }
                     }
                 }
-                Dispatch::Watch { path, node } => {
-                    let Ok((initial, mut updates)) = service.store.open_watch(&path) else {
+                Dispatch::Watch {
+                    path,
+                    node,
+                    partial_meta,
+                } => {
+                    let Ok((initial, list_rv, kind, api_version, mut updates)) =
+                        service.store.open_watch(&path)
+                    else {
                         let Ok(resp) = http::Response::builder().status(404).body(()) else { return };
                         let _ = respond.send_response(resp, true);
                         return;
@@ -704,13 +805,39 @@ async fn serve_h2_connection(
                         .header("content-type", "application/json")
                         .body(()) else { return };
                     let Ok(mut send) = respond.send_response(resp, false) else { return };
+                    let sample = initial.first().cloned();
+                    let mut max_rv = list_rv;
                     for item in initial {
                         if node.as_deref().is_some_and(|n| !crate::authz::node_sees(&item, n)) {
                             continue;
                         }
-                        if send.send_data(Bytes::from(watch_line("ADDED", &item)), false).is_err() {
+                        if let Some(rv) = item["metadata"]["resourceVersion"]
+                            .as_str()
+                            .and_then(|s| s.parse::<u64>().ok())
+                        {
+                            max_rv = max_rv.max(rv);
+                        }
+                        let obj = if partial_meta {
+                            to_partial_object_metadata(&item)
+                        } else {
+                            item
+                        };
+                        if send.send_data(Bytes::from(watch_line("ADDED", &obj)), false).is_err() {
                             return;
                         }
+                    }
+                    let bookmark = watch_bookmark_object(
+                        sample.as_ref(),
+                        max_rv,
+                        partial_meta,
+                        kind,
+                        api_version,
+                    );
+                    if send
+                        .send_data(Bytes::from(watch_line("BOOKMARK", &bookmark)), false)
+                        .is_err()
+                    {
+                        return;
                     }
                     let mut shutdown = service.shutdown.clone();
                     loop {
@@ -724,7 +851,12 @@ async fn serve_h2_connection(
                                         if node.as_deref().is_some_and(|n| !crate::authz::node_sees(&change.object, n)) {
                                             continue;
                                         }
-                                        if send.send_data(Bytes::from(watch_line(change.action, &change.object)), false).is_err() {
+                                        let obj = if partial_meta {
+                                            to_partial_object_metadata(&change.object)
+                                        } else {
+                                            change.object.clone()
+                                        };
+                                        if send.send_data(Bytes::from(watch_line(change.action, &obj)), false).is_err() {
                                             break;
                                         }
                                     }
@@ -762,6 +894,7 @@ async fn serve_h1_connection(
     let mut content_length = 0usize;
     let mut authorization = None;
     let mut protocol = None;
+    let mut accept = None;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).await.map_err(ApiError::message)? == 0 {
@@ -779,6 +912,8 @@ async fn serve_h1_connection(
                 authorization = Some(v.to_string());
             } else if k.eq_ignore_ascii_case(PROTOCOL_HEADER) {
                 protocol = Some(v.to_string());
+            } else if k.eq_ignore_ascii_case("accept") {
+                accept = Some(v.to_string());
             }
         }
     }
@@ -796,6 +931,7 @@ async fn serve_h1_connection(
         &query,
         authorization.as_deref(),
         protocol.as_deref(),
+        accept.as_deref(),
         &body,
     )
     .await
@@ -809,8 +945,14 @@ async fn serve_h1_connection(
             tls.write_all(&body).await.map_err(ApiError::message)?;
             tls.flush().await.map_err(ApiError::message)?;
         }
-        Dispatch::Watch { path, node } => {
-            let Ok((initial, mut updates)) = service.store.open_watch(&path) else {
+        Dispatch::Watch {
+            path,
+            node,
+            partial_meta,
+        } => {
+            let Ok((initial, list_rv, kind, api_version, mut updates)) =
+                service.store.open_watch(&path)
+            else {
                 tls.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
                     .await
                     .map_err(ApiError::message)?;
@@ -819,11 +961,38 @@ async fn serve_h1_connection(
             tls.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n")
                 .await
                 .map_err(ApiError::message)?;
+            let sample = initial.first().cloned();
+            let mut max_rv = list_rv;
             for item in initial {
                 if node.as_deref().is_some_and(|n| !crate::authz::node_sees(&item, n)) {
                     continue;
                 }
-                let line = watch_line("ADDED", &item);
+                if let Some(rv) = item["metadata"]["resourceVersion"]
+                    .as_str()
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    max_rv = max_rv.max(rv);
+                }
+                let obj = if partial_meta {
+                    to_partial_object_metadata(&item)
+                } else {
+                    item
+                };
+                let line = watch_line("ADDED", &obj);
+                let chunk = format!("{:x}\r\n", line.len());
+                tls.write_all(chunk.as_bytes()).await.map_err(ApiError::message)?;
+                tls.write_all(&line).await.map_err(ApiError::message)?;
+                tls.write_all(b"\r\n").await.map_err(ApiError::message)?;
+            }
+            {
+                let bookmark_obj = watch_bookmark_object(
+                    sample.as_ref(),
+                    max_rv,
+                    partial_meta,
+                    kind,
+                    api_version,
+                );
+                let line = watch_line("BOOKMARK", &bookmark_obj);
                 let chunk = format!("{:x}\r\n", line.len());
                 tls.write_all(chunk.as_bytes()).await.map_err(ApiError::message)?;
                 tls.write_all(&line).await.map_err(ApiError::message)?;
@@ -842,7 +1011,12 @@ async fn serve_h1_connection(
                                 if node.as_deref().is_some_and(|n| !crate::authz::node_sees(&change.object, n)) {
                                     continue;
                                 }
-                                let line = watch_line(change.action, &change.object);
+                                let obj = if partial_meta {
+                                    to_partial_object_metadata(&change.object)
+                                } else {
+                                    change.object.clone()
+                                };
+                                let line = watch_line(change.action, &obj);
                                 let chunk = format!("{:x}\r\n", line.len());
                                 if tls.write_all(chunk.as_bytes()).await.is_err()
                                     || tls.write_all(&line).await.is_err()
@@ -880,6 +1054,23 @@ fn public_request(method: &str, path: &str) -> bool {
 struct User {
     username: String,
     groups: Vec<String>,
+}
+
+/// Label for access logs: prefer client-cert identity, else bearer SA, else anonymous.
+fn request_user_label(
+    cert_user: Option<&User>,
+    authorization: Option<&str>,
+    service: &Service,
+) -> String {
+    if let Some(user) = cert_user {
+        return user.username.clone();
+    }
+    if let Some(token) = bearer(authorization) {
+        return service_account_user(service, token)
+            .map(|u| u.username)
+            .unwrap_or_else(|| "invalid-token".into());
+    }
+    "anonymous".into()
 }
 
 fn cert_user(connection: &quinn::Connection) -> Option<User> {
@@ -1157,13 +1348,14 @@ async fn serve_watch<C>(
     mut stream: h3::server::RequestStream<C::BidiStream, Bytes>,
     path: &str,
     node: Option<String>,
+    partial_meta: bool,
 ) -> Result<(), ApiError>
 where
     C: h3::quic::Connection<Bytes>,
 {
     let mut shutdown = service.shutdown.clone();
     let opened = service.store.open_watch(path);
-    let (items, mut events) = match opened {
+    let (items, list_rv, kind, api_version, mut events) = match opened {
         Ok(opened) => opened,
         Err((status, payload)) => {
             let response = http::Response::builder()
@@ -1183,16 +1375,46 @@ where
         .body(())
         .map_err(ApiError::message)?;
     stream.send_response(response).await.map_err(ApiError::message)?;
+    let sample = items.first().cloned();
+    let mut max_rv = list_rv;
     for object in items {
         if node.as_deref().is_some_and(|name| !crate::authz::node_sees(&object, name)) {
             continue;
         }
+        if let Some(rv) = object["metadata"]["resourceVersion"]
+            .as_str()
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            max_rv = max_rv.max(rv);
+        }
+        let object = if partial_meta {
+            to_partial_object_metadata(&object)
+        } else {
+            object
+        };
         let line = crate::store::Change {
             action: "ADDED",
             object,
         }
         .line();
         if stream.send_data(Bytes::from(line)).await.is_err() {
+            return Ok(());
+        }
+    }
+    // client-go / Cilium wait for BOOKMARK after sendInitialEvents / list+watch.
+    {
+        let bookmark = crate::store::Change {
+            action: "BOOKMARK",
+            object: watch_bookmark_object(
+                sample.as_ref(),
+                max_rv,
+                partial_meta,
+                kind,
+                api_version,
+            ),
+        }
+        .line();
+        if stream.send_data(Bytes::from(bookmark)).await.is_err() {
             return Ok(());
         }
     }
@@ -1214,7 +1436,16 @@ where
                 {
                     continue;
                 }
-                if stream.send_data(Bytes::from(event.line())).await.is_err() {
+                let line = if partial_meta {
+                    crate::store::Change {
+                        action: event.action,
+                        object: to_partial_object_metadata(&event.object),
+                    }
+                    .line()
+                } else {
+                    event.line()
+                };
+                if stream.send_data(Bytes::from(line)).await.is_err() {
                     return Ok(());
                 }
             }
@@ -1508,6 +1739,10 @@ fn pod_log_bytes(service: &Service, namespace: &str, name: &str) -> Vec<u8> {
         if let Ok(file) = std::fs::read(dir.join(namespace).join(name).join("log")) {
             body.extend(file);
         }
+    }
+    let cri = crate::cri::read_pod_logs(namespace, name);
+    if !cri.is_empty() {
+        body.extend(cri);
     }
     let logs = service.logs.lock().unwrap_or_else(|err| err.into_inner());
     if let Some(extra) = logs.get(&(namespace.to_string(), name.to_string())) {

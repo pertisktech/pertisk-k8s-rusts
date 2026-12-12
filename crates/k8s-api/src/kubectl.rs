@@ -900,9 +900,9 @@ fn table(list: &Value, wide: bool) -> String {
         }
     } else if kind == "PodList" {
         if wide {
-            lines.push("NAMESPACE\tNAME\tSTATUS\tAGE\tIP\tNODE".to_string());
+            lines.push("NAMESPACE\tNAME\tREADY\tSTATUS\tAGE\tIP\tNODE".to_string());
         } else {
-            lines.push("NAMESPACE\tNAME\tSTATUS\tAGE\tNODE".to_string());
+            lines.push("NAMESPACE\tNAME\tREADY\tSTATUS\tAGE\tNODE".to_string());
         }
         for item in items {
             let age = format_age(
@@ -910,11 +910,13 @@ fn table(list: &Value, wide: bool) -> String {
                     .as_str()
                     .unwrap_or(""),
             );
+            let ready = pod_ready_cells(item);
             if wide {
                 lines.push(format!(
-                    "{}\t{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     item["metadata"]["namespace"].as_str().unwrap_or(""),
                     item["metadata"]["name"].as_str().unwrap_or(""),
+                    ready,
                     item["status"]["phase"].as_str().unwrap_or("Pending"),
                     age,
                     item["status"]["podIP"].as_str().unwrap_or("<none>"),
@@ -922,14 +924,60 @@ fn table(list: &Value, wide: bool) -> String {
                 ));
             } else {
                 lines.push(format!(
-                    "{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}",
                     item["metadata"]["namespace"].as_str().unwrap_or(""),
                     item["metadata"]["name"].as_str().unwrap_or(""),
+                    ready,
                     item["status"]["phase"].as_str().unwrap_or("Pending"),
                     age,
                     item["spec"]["nodeName"].as_str().unwrap_or("<none>")
                 ));
             }
+        }
+    } else if kind == "DaemonSetList" {
+        lines.push("NAMESPACE\tNAME\tDESIRED\tCURRENT\tREADY\tUP-TO-DATE\tAVAILABLE\tAGE".to_string());
+        for item in items {
+            let status = &item["status"];
+            lines.push(format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                item["metadata"]["namespace"].as_str().unwrap_or(""),
+                item["metadata"]["name"].as_str().unwrap_or(""),
+                status["desiredNumberScheduled"].as_u64().unwrap_or(0),
+                status["currentNumberScheduled"].as_u64().unwrap_or(0),
+                status["numberReady"].as_u64().unwrap_or(0),
+                status["updatedNumberScheduled"].as_u64().unwrap_or(0),
+                status["numberAvailable"].as_u64().unwrap_or(0),
+                format_age(item["metadata"]["creationTimestamp"].as_str().unwrap_or(""))
+            ));
+        }
+    } else if kind == "StatefulSetList" {
+        lines.push("NAMESPACE\tNAME\tREADY\tAGE".to_string());
+        for item in items {
+            let desired = item["spec"]["replicas"].as_u64().unwrap_or(1);
+            let ready = item["status"]["readyReplicas"].as_u64().unwrap_or(0);
+            lines.push(format!(
+                "{}\t{}\t{ready}/{desired}\t{}",
+                item["metadata"]["namespace"].as_str().unwrap_or(""),
+                item["metadata"]["name"].as_str().unwrap_or(""),
+                format_age(item["metadata"]["creationTimestamp"].as_str().unwrap_or(""))
+            ));
+        }
+    } else if kind == "DeploymentList" || kind == "ReplicaSetList" {
+        lines.push("NAMESPACE\tNAME\tREADY\tUP-TO-DATE\tAVAILABLE\tAGE".to_string());
+        for item in items {
+            let desired = item["spec"]["replicas"]
+                .as_u64()
+                .or_else(|| item["status"]["replicas"].as_u64())
+                .unwrap_or(1);
+            let ready = item["status"]["readyReplicas"].as_u64().unwrap_or(0);
+            let updated = item["status"]["updatedReplicas"].as_u64().unwrap_or(ready);
+            let available = item["status"]["availableReplicas"].as_u64().unwrap_or(ready);
+            lines.push(format!(
+                "{}\t{}\t{ready}/{desired}\t{updated}\t{available}\t{}",
+                item["metadata"]["namespace"].as_str().unwrap_or(""),
+                item["metadata"]["name"].as_str().unwrap_or(""),
+                format_age(item["metadata"]["creationTimestamp"].as_str().unwrap_or(""))
+            ));
         }
     } else {
         lines.push("NAMESPACE\tNAME".to_string());
@@ -978,6 +1026,23 @@ fn event_columns(item: &Value) -> String {
 
 fn format_event_row(item: &Value) -> String {
     event_columns(item).replace('\t', "   ")
+}
+
+fn pod_ready_cells(pod: &Value) -> String {
+    let statuses = pod["status"]["containerStatuses"].as_array();
+    let total = statuses
+        .map(|s| s.len())
+        .filter(|n| *n > 0)
+        .unwrap_or_else(|| {
+            pod["spec"]["containers"]
+                .as_array()
+                .map(|c| c.len())
+                .unwrap_or(0)
+        });
+    let ready = statuses
+        .map(|s| s.iter().filter(|c| c["ready"] == true).count())
+        .unwrap_or(0);
+    format!("{ready}/{total}")
 }
 
 fn format_age(rfc3339: &str) -> String {

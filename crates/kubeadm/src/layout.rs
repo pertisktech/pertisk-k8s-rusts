@@ -86,7 +86,9 @@ pub fn image_tag(version: &str) -> String {
 }
 
 /// First usable address of an IPv4 service CIDR. `10.96.0.0/12` becomes `10.96.0.1`.
+/// Dual-stack lists (`v4,v6`) use the first (IPv4) CIDR.
 pub fn kubernetes_service_ip(cidr: &str) -> String {
+    let cidr = cidr.split(',').next().unwrap_or(cidr).trim();
     let Some((address, _)) = cidr.split_once('/') else {
         return "10.96.0.1".to_string();
     };

@@ -260,7 +260,33 @@ fn pod_assigned(body: &[u8], node: &str) -> bool {
 }
 
 fn non_resource(path: &str) -> bool {
-    matches!(path, "/healthz" | "/readyz" | "/livez" | "/version")
+    // Upstream grants these to system:authenticated via system:discovery /
+    // system:public-info-viewer. Treat them as non-resource so any
+    // authenticated principal (including ServiceAccounts) can reach them.
+    // Clients (csharp k8s client) often request `/version/` with a trailing slash.
+    let path = path.trim_end_matches('/');
+    let path = if path.is_empty() { "/" } else { path };
+    if matches!(
+        path,
+        "/healthz"
+            | "/readyz"
+            | "/livez"
+            | "/version"
+            | "/api"
+            | "/api/v1"
+            | "/apis"
+            | "/openapi/v2"
+            | "/openapi/v3"
+    ) || path.starts_with("/openapi/v3/")
+    {
+        return true;
+    }
+    // Group/version discovery only: /apis/apps or /apis/apps/v1 — not /apis/apps/v1/deployments.
+    if let Some(rest) = path.strip_prefix("/apis/") {
+        let segments = rest.split('/').filter(|s| !s.is_empty()).count();
+        return matches!(segments, 1 | 2);
+    }
+    false
 }
 
 fn cluster_admin(username: &str, groups: &[String]) -> bool {
@@ -406,6 +432,8 @@ fn attributes(method: &str, path: &str, query: &str) -> Option<Attrs> {
         }
         [plural] => ("", (*plural).to_string(), true, ""),
         [plural, name] => ("", (*plural).to_string(), false, *name),
+        // Cluster-scoped subresources: /api/v1/nodes/x/status, /apis/cilium.io/v2/ciliumnodes/x/status
+        [plural, name, sub] => ("", format!("{plural}/{sub}"), false, *name),
         _ => return None,
     };
     Some(Attrs {
@@ -447,6 +475,55 @@ fn forbidden(message: String) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cluster_scoped_status_subresource_is_recognized() {
+        let attrs = attributes(
+            "PUT",
+            "/apis/cilium.io/v2/ciliumnodes/k8s-rust-worker-2/status",
+            "",
+        )
+        .expect("status subresource");
+        assert_eq!(attrs.resource, "ciliumnodes/status");
+        assert_eq!(attrs.name, "k8s-rust-worker-2");
+        assert_eq!(attrs.verb, "update");
+        assert_eq!(attrs.group, "cilium.io");
+
+        let attrs = attributes("PATCH", "/api/v1/nodes/k8s-rust-worker-2/status", "")
+            .expect("node status");
+        assert_eq!(attrs.resource, "nodes/status");
+        assert_eq!(attrs.verb, "patch");
+    }
+
+    #[test]
+    fn authenticated_users_reach_discovery_and_version() {
+        let store = Store::default();
+        let groups = vec!["system:serviceaccounts".into(), "system:authenticated".into()];
+        let user = "system:serviceaccount:kube-system:reflector";
+        for path in [
+            "/version",
+            "/version/",
+            "/api",
+            "/api/v1",
+            "/apis",
+            "/apis/apps",
+            "/apis/apps/v1",
+        ] {
+            assert!(
+                allowed(&store, user, &groups, "GET", path, "", b""),
+                "expected allow for {path}"
+            );
+        }
+        assert!(!allowed(
+            &store,
+            user,
+            &groups,
+            "GET",
+            "/apis/apps/v1/deployments",
+            "",
+            b""
+        ));
+    }
 
     #[test]
     fn a_service_account_needs_a_binding_and_admin_does_not() {

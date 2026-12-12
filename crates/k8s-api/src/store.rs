@@ -142,7 +142,23 @@ impl Store {
             endpoint,
         };
         store.backfill_namespace_timestamps();
+        store.reload_crds_from_store();
         Ok(store)
+    }
+
+    /// Re-register CRD API routes after process restart (dynamic_crds is in-memory).
+    fn reload_crds_from_store(&self) {
+        let Ok(found) = self.etcd.range_prefix("/registry/customresourcedefinitions/") else {
+            return;
+        };
+        for item in found {
+            let Ok(object) = serde_json::from_slice::<Value>(&item.value) else {
+                continue;
+            };
+            if object["kind"] == "CustomResourceDefinition" {
+                register_crd(&object);
+            }
+        }
     }
 
     /// Give namespaces created before `creationTimestamp` tracking a persisted timestamp.
@@ -172,25 +188,29 @@ impl Store {
 
     pub(crate) fn connect(addr: std::net::SocketAddr) -> Result<Self, crate::ApiError> {
         let etcd = EtcdClient::connect(addr)?;
-        Ok(Self {
+        let store = Self {
             etcd,
             server: None,
             gate: Mutex::new(()),
             watchers: Mutex::new(Vec::new()),
             endpoint: addr,
-        })
+        };
+        store.reload_crds_from_store();
+        Ok(store)
     }
 
     pub(crate) fn ephemeral() -> Result<Self, crate::ApiError> {
         let (server, etcd) = etcd::ephemeral()?;
         let endpoint = server.addr();
-        Ok(Self {
+        let store = Self {
             etcd,
             server: Some(server),
             gate: Mutex::new(()),
             watchers: Mutex::new(Vec::new()),
             endpoint,
-        })
+        };
+        store.reload_crds_from_store();
+        Ok(store)
     }
 
     pub fn etcd_addr(&self) -> std::net::SocketAddr {
@@ -535,7 +555,15 @@ impl Store {
         let mut object: Value = if body.starts_with(b"k8s\0") {
             match decode_k8s_protobuf(body) {
                 Some(value) => value,
-                None => return status(400, "invalid protobuf payload".into()),
+                // 415 so clients that negotiate content-type can fall back to JSON
+                // (e.g. Cilium CRD installer). Incomplete protobuf must never be stored.
+                None => {
+                    return status(
+                        415,
+                        "protobuf encoding is not supported for this resource; use application/json"
+                            .into(),
+                    )
+                }
             }
         } else {
             match serde_json::from_slice(body) {
@@ -850,10 +878,15 @@ impl Store {
 
     /// Subscribe before copying the collection so a write cannot land between
     /// the snapshot and the live stream without being queued.
+    ///
+    /// Returns `(items, list_resource_version, kind, api_version, events)`.
+    /// `kind`/`api_version` are required for empty-list BOOKMARKs — client-go
+    /// rejects a BOOKMARK typed as `Status` when watching another resource.
     pub(crate) fn open_watch(
         &self,
         path: &str,
-    ) -> Result<(Vec<Value>, Receiver<Change>), (u16, Vec<u8>)> {
+    ) -> Result<(Vec<Value>, u64, &'static str, &'static str, Receiver<Change>), (u16, Vec<u8>)>
+    {
         let (resource, namespace) = match route(path) {
             Some(Target::List(resource, namespace)) => (resource, namespace),
             Some(_) => return Err(status(400, "watch requires a collection".into())),
@@ -862,8 +895,18 @@ impl Store {
         let _gate = self.lock();
         let events = self.subscribe(resource.kind, &namespace);
         let list = self.list(resource, &namespace).map_err(etcd_status)?;
+        let list_rv = list["metadata"]["resourceVersion"]
+            .as_str()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
         let items = list["items"].as_array().cloned().unwrap_or_default();
-        Ok((items, events))
+        Ok((
+            items,
+            list_rv,
+            resource.kind,
+            resource.api_version,
+            events,
+        ))
     }
 
     fn subscribe(&self, kind: &str, namespace: &str) -> Receiver<Change> {
@@ -1031,6 +1074,78 @@ fn dynamic_crds() -> &'static Mutex<Vec<Resource>> {
     CRDS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+fn ensure_crd_status(crd: &mut Value) {
+    let plural = crd["spec"]["names"]["plural"].as_str().unwrap_or("").to_string();
+    let singular = crd["spec"]["names"]["singular"]
+        .as_str()
+        .unwrap_or(plural.trim_end_matches('s'))
+        .to_string();
+    let kind = crd["spec"]["names"]["kind"].as_str().unwrap_or("").to_string();
+    let list_kind = crd["spec"]["names"]["listKind"]
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if kind.is_empty() {
+                String::new()
+            } else {
+                format!("{kind}List")
+            }
+        });
+    let short_names = crd["spec"]["names"]["shortNames"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let categories = crd["spec"]["names"]["categories"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let stored: Vec<Value> = crd["spec"]["versions"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter(|v| v["storage"].as_bool().unwrap_or(false) || v["served"].as_bool().unwrap_or(true))
+                .filter_map(|v| v["name"].as_str().map(|s| json!(s)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let stored = if stored.is_empty() {
+        crd["spec"]["versions"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|v| v["name"].as_str())
+            .map(|s| vec![json!(s)])
+            .unwrap_or_default()
+    } else {
+        stored
+    };
+    if !crd["status"].is_object() {
+        crd["status"] = json!({});
+    }
+    crd["status"]["acceptedNames"] = json!({
+        "plural": plural,
+        "singular": singular,
+        "kind": kind,
+        "listKind": list_kind,
+        "shortNames": short_names,
+        "categories": categories,
+    });
+    crd["status"]["storedVersions"] = json!(stored);
+    crd["status"]["conditions"] = json!([
+        {
+            "type": "Established",
+            "status": "True",
+            "reason": "InitialNamesAccepted",
+            "message": "the initial names have been accepted"
+        },
+        {
+            "type": "NamesAccepted",
+            "status": "True",
+            "reason": "NoConflicts",
+            "message": "no conflicts found"
+        }
+    ]);
+}
+
 fn register_crd(crd: &Value) {
     let Some(group) = crd["spec"]["group"].as_str() else { return };
     let Some(plural) = crd["spec"]["names"]["plural"].as_str() else { return };
@@ -1095,18 +1210,41 @@ fn api_versions_body() -> Value {
 }
 
 fn api_group_body(group: &str) -> Value {
-    let version = if group == "metrics.k8s.io" {
-        "v1beta1"
-    } else {
-        "v1"
-    };
-    let gv = format!("{group}/{version}");
+    let mut versions: Vec<&str> = Vec::new();
+    for resource in RESOURCES {
+        if let Some((g, ver)) = resource.api_version.split_once('/') {
+            if g == group && !versions.contains(&ver) {
+                versions.push(ver);
+            }
+        }
+    }
+    for resource in dynamic_crds().lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        if let Some((g, ver)) = resource.api_version.split_once('/') {
+            if g == group && !versions.contains(&ver) {
+                versions.push(ver);
+            }
+        }
+    }
+    if group == "metrics.k8s.io" && !versions.contains(&"v1beta1") {
+        versions.push("v1beta1");
+    }
+    if versions.is_empty() {
+        versions.push("v1");
+    }
+    let preferred = versions[0];
+    let version_objs: Vec<Value> = versions
+        .iter()
+        .map(|ver| {
+            let gv = format!("{group}/{ver}");
+            json!({ "groupVersion": gv, "version": *ver })
+        })
+        .collect();
     json!({
         "kind": "APIGroup",
         "apiVersion": "v1",
         "name": group,
-        "versions": [{ "groupVersion": gv, "version": version }],
-        "preferredVersion": { "groupVersion": gv, "version": version }
+        "versions": version_objs,
+        "preferredVersion": { "groupVersion": format!("{group}/{preferred}"), "version": preferred }
     })
 }
 
@@ -1326,7 +1464,16 @@ pub(crate) fn now_rfc3339() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    unix_secs_rfc3339(secs as i64)
+}
+
+fn unix_secs_rfc3339(secs: i64) -> String {
+    unix_secs_rfc3339_frac(secs, false)
+}
+
+fn unix_secs_rfc3339_frac(secs: i64, micros: bool) -> String {
     // Simple UTC ISO-8601 timestamp without extra crate dependencies.
+    let secs = secs.max(0) as u64;
     let days = secs / 86400;
     let rem = secs % 86400;
     let h = rem / 3600;
@@ -1342,7 +1489,12 @@ pub(crate) fn now_rfc3339() -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let mo = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if mo <= 2 { y + 1 } else { y };
-    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
+    if micros {
+        // client-go protobuf Time JSON expects microsecond precision.
+        format!("{y:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}.000000Z")
+    } else {
+        format!("{y:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
+    }
 }
 
 fn storage_key(resource: Resource, namespace: &str, name: &str) -> String {
@@ -1370,6 +1522,7 @@ fn stamp(mut object: Value, revision: u64) -> Value {
         ensure_service_dual_stack(&mut object);
     }
     if object["kind"] == "CustomResourceDefinition" {
+        ensure_crd_status(&mut object);
         register_crd(&object);
     }
     let meta = object
@@ -1824,6 +1977,133 @@ fn pb_map_entry(data: &[u8]) -> Option<(String, Vec<u8>)> {
     (!k.is_empty()).then_some((k, v))
 }
 
+fn decode_object_meta(bytes: &[u8]) -> serde_json::Map<String, Value> {
+    let mut meta = serde_json::Map::new();
+    let mut labels = serde_json::Map::new();
+    let mut annotations = serde_json::Map::new();
+    for (mf, mb) in pb_fields(bytes) {
+        match mf {
+            1 => {
+                meta.insert("name".into(), json!(String::from_utf8_lossy(&mb)));
+            }
+            2 => {
+                meta.insert("generateName".into(), json!(String::from_utf8_lossy(&mb)));
+            }
+            3 => {
+                meta.insert("namespace".into(), json!(String::from_utf8_lossy(&mb)));
+            }
+            5 => {
+                meta.insert("uid".into(), json!(String::from_utf8_lossy(&mb)));
+            }
+            6 => {
+                meta.insert(
+                    "resourceVersion".into(),
+                    json!(String::from_utf8_lossy(&mb)),
+                );
+            }
+            11 => {
+                if let Some((k, v)) = pb_map_entry(&mb) {
+                    labels.insert(k, json!(String::from_utf8_lossy(&v)));
+                }
+            }
+            12 => {
+                if let Some((k, v)) = pb_map_entry(&mb) {
+                    annotations.insert(k, json!(String::from_utf8_lossy(&v)));
+                }
+            }
+            _ => {}
+        }
+    }
+    if !labels.is_empty() {
+        meta.insert("labels".into(), Value::Object(labels));
+    }
+    if !annotations.is_empty() {
+        meta.insert("annotations".into(), Value::Object(annotations));
+    }
+    meta
+}
+
+fn pb_time_rfc3339(bytes: &[u8]) -> Option<String> {
+    let mut seconds: i64 = 0;
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let Some(tag) = pb_varint(bytes, &mut pos) else {
+            break;
+        };
+        let field = (tag >> 3) as u32;
+        let wire = (tag & 7) as u8;
+        match (field, wire) {
+            (1, 0) => {
+                seconds = pb_varint(bytes, &mut pos)? as i64;
+            }
+            (2, 0) => {
+                let _ = pb_varint(bytes, &mut pos)?;
+            }
+            (_, 2) => {
+                let len = pb_varint(bytes, &mut pos)? as usize;
+                pos = (pos + len).min(bytes.len());
+            }
+            (_, 1) => pos = (pos + 8).min(bytes.len()),
+            (_, 5) => pos = (pos + 4).min(bytes.len()),
+            _ => break,
+        }
+    }
+    Some(unix_secs_rfc3339_frac(seconds, true))
+}
+
+fn decode_lease_spec(bytes: &[u8]) -> serde_json::Map<String, Value> {
+    let mut spec = serde_json::Map::new();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let Some(tag) = pb_varint(bytes, &mut pos) else {
+            break;
+        };
+        let field = (tag >> 3) as u32;
+        let wire = (tag & 7) as u8;
+        match (field, wire) {
+            (1, 2) => {
+                let len = pb_varint(bytes, &mut pos).unwrap_or(0) as usize;
+                let end = (pos + len).min(bytes.len());
+                spec.insert(
+                    "holderIdentity".into(),
+                    json!(String::from_utf8_lossy(&bytes[pos..end])),
+                );
+                pos = end;
+            }
+            (2, 0) => {
+                if let Some(v) = pb_varint(bytes, &mut pos) {
+                    spec.insert("leaseDurationSeconds".into(), json!(v as i64));
+                }
+            }
+            (3, 2) | (4, 2) => {
+                let len = pb_varint(bytes, &mut pos).unwrap_or(0) as usize;
+                let end = (pos + len).min(bytes.len());
+                let key = if field == 3 { "acquireTime" } else { "renewTime" };
+                if let Some(ts) = pb_time_rfc3339(&bytes[pos..end]) {
+                    spec.insert(key.into(), json!(ts));
+                }
+                pos = end;
+            }
+            (5, 0) => {
+                if let Some(v) = pb_varint(bytes, &mut pos) {
+                    spec.insert("leaseTransitions".into(), json!(v as i64));
+                }
+            }
+            (_, 2) => {
+                let len = pb_varint(bytes, &mut pos).unwrap_or(0) as usize;
+                pos = (pos + len).min(bytes.len());
+            }
+            (_, 0) => {
+                let _ = pb_varint(bytes, &mut pos);
+            }
+            (_, 1) => pos = (pos + 8).min(bytes.len()),
+            (_, 5) => pos = (pos + 4).min(bytes.len()),
+            _ => break,
+        }
+    }
+    spec
+}
+
 fn decode_k8s_protobuf(body: &[u8]) -> Option<Value> {
     let inner = body.strip_prefix(b"k8s\0")?;
     let mut api_version = String::from("v1");
@@ -1842,41 +2122,34 @@ fn decode_k8s_protobuf(body: &[u8]) -> Option<Value> {
             raw = bytes;
         }
     }
+    // ConfigMap/Secret and Lease are the protobuf kinds we decode. Other kinds
+    // (especially CustomResourceDefinition) must not be accepted — a partial
+    // decode used to store a fake `data` map and drop `spec`.
+    if kind != "ConfigMap" && kind != "Secret" && kind != "Lease" {
+        return None;
+    }
+
     let mut meta = serde_json::Map::new();
-    let mut labels = serde_json::Map::new();
-    let mut annotations = serde_json::Map::new();
     let mut data_map = serde_json::Map::new();
     let mut secret_type = String::new();
+    let mut lease_spec = serde_json::Map::new();
+
     for (f, bytes) in pb_fields(&raw) {
         match f {
             1 => {
-                for (mf, mb) in pb_fields(&bytes) {
-                    match mf {
-                        1 => {
-                            meta.insert("name".into(), json!(String::from_utf8_lossy(&mb)));
-                        }
-                        3 => {
-                            meta.insert("namespace".into(), json!(String::from_utf8_lossy(&mb)));
-                        }
-                        11 => {
-                            if let Some((k, v)) = pb_map_entry(&mb) {
-                                labels.insert(k, json!(String::from_utf8_lossy(&v)));
-                            }
-                        }
-                        12 => {
-                            if let Some((k, v)) = pb_map_entry(&mb) {
-                                annotations.insert(k, json!(String::from_utf8_lossy(&v)));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+                meta = decode_object_meta(&bytes);
+            }
+            2 if kind == "Lease" => {
+                lease_spec = decode_lease_spec(&bytes);
             }
             2 => {
                 if let Some((k, v)) = pb_map_entry(&bytes) {
                     use base64::Engine as _;
                     if kind == "Secret" {
-                        data_map.insert(k, json!(base64::engine::general_purpose::STANDARD.encode(v)));
+                        data_map.insert(
+                            k,
+                            json!(base64::engine::general_purpose::STANDARD.encode(v)),
+                        );
                     } else {
                         data_map.insert(k, json!(String::from_utf8_lossy(&v)));
                     }
@@ -1888,18 +2161,16 @@ fn decode_k8s_protobuf(body: &[u8]) -> Option<Value> {
             _ => {}
         }
     }
-    if !labels.is_empty() {
-        meta.insert("labels".into(), Value::Object(labels));
-    }
-    if !annotations.is_empty() {
-        meta.insert("annotations".into(), Value::Object(annotations));
-    }
+
     let mut obj = serde_json::Map::new();
     obj.insert("apiVersion".into(), json!(api_version));
     if !kind.is_empty() {
         obj.insert("kind".into(), json!(kind));
     }
     obj.insert("metadata".into(), Value::Object(meta));
+    if kind == "Lease" {
+        obj.insert("spec".into(), Value::Object(lease_spec));
+    }
     if !data_map.is_empty() {
         obj.insert("data".into(), Value::Object(data_map));
     }
@@ -1976,7 +2247,8 @@ mod tests {
     #[test]
     fn identical_put_does_not_bump_resource_version_or_notify() {
         let store = Store::default();
-        let (_snapshot, mut events) = store.open_watch("/api/v1/configmaps").unwrap();
+        let (_snapshot, _list_rv, _kind, _api_version, mut events) =
+            store.open_watch("/api/v1/configmaps").unwrap();
         let body = br#"{"metadata":{"name":"kubeadm-config","namespace":"kube-system"}}"#;
         let (code, created) = store.handle(
             "PUT",
