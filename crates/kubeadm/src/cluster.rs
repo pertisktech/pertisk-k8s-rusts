@@ -332,6 +332,22 @@ pub fn mark_control_plane(options: &RunOptions) -> Result<(), PhaseError> {
     };
     node["metadata"]["labels"]["node-role.kubernetes.io/control-plane"] = json!("");
     node["metadata"]["name"] = json!(options.node_name);
+    // Match upstream kubeadm: keep regular workloads off control-plane nodes.
+    if !node["spec"].is_object() {
+        node["spec"] = json!({});
+    }
+    let mut taints = node["spec"]["taints"].as_array().cloned().unwrap_or_default();
+    let already = taints.iter().any(|t| {
+        t["key"].as_str() == Some("node-role.kubernetes.io/control-plane")
+            && t["effect"].as_str() == Some("NoSchedule")
+    });
+    if !already {
+        taints.push(json!({
+            "key": "node-role.kubernetes.io/control-plane",
+            "effect": "NoSchedule"
+        }));
+    }
+    node["spec"]["taints"] = json!(taints);
     client.put_json(&path, &node).map_err(phase)?;
     Ok(())
 }

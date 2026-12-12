@@ -126,11 +126,17 @@ pub fn sync_scheduler(client: &Client) -> Result<String, ApiError> {
     };
     let mut node_used_cpu: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
     let mut node_used_mem: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    let mut node_used_host_ports: std::collections::HashMap<String, std::collections::HashSet<u16>> =
+        std::collections::HashMap::new();
     for pod in &pods {
         if let Some(n) = pod["spec"]["nodeName"].as_str().filter(|s| !s.is_empty()) {
             let (c, m) = pod_requests(pod);
             *node_used_cpu.entry(n.to_string()).or_default() += c;
             *node_used_mem.entry(n.to_string()).or_default() += m;
+            let ports = node_used_host_ports.entry(n.to_string()).or_default();
+            for port in pod_host_ports(pod) {
+                ports.insert(port);
+            }
         }
     }
     let mut pending_pods: Vec<Value> = pods
@@ -144,6 +150,7 @@ pub fn sync_scheduler(client: &Client) -> Result<String, ApiError> {
         let name = pod["metadata"]["name"].as_str().unwrap_or("").to_string();
         let ns = pod["metadata"]["namespace"].as_str().unwrap_or("default").to_string();
         let (req_cpu, req_mem) = pod_requests(&pod);
+        let want_ports = pod_host_ports(&pod);
         let eligible: Vec<&str> = ready
             .iter()
             .filter(|n| {
@@ -158,8 +165,14 @@ pub fn sync_scheduler(client: &Client) -> Result<String, ApiError> {
                     .unwrap_or(u64::MAX);
                 let used_cpu = node_used_cpu.get(nname).copied().unwrap_or(0);
                 let used_mem = node_used_mem.get(nname).copied().unwrap_or(0);
+                let ports_free = want_ports.iter().all(|p| {
+                    !node_used_host_ports
+                        .get(nname)
+                        .is_some_and(|used| used.contains(p))
+                });
                 used_cpu.saturating_add(req_cpu) <= alloc_cpu
                     && used_mem.saturating_add(req_mem) <= alloc_mem
+                    && ports_free
                     && node_matches_selector(n, &pod["spec"]["nodeSelector"])
                     && pod_tolerates_taints(&pod["spec"]["tolerations"], &n["spec"]["taints"])
             })
@@ -172,7 +185,7 @@ pub fn sync_scheduler(client: &Client) -> Result<String, ApiError> {
                 "Pod",
                 &name,
                 "FailedScheduling",
-                "0 nodes available: insufficient cpu/memory, tainted, or nodeSelector mismatch",
+                "0 nodes available: insufficient cpu/memory, hostPort conflict, tainted, or nodeSelector mismatch",
                 "default-scheduler",
             );
             continue;
@@ -180,6 +193,10 @@ pub fn sync_scheduler(client: &Client) -> Result<String, ApiError> {
         rr += 1;
         *node_used_cpu.entry(node.to_string()).or_default() += req_cpu;
         *node_used_mem.entry(node.to_string()).or_default() += req_mem;
+        let ports = node_used_host_ports.entry(node.to_string()).or_default();
+        for port in want_ports {
+            ports.insert(port);
+        }
         pod["spec"]["nodeName"] = json!(node);
         if pod["status"]["phase"].as_str().unwrap_or("").is_empty() {
             pod["status"]["phase"] = json!("Pending");
@@ -218,6 +235,25 @@ fn pod_requests(pod: &Value) -> (u64, u64) {
         }
     }
     (cpu, mem)
+}
+
+fn pod_host_ports(pod: &Value) -> Vec<u16> {
+    let mut ports = Vec::new();
+    for container in pod["spec"]["containers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(pod["spec"]["initContainers"].as_array().into_iter().flatten())
+    {
+        for port in container["ports"].as_array().into_iter().flatten() {
+            if let Some(hp) = port["hostPort"].as_u64() {
+                if (1..=65535).contains(&hp) {
+                    ports.push(hp as u16);
+                }
+            }
+        }
+    }
+    ports
 }
 
 fn node_matches_selector(node: &Value, selector: &Value) -> bool {
@@ -326,9 +362,13 @@ pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiE
             && pod["status"]["podIP"].as_str().is_some()
             && pod["status"]["containerStatuses"].is_array();
         let runtime_state = crate::cri::inspect_app_container(&ns, &name);
-        // Only "already" when CRI still shows the container running. Exited
-        // containers must restart (Always) instead of staying Ready forever.
-        let already = phase_running && runtime_state.as_ref().is_some_and(|s| s.running);
+        // Host-process static pods (etcd/apiserver/…) have no CRI container;
+        // treat Running phase as already started so we do not spam Started events.
+        let host_managed = crate::runtime::host_process_managed(&pod);
+        let cri_running = runtime_state.as_ref().is_some_and(|s| s.running);
+        // Only "already" when CRI still shows the container running (or the
+        // process is host-managed). Exited containers must restart (Always).
+        let already = phase_running && (cri_running || host_managed);
         let host_network = pod["spec"]["hostNetwork"].as_bool().unwrap_or(false);
         // Prefer live CNI addresses; never invent a second dual-stack pair.
         let (mut ip, mut ipv6) = if host_network {

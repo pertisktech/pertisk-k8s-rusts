@@ -45,6 +45,16 @@ fn bootstrap_objects() -> Vec<(String, Value)> {
             {"apiGroups": [""], "resources": ["events"], "verbs": ["create", "update"]},
         ]),
     ));
+    // Used by aggregated API servers (metrics-server, …) to delegate authn/authz.
+    objects.extend(bootstrap_role(
+        "system:auth-delegator",
+        json!([
+            {"apiGroups": ["authentication.k8s.io"], "resources": ["tokenreviews"], "verbs": ["create"]},
+            {"apiGroups": ["authorization.k8s.io"], "resources": ["subjectaccessreviews"], "verbs": ["create"]},
+        ]),
+    ));
+    // Drop the default User binding — callers bind ServiceAccounts explicitly.
+    objects.retain(|(path, _)| path != &format!("{RBAC}/clusterrolebindings/system:auth-delegator"));
     objects
 }
 
