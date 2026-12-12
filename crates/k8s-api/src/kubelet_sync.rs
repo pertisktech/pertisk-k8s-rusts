@@ -239,6 +239,18 @@ fn publish_static_pods(client: &Client, root: &Path, node_name: &str) -> Result<
         Ok(entries) => entries,
         Err(_) => return Ok(Vec::new()),
     };
+    let node_uid = client
+        .get_json(&format!("/api/v1/nodes/{node_name}"))
+        .ok()
+        .and_then(|n| n["metadata"]["uid"].as_str().map(str::to_string))
+        .unwrap_or_default();
+    let node_owner = json!([{
+        "apiVersion": "v1",
+        "kind": "Node",
+        "name": node_name,
+        "uid": node_uid,
+        "controller": true
+    }]);
     let mut names = Vec::new();
     for entry in entries {
         let entry = entry.map_err(ApiError::message)?;
@@ -255,17 +267,33 @@ fn publish_static_pods(client: &Client, root: &Path, node_name: &str) -> Result<
             object["metadata"]["namespace"] = json!("kube-system");
         }
         object["spec"]["nodeName"] = json!(node_name);
+        object["metadata"]["ownerReferences"] = node_owner.clone();
+        object["metadata"]["annotations"]["kubernetes.io/config.source"] = json!("file");
+        object["metadata"]["annotations"]["kubernetes.io/config.mirror"] = json!("static");
         let name = object["metadata"]["name"]
             .as_str()
             .unwrap_or("static-pod")
             .to_string();
         let api_path = object_path(&object).map_err(ApiError::message)?;
         match client.get_json(&api_path) {
-            Ok(existing) if existing["spec"] == object["spec"] => {
+            Ok(existing)
+                if existing["spec"] == object["spec"]
+                    && existing["metadata"]["ownerReferences"] == object["metadata"]["ownerReferences"] =>
+            {
                 names.push(name);
                 continue;
             }
-            Ok(_) | Err(ApiError::Status { code: 404, .. }) => {}
+            Ok(mut existing) => {
+                // Backfill Controlled By / config annotations without rewriting the whole pod.
+                existing["metadata"]["ownerReferences"] = node_owner.clone();
+                existing["metadata"]["annotations"]["kubernetes.io/config.source"] = json!("file");
+                existing["metadata"]["annotations"]["kubernetes.io/config.mirror"] = json!("static");
+                existing["spec"]["nodeName"] = json!(node_name);
+                client.put_json(&api_path, &existing)?;
+                names.push(name);
+                continue;
+            }
+            Err(ApiError::Status { code: 404, .. }) => {}
             Err(err) => return Err(err),
         }
         client.put_json(&api_path, &object)?;

@@ -692,7 +692,8 @@ fn ensure_job_pods(client: &Client, job: &Value) -> Result<usize, ApiError> {
             "metadata": {
                 "name": pod_name,
                 "namespace": namespace,
-                "labels": labels
+                "labels": labels,
+                "ownerReferences": [owner_ref(job, "batch/v1", "Job")]
             },
             "spec": {
                 "restartPolicy": "Never",
