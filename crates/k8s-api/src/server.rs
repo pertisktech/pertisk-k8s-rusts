@@ -1294,31 +1294,9 @@ fn user_from_der(der: &[u8]) -> Option<User> {
 }
 
 fn service_account_user(service: &Service, token: &str) -> Option<User> {
-    let (status, body) = service.store.handle("GET", "/api/v1/secrets", b"");
-    if status != 200 {
-        return None;
-    }
-    let list: serde_json::Value = serde_json::from_slice(&body).ok()?;
-    for item in list["items"].as_array()? {
-        if item["type"].as_str() != Some("kubernetes.io/service-account-token") {
-            continue;
-        }
-        let encoded = item["data"]["token"].as_str()?;
-        let stored = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded).ok()?;
-        if stored != token.as_bytes() {
-            continue;
-        }
-        let namespace = item["metadata"]["namespace"].as_str().unwrap_or("default");
-        let name = item["metadata"]["annotations"]["kubernetes.io/service-account.name"].as_str()?;
-        return Some(User {
-            username: format!("system:serviceaccount:{namespace}:{name}"),
-            groups: vec![
-                "system:serviceaccounts".into(),
-                format!("system:serviceaccounts:{namespace}"),
-                "system:authenticated".into(),
-            ],
-        });
-    }
+    // Prefer synthetic pertisk projected tokens. Do this before scanning Secrets so a
+    // single malformed kubernetes.io/service-account-token Secret cannot `?`-abort the
+    // whole lookup (that returned 401 invalid bearer token for every pod SA).
     if let Some(rest) = token.strip_prefix("pertisk-sa:") {
         if let Some((namespace, name)) = rest.split_once(':') {
             if !namespace.is_empty() && !name.is_empty() {
@@ -1344,6 +1322,41 @@ fn service_account_user(service: &Service, token: &str) -> Option<User> {
                 ],
             });
         }
+    }
+    let (status, body) = service.store.handle("GET", "/api/v1/secrets", b"");
+    if status != 200 {
+        return None;
+    }
+    let list: serde_json::Value = serde_json::from_slice(&body).ok()?;
+    for item in list["items"].as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
+        if item["type"].as_str() != Some("kubernetes.io/service-account-token") {
+            continue;
+        }
+        let Some(encoded) = item["data"]["token"].as_str() else {
+            continue;
+        };
+        let Ok(stored) =
+            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded)
+        else {
+            continue;
+        };
+        if stored != token.as_bytes() {
+            continue;
+        }
+        let namespace = item["metadata"]["namespace"].as_str().unwrap_or("default");
+        let Some(name) = item["metadata"]["annotations"]["kubernetes.io/service-account.name"]
+            .as_str()
+        else {
+            continue;
+        };
+        return Some(User {
+            username: format!("system:serviceaccount:{namespace}:{name}"),
+            groups: vec![
+                "system:serviceaccounts".into(),
+                format!("system:serviceaccounts:{namespace}"),
+                "system:authenticated".into(),
+            ],
+        });
     }
     None
 }
