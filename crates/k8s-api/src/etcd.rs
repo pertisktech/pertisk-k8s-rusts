@@ -29,6 +29,8 @@ pub(crate) struct Server {
     shutdown: Option<watch::Sender<bool>>,
     thread: Option<JoinHandle<()>>,
     ephemeral: Option<PathBuf>,
+    /// Shared with in-process Client to avoid loopback gRPC copies.
+    db: std::sync::Arc<std::sync::Mutex<Db>>,
 }
 
 impl Server {
@@ -39,6 +41,9 @@ impl Server {
     fn bind(dir: &Path, addr: SocketAddr, ephemeral: Option<PathBuf>) -> Result<Self, ApiError> {
         fs::create_dir_all(dir).map_err(ApiError::message)?;
         let dir = dir.to_path_buf();
+        let db = Db::open(&dir).map_err(ApiError::message)?;
+        let db = std::sync::Arc::new(std::sync::Mutex::new(db));
+        let db_server = db.clone();
         let (ready_tx, ready_rx) = mpsc::channel();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let thread = std::thread::spawn(move || {
@@ -71,15 +76,8 @@ impl Server {
                         return;
                     }
                 };
-                let db = match Db::open(&dir) {
-                    Ok(db) => std::sync::Arc::new(tokio::sync::Mutex::new(db)),
-                    Err(err) => {
-                        let _ = ready_tx.send(Err(err));
-                        return;
-                    }
-                };
                 let _ = ready_tx.send(Ok(bound));
-                accept_loop(listener, db, shutdown_rx).await;
+                accept_loop(listener, db_server, shutdown_rx).await;
             });
         });
         let addr = ready_rx
@@ -91,11 +89,16 @@ impl Server {
             shutdown: Some(shutdown_tx),
             thread: Some(thread),
             ephemeral,
+            db,
         })
     }
 
     pub(crate) fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    pub(crate) fn local_client(&self) -> Client {
+        Client::local(self.db.clone())
     }
 }
 
@@ -114,8 +117,18 @@ impl Drop for Server {
 }
 
 pub(crate) struct Client {
-    jobs: async_mpsc::UnboundedSender<Job>,
-    thread: Option<JoinHandle<()>>,
+    /// Remote gRPC (HA / external etcd) or in-process Db (embedded).
+    inner: ClientInner,
+}
+
+enum ClientInner {
+    Remote {
+        jobs: async_mpsc::UnboundedSender<Job>,
+        thread: Option<JoinHandle<()>>,
+    },
+    Local {
+        db: std::sync::Arc<std::sync::Mutex<Db>>,
+    },
 }
 
 struct Job {
@@ -148,69 +161,178 @@ impl Client {
             .map_err(|err| ApiError::message(err))?
             .map_err(ApiError::message)?;
         Ok(Self {
-            jobs: jobs_tx,
-            thread: Some(thread),
+            inner: ClientInner::Remote {
+                jobs: jobs_tx,
+                thread: Some(thread),
+            },
         })
     }
 
+    pub(crate) fn local(db: std::sync::Arc<std::sync::Mutex<Db>>) -> Self {
+        Self {
+            inner: ClientInner::Local { db },
+        }
+    }
+
     pub(crate) fn put(&self, key: &str, value: &[u8]) -> Result<u64, String> {
-        let body = self.call("/etcdserverpb.KV/Put", encode_put(key, value))?;
-        revision_of(&body)
+        match &self.inner {
+            ClientInner::Local { db } => {
+                let mut db = db.lock().map_err(|e| e.to_string())?;
+                let body = db.put(&encode_put(key, value))?;
+                revision_of(&body)
+            }
+            ClientInner::Remote { .. } => {
+                let body = self.call("/etcdserverpb.KV/Put", encode_put(key, value))?;
+                revision_of(&body)
+            }
+        }
     }
 
     pub(crate) fn range_exact(&self, key: &str) -> Result<Option<Kv>, String> {
-        let mut found = self.range(key, "")?;
-        Ok(found.pop())
+        match &self.inner {
+            ClientInner::Local { db } => {
+                let db = db.lock().map_err(|e| e.to_string())?;
+                Ok(db.keys.get(key).map(|record| Kv {
+                    value: record.value.as_bytes().to_vec(),
+                    mod_revision: record.mod_revision,
+                }))
+            }
+            ClientInner::Remote { .. } => {
+                let mut found = self.range(key, "", false)?;
+                Ok(found.pop())
+            }
+        }
     }
 
     pub(crate) fn range_prefix(&self, prefix: &str) -> Result<Vec<Kv>, String> {
-        self.range(prefix, &prefix_end(prefix))
+        match &self.inner {
+            ClientInner::Local { db } => {
+                let db = db.lock().map_err(|e| e.to_string())?;
+                let end = prefix_end(prefix);
+                Ok(db
+                    .keys
+                    .range(prefix.to_string()..end)
+                    .map(|(_, record)| Kv {
+                        value: record.value.as_bytes().to_vec(),
+                        mod_revision: record.mod_revision,
+                    })
+                    .collect())
+            }
+            ClientInner::Remote { .. } => self.range(prefix, &prefix_end(prefix), false),
+        }
+    }
+
+    /// Keys + mod_revision only (no values). Use for Secret/CRD lists so helm
+    /// release blobs and OpenAPI schemas are not copied over loopback (~GB/s).
+    pub(crate) fn range_prefix_keys(&self, prefix: &str) -> Result<Vec<(String, u64)>, String> {
+        match &self.inner {
+            ClientInner::Local { db } => {
+                let db = db.lock().map_err(|e| e.to_string())?;
+                let end = prefix_end(prefix);
+                Ok(db
+                    .keys
+                    .range(prefix.to_string()..end)
+                    .map(|(k, record)| (k.clone(), record.mod_revision))
+                    .collect())
+            }
+            ClientInner::Remote { .. } => {
+                let body = self.call(
+                    "/etcdserverpb.KV/Range",
+                    encode_range(prefix, &prefix_end(prefix), true),
+                )?;
+                let mut found = Vec::new();
+                for (field, value) in read_fields(&body)? {
+                    if field != 2 {
+                        continue;
+                    }
+                    let Field::Bytes(kv) = value else { continue };
+                    let mut key = Vec::new();
+                    let mut mod_revision = 0;
+                    for (inner, inner_value) in read_fields(&kv)? {
+                        match (inner, inner_value) {
+                            (1, Field::Bytes(bytes)) => key = bytes,
+                            (3, Field::Varint(revision)) => mod_revision = revision,
+                            _ => {}
+                        }
+                    }
+                    let key = String::from_utf8(key).unwrap_or_default();
+                    if !key.is_empty() {
+                        found.push((key, mod_revision));
+                    }
+                }
+                Ok(found)
+            }
+        }
     }
 
     /// Current cluster-wide etcd revision (ResponseHeader.revision).
     /// Empty lists must advertise this so watches do not regress to "0".
     pub(crate) fn revision(&self) -> Result<u64, String> {
-        // Range a key that will not exist; the header still carries the cluster rev.
-        let body = self.call(
-            "/etcdserverpb.KV/Range",
-            encode_range("\0", ""),
-        )?;
-        revision_of(&body)
+        match &self.inner {
+            ClientInner::Local { db } => {
+                let db = db.lock().map_err(|e| e.to_string())?;
+                Ok(db.revision)
+            }
+            ClientInner::Remote { .. } => {
+                let body = self.call(
+                    "/etcdserverpb.KV/Range",
+                    encode_range("\0", "", false),
+                )?;
+                revision_of(&body)
+            }
+        }
     }
 
     pub(crate) fn delete(&self, key: &str) -> Result<bool, String> {
-        let body = self.call("/etcdserverpb.KV/DeleteRange", encode_delete(key))?;
-        let mut deleted = 0;
-        for (field, value) in read_fields(&body)? {
-            if field == 2 {
-                if let Field::Varint(count) = value {
-                    deleted = count;
+        match &self.inner {
+            ClientInner::Local { db } => {
+                let mut db = db.lock().map_err(|e| e.to_string())?;
+                let body = db.delete(&encode_delete(key))?;
+                let mut deleted = 0;
+                for (field, value) in read_fields(&body)? {
+                    if field == 2 {
+                        if let Field::Varint(count) = value {
+                            deleted = count;
+                        }
+                    }
                 }
+                Ok(deleted > 0)
+            }
+            ClientInner::Remote { .. } => {
+                let body = self.call("/etcdserverpb.KV/DeleteRange", encode_delete(key))?;
+                let mut deleted = 0;
+                for (field, value) in read_fields(&body)? {
+                    if field == 2 {
+                        if let Field::Varint(count) = value {
+                            deleted = count;
+                        }
+                    }
+                }
+                Ok(deleted > 0)
             }
         }
-        Ok(deleted > 0)
     }
 
-    fn range(&self, key: &str, range_end: &str) -> Result<Vec<Kv>, String> {
-        let body = self.call("/etcdserverpb.KV/Range", encode_range(key, range_end))?;
+    fn range(&self, key: &str, range_end: &str, keys_only: bool) -> Result<Vec<Kv>, String> {
+        let body = self.call(
+            "/etcdserverpb.KV/Range",
+            encode_range(key, range_end, keys_only),
+        )?;
         let mut found = Vec::new();
         for (field, value) in read_fields(&body)? {
             if field != 2 {
                 continue;
             }
             let Field::Bytes(kv) = value else { continue };
-            let mut key = Vec::new();
             let mut raw = Vec::new();
             let mut mod_revision = 0;
             for (inner, inner_value) in read_fields(&kv)? {
                 match (inner, inner_value) {
-                    (1, Field::Bytes(bytes)) => key = bytes,
                     (3, Field::Varint(revision)) => mod_revision = revision,
                     (5, Field::Bytes(bytes)) => raw = bytes,
                     _ => {}
                 }
             }
-            let _ = key;
             found.push(Kv {
                 value: raw,
                 mod_revision,
@@ -220,8 +342,11 @@ impl Client {
     }
 
     fn call(&self, path: &str, message: Vec<u8>) -> Result<Vec<u8>, String> {
+        let ClientInner::Remote { jobs, .. } = &self.inner else {
+            return Err("etcd local client cannot use gRPC call".into());
+        };
         let (reply_tx, reply_rx) = mpsc::channel();
-        self.jobs
+        jobs
             .send(Job {
                 path: path.to_string(),
                 message,
@@ -236,14 +361,16 @@ impl Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
-        let (reply_tx, _reply_rx) = mpsc::channel();
-        let _ = self.jobs.send(Job {
-            path: String::new(),
-            message: Vec::new(),
-            reply: reply_tx,
-        });
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        if let ClientInner::Remote { jobs, thread } = &mut self.inner {
+            let (reply_tx, _reply_rx) = mpsc::channel();
+            let _ = jobs.send(Job {
+                path: String::new(),
+                message: Vec::new(),
+                reply: reply_tx,
+            });
+            if let Some(thread) = thread.take() {
+                let _ = thread.join();
+            }
         }
     }
 }
@@ -360,7 +487,7 @@ async fn grpc_call(
 
 async fn accept_loop(
     listener: TcpListener,
-    db: std::sync::Arc<tokio::sync::Mutex<Db>>,
+    db: std::sync::Arc<std::sync::Mutex<Db>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     // Rare flushes: encoding ~5MB kv.json under the Db mutex stalls every Range/Put
@@ -378,7 +505,7 @@ async fn accept_loop(
                 // Clone map under the lock; serde JSON encode (~9MB) runs outside
                 // so Range/Put are not stalled on CPU. Disk write stays outside too.
                 let snapshot = {
-                    let mut db = db.lock().await;
+                    let mut db = db.lock().unwrap_or_else(|e| e.into_inner());
                     db.take_flush_snapshot()
                 };
                 if let Some((path, revision, keys)) = snapshot {
@@ -400,7 +527,7 @@ async fn accept_loop(
                     });
                     if let Err(err) = write.await.unwrap_or_else(|err| Err(err.to_string())) {
                         eprintln!("[etcd] flush write failed: {err}");
-                        let mut db = db.lock().await;
+                        let mut db = db.lock().unwrap_or_else(|e| e.into_inner());
                         db.dirty = true;
                     }
                 }
@@ -423,7 +550,7 @@ async fn accept_loop(
         }
     }
     let snapshot = {
-        let mut db = db.lock().await;
+        let mut db = db.lock().unwrap_or_else(|e| e.into_inner());
         db.take_flush_snapshot()
     };
     if let Some((path, revision, keys)) = snapshot {
@@ -443,7 +570,7 @@ async fn accept_loop(
 async fn serve_rpc(
     request: http::Request<h2::RecvStream>,
     mut respond: h2::server::SendResponse<Bytes>,
-    db: std::sync::Arc<tokio::sync::Mutex<Db>>,
+    db: std::sync::Arc<std::sync::Mutex<Db>>,
 ) -> Result<(), String> {
     let path = request.uri().path().to_string();
     let (parts, mut body) = request.into_parts();
@@ -460,7 +587,7 @@ async fn serve_rpc(
     }
     let response = match grpc_message(&raw) {
         Ok(message) => {
-            let mut db = db.lock().await;
+            let mut db = db.lock().map_err(|e| e.to_string())?;
             match path.as_str() {
                 "/etcdserverpb.KV/Put" => db.put(&message),
                 "/etcdserverpb.KV/Range" => db.range(&message),
@@ -561,17 +688,27 @@ impl Db {
     }
 
     fn range(&self, message: &[u8]) -> Result<Vec<u8>, String> {
-        let (key, range_end) = range_parts(message)?;
+        let (key, range_end, keys_only) = range_parts(message)?;
         let mut out = encode_header_message(self.revision);
         // Encode directly from the map — avoid cloning every Record/String.
         if range_end.is_empty() {
             if let Some(record) = self.keys.get(&key) {
-                let kv = encode_kv(&key, record.value.as_bytes(), record.mod_revision);
+                let val = if keys_only {
+                    &[][..]
+                } else {
+                    record.value.as_bytes()
+                };
+                let kv = encode_kv(&key, val, record.mod_revision);
                 append_bytes(&mut out, 2, &kv);
             }
         } else {
             for (k, record) in self.keys.range(key..range_end) {
-                let kv = encode_kv(k, record.value.as_bytes(), record.mod_revision);
+                let val = if keys_only {
+                    &[][..]
+                } else {
+                    record.value.as_bytes()
+                };
+                let kv = encode_kv(k, val, record.mod_revision);
                 append_bytes(&mut out, 2, &kv);
             }
         }
@@ -610,11 +747,17 @@ fn encode_put(key: &str, value: &[u8]) -> Vec<u8> {
     out
 }
 
-fn encode_range(key: &str, range_end: &str) -> Vec<u8> {
+fn encode_range(key: &str, range_end: &str, keys_only: bool) -> Vec<u8> {
     let mut out = Vec::new();
     append_bytes(&mut out, 1, key.as_bytes());
     if !range_end.is_empty() {
         append_bytes(&mut out, 2, range_end.as_bytes());
+    }
+    // RangeRequest.keys_only = field 8 (bool). etcd proto:
+    // key=1 range_end=2 limit=3 revision=4 sort_order=5 sort_target=6
+    // serializable=7 keys_only=8 count_only=9 ...
+    if keys_only {
+        append_varint(&mut out, 8, 1);
     }
     out
 }
@@ -658,19 +801,22 @@ fn put_parts(message: &[u8]) -> Result<(String, Vec<u8>), String> {
     Ok((key, value))
 }
 
-fn range_parts(message: &[u8]) -> Result<(String, String), String> {
+fn range_parts(message: &[u8]) -> Result<(String, String, bool), String> {
     let mut key = Vec::new();
     let mut range_end = Vec::new();
+    let mut keys_only = false;
     for (field, part) in read_fields(message)? {
         match (field, part) {
             (1, Field::Bytes(bytes)) => key = bytes,
             (2, Field::Bytes(bytes)) => range_end = bytes,
+            (8, Field::Varint(v)) => keys_only = v != 0,
             _ => {}
         }
     }
     Ok((
         String::from_utf8(key).map_err(|_| "etcd key is not utf-8".to_string())?,
         String::from_utf8(range_end).map_err(|_| "etcd range end is not utf-8".to_string())?,
+        keys_only,
     ))
 }
 
@@ -841,6 +987,6 @@ pub(crate) fn ephemeral() -> Result<(Server, Client), ApiError> {
             .unwrap_or(0)
     ));
     let server = Server::bind(&dir, "127.0.0.1:0".parse().expect("loopback"), Some(dir.clone()))?;
-    let client = Client::connect(server.addr())?;
+    let client = server.local_client();
     Ok((server, client))
 }

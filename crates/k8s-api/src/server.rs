@@ -344,9 +344,8 @@ where
     } else {
         format!("{path}?{query}")
     };
-    // Avoid logging every watch/list probe — at Cilium rates this alone was
-    // hundreds of allocs/sec into a multi-hundred-MB log.
-    if !query.contains("watch=") {
+    // Sample access logs: full logging was tens of MB/s under UI+Cilium poll.
+    if !query.contains("watch=") && should_log_access(&method) {
         eprintln!("[{proto:?} QUIC] {method} {target} user={who}");
     }
     let authorization = request
@@ -816,7 +815,7 @@ async fn serve_h2_connection(
                 let _ = body_stream.flow_control().release_capacity(chunk.len());
             }
             let who = request_user_label(cert_user.as_ref(), authorization.as_deref(), &service);
-            if !query.contains("watch=") {
+            if !query.contains("watch=") && should_log_access(&method) {
                 eprintln!("[HTTP/2.0 TCP] {method} {target} user={who}");
             }
             match dispatch(
@@ -955,6 +954,9 @@ async fn serve_h1_connection(
     cert_user: Option<User>,
 ) -> Result<(), ApiError> {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    // Keep-alive: previously every H1 request closed the TLS session, and
+    // clients (log tails, anonymous watches) burned CPU on SHA512/ECDHE handshakes.
+    for _ in 0..128 {
     let mut reader = BufReader::new(&mut tls);
     let mut request_line = String::new();
     if reader.read_line(&mut request_line).await.map_err(ApiError::message)? == 0 {
@@ -971,6 +973,7 @@ async fn serve_h1_connection(
     let mut authorization = None;
     let mut protocol = None;
     let mut accept = None;
+    let mut connection_close = false;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).await.map_err(ApiError::message)? == 0 {
@@ -990,6 +993,8 @@ async fn serve_h1_connection(
                 protocol = Some(v.to_string());
             } else if k.eq_ignore_ascii_case("accept") {
                 accept = Some(v.to_string());
+            } else if k.eq_ignore_ascii_case("connection") && v.eq_ignore_ascii_case("close") {
+                connection_close = true;
             }
         }
     }
@@ -997,11 +1002,16 @@ async fn serve_h1_connection(
     if content_length > 0 {
         reader.read_exact(&mut body).await.map_err(ApiError::message)?;
     }
-    let who = cert_user.as_ref().map(|u| u.username.as_str()).unwrap_or("anonymous");
-    eprintln!("[HTTP/1.1 TCP] {method} {raw_target} user={who}");
+    // Drop BufReader so we can write on `tls` and loop for the next request.
+    drop(reader);
+    let who = request_user_label(cert_user.as_ref(), authorization.as_deref(), &service);
+    // Match QUIC/H2: never log watch= lines (TLS-secret watch reconnect storms).
+    if !query.contains("watch=") && should_log_access(&method) {
+        eprintln!("[HTTP/1.1 TCP] {method} {raw_target} user={who}");
+    }
     match dispatch(
         &service,
-        cert_user,
+        cert_user.clone(),
         &method,
         &path,
         &query,
@@ -1013,13 +1023,22 @@ async fn serve_h1_connection(
     .await
     {
         Dispatch::Bytes { status, content_type, body } => {
+            let conn = if connection_close {
+                "close"
+            } else {
+                "keep-alive"
+            };
             let header = format!(
-                "HTTP/1.1 {status} OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                "HTTP/1.1 {status} OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: {conn}\r\n\r\n",
                 body.len()
             );
             tls.write_all(header.as_bytes()).await.map_err(ApiError::message)?;
             tls.write_all(&body).await.map_err(ApiError::message)?;
             tls.flush().await.map_err(ApiError::message)?;
+            if connection_close {
+                return Ok(());
+            }
+            continue;
         }
         Dispatch::Watch {
             path,
@@ -1123,8 +1142,10 @@ async fn serve_h1_connection(
                 }
             }
             let _ = tls.write_all(b"0\r\n\r\n").await;
+            return Ok(());
         }
     }
+    } // keep-alive request loop
     Ok(())
 }
 
@@ -1145,6 +1166,13 @@ fn public_request(method: &str, path: &str) -> bool {
 struct User {
     username: String,
     groups: Vec<String>,
+}
+
+/// Sample access logs (~1/100). CiliumNode PUT storms previously logged every
+/// mutation and burned CPU rewriting a multi-hundred-MB apiserver.log.
+fn should_log_access(_method: &str) -> bool {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 100 == 0
 }
 
 /// Label for access logs: prefer client-cert identity, else bearer SA, else anonymous.

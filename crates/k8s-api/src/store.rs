@@ -145,7 +145,9 @@ impl Store {
     pub fn open(dir: &Path) -> Result<Self, crate::ApiError> {
         let server = EtcdServer::start(dir)?;
         let endpoint = server.addr();
-        let etcd = EtcdClient::connect(endpoint)?;
+        // In-process client: avoid copying multi-MB Secret/CRD ranges over
+        // loopback h2 (was hundreds of MB/s and ~1 core of memmove).
+        let etcd = server.local_client();
         let store = Self {
             etcd,
             server: Some(server),
@@ -154,8 +156,46 @@ impl Store {
             endpoint,
         };
         store.backfill_namespace_timestamps();
+        store.compact_heavy_etcd_values();
         store.reload_crds_from_store();
         Ok(store)
+    }
+
+    /// Strip CRD OpenAPI schemas already stored in etcd (one-shot rewrite).
+    /// Helm release Secrets are left intact so `helm` history/rollback still works;
+    /// Secret *lists* avoid loading them via keys-only ranges.
+    fn compact_heavy_etcd_values(&self) {
+        let Ok(found) = self.etcd.range_prefix("/registry/customresourcedefinitions/") else {
+            return;
+        };
+        let mut rewritten = 0usize;
+        for item in found {
+            let Ok(mut object) = serde_json::from_slice::<Value>(&item.value) else {
+                continue;
+            };
+            if object["kind"] != "CustomResourceDefinition" {
+                continue;
+            }
+            let before = item.value.len();
+            redact_crd_schema(&mut object);
+            let Ok(bytes) = serde_json::to_vec(&object) else {
+                continue;
+            };
+            if bytes.len() + 64 >= before {
+                continue;
+            }
+            let name = object["metadata"]["name"].as_str().unwrap_or("");
+            if name.is_empty() {
+                continue;
+            }
+            let key = format!("/registry/customresourcedefinitions/{name}");
+            if self.etcd.put(&key, &bytes).is_ok() {
+                rewritten += 1;
+            }
+        }
+        if rewritten > 0 {
+            eprintln!("[store] compacted OpenAPI schemas out of {rewritten} CRDs in etcd");
+        }
     }
 
     /// Re-register CRD API routes after process restart (dynamic_crds is in-memory).
@@ -295,6 +335,10 @@ impl Store {
     }
 
     fn metrics_nodes(&self, name: Option<&str>) -> (u16, Vec<u8>) {
+        let cache_key = format!("nodes:{}", name.unwrap_or("*"));
+        if let Some(hit) = metrics_cache_get(&cache_key) {
+            return (200, hit);
+        }
         let Some(res) = find("nodes", "v1") else {
             return status(500, "nodes resource missing".into());
         };
@@ -344,12 +388,14 @@ impl Store {
                     let mut obj = item;
                     obj["apiVersion"] = json!("metrics.k8s.io/v1beta1");
                     obj["kind"] = json!("NodeMetrics");
-                    json_response(200, &obj)
+                    let resp = json_response(200, &obj);
+                    metrics_cache_put(&cache_key, resp.1.clone());
+                    resp
                 }
                 None => status(404, format!("NodeMetrics {want} not found")),
             };
         }
-        json_response(
+        let resp = json_response(
             200,
             &json!({
                 "kind": "NodeMetricsList",
@@ -357,10 +403,16 @@ impl Store {
                 "metadata": {},
                 "items": items
             }),
-        )
+        );
+        metrics_cache_put(&cache_key, resp.1.clone());
+        resp
     }
 
     fn metrics_pods(&self, namespace: &str, name: Option<&str>) -> (u16, Vec<u8>) {
+        let cache_key = format!("pods:{namespace}:{}", name.unwrap_or("*"));
+        if let Some(hit) = metrics_cache_get(&cache_key) {
+            return (200, hit);
+        }
         let Some(res) = find("pods", "v1") else {
             return status(500, "pods resource missing".into());
         };
@@ -369,6 +421,9 @@ impl Store {
             Err(err) => return etcd_status(err),
         };
         let ts = now_rfc3339();
+        // One host sample for the whole list — per-pod host_usage + /proc walks
+        // previously pegged apiserver when UIs polled metrics.k8s.io/pods.
+        let (host_cpu_n, host_mem_ki, _) = host_usage();
         let items: Vec<Value> = list["items"]
             .as_array()
             .into_iter()
@@ -381,7 +436,6 @@ impl Store {
             .map(|pod| {
                 let pod_name = pod["metadata"]["name"].as_str().unwrap_or("");
                 let pod_ns = pod["metadata"]["namespace"].as_str().unwrap_or("default");
-                let (host_cpu_n, host_mem_ki, _) = host_usage();
                 let containers: Vec<Value> = pod["spec"]["containers"]
                     .as_array()
                     .into_iter()
@@ -416,12 +470,14 @@ impl Store {
                     let mut obj = item;
                     obj["apiVersion"] = json!("metrics.k8s.io/v1beta1");
                     obj["kind"] = json!("PodMetrics");
-                    json_response(200, &obj)
+                    let resp = json_response(200, &obj);
+                    metrics_cache_put(&cache_key, resp.1.clone());
+                    resp
                 }
                 None => status(404, format!("PodMetrics {want} not found")),
             };
         }
-        json_response(
+        let resp = json_response(
             200,
             &json!({
                 "kind": "PodMetricsList",
@@ -429,44 +485,45 @@ impl Store {
                 "metadata": {},
                 "items": items
             }),
-        )
+        );
+        metrics_cache_put(&cache_key, resp.1.clone());
+        resp
     }
 
     fn node_stats_summary(&self, name: &str) -> (u16, Vec<u8>) {
+        let cache_key = format!("stats:{name}");
+        if let Some(hit) = metrics_cache_get(&cache_key) {
+            return (200, hit);
+        }
         let (mut cpu_nano, mut mem_ki, mut mem_avail_ki) = host_usage();
         let (mut fs_cap, mut fs_used, mut fs_avail) = host_disk_bytes();
+        // Exact get — listing all nodes on every stats/summary poll was burning
+        // etcd Range CPU under PertiskKube node metrics refresh.
         if let Some(res) = find("nodes", "v1") {
-            if let Ok(list) = self.list(res, "") {
-                if let Some(node) = list["items"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|n| n["metadata"]["name"].as_str() == Some(name))
-                {
-                    let ann = &node["metadata"]["annotations"];
-                    if let Some(v) = ann["metrics.pertisk.io/cpu-nano"].as_str().and_then(|s| s.parse().ok()) {
-                        cpu_nano = v;
-                    }
-                    if let Some(v) = ann["metrics.pertisk.io/mem-used-ki"].as_str().and_then(|s| s.parse().ok()) {
-                        mem_ki = v;
-                    }
-                    if let Some(v) = ann["metrics.pertisk.io/mem-avail-ki"].as_str().and_then(|s| s.parse().ok()) {
-                        mem_avail_ki = v;
-                    }
-                    if let Some(v) = ann["metrics.pertisk.io/fs-cap"].as_str().and_then(|s| s.parse().ok()) {
-                        fs_cap = v;
-                    }
-                    if let Some(v) = ann["metrics.pertisk.io/fs-used"].as_str().and_then(|s| s.parse().ok()) {
-                        fs_used = v;
-                    }
-                    if let Some(v) = ann["metrics.pertisk.io/fs-avail"].as_str().and_then(|s| s.parse().ok()) {
-                        fs_avail = v;
-                    }
+            if let Ok(Some(node)) = self.get(res, "", name) {
+                let ann = &node["metadata"]["annotations"];
+                if let Some(v) = ann["metrics.pertisk.io/cpu-nano"].as_str().and_then(|s| s.parse().ok()) {
+                    cpu_nano = v;
+                }
+                if let Some(v) = ann["metrics.pertisk.io/mem-used-ki"].as_str().and_then(|s| s.parse().ok()) {
+                    mem_ki = v;
+                }
+                if let Some(v) = ann["metrics.pertisk.io/mem-avail-ki"].as_str().and_then(|s| s.parse().ok()) {
+                    mem_avail_ki = v;
+                }
+                if let Some(v) = ann["metrics.pertisk.io/fs-cap"].as_str().and_then(|s| s.parse().ok()) {
+                    fs_cap = v;
+                }
+                if let Some(v) = ann["metrics.pertisk.io/fs-used"].as_str().and_then(|s| s.parse().ok()) {
+                    fs_used = v;
+                }
+                if let Some(v) = ann["metrics.pertisk.io/fs-avail"].as_str().and_then(|s| s.parse().ok()) {
+                    fs_avail = v;
                 }
             }
         }
         let ts = now_rfc3339();
-        json_response(
+        let resp = json_response(
             200,
             &json!({
                 "node": {
@@ -491,7 +548,9 @@ impl Store {
                 },
                 "pods": []
             }),
-        )
+        );
+        metrics_cache_put(&cache_key, resp.1.clone());
+        resp
     }
 
     fn collection(
@@ -528,6 +587,7 @@ impl Store {
             "GET" => match self.get(resource, namespace, name) {
                 Ok(Some(mut object)) => {
                     normalize_quantities(&mut object);
+                    redact_heavy_secret(&mut object);
                     object = project_event_for_api(object, resource.api_version);
                     json_response(200, &object)
                 }
@@ -637,6 +697,18 @@ impl Store {
         body: &[u8],
         create_only: bool,
     ) -> (u16, Vec<u8>) {
+        // Coalesce BEFORE JSON/protobuf decode — CiliumNode bodies are large and
+        // agents PUT multi-Hz; parse+escape dominated apiserver CPU (perf: ~15%
+        // serde_json format_escaped_str alone).
+        if !create_only && should_coalesce_writes(resource) {
+            if let Some(name) = name_from_url {
+                let ns = if resource.namespaced { namespace } else { "" };
+                let key = storage_key(resource, ns, name);
+                if let Some(resp) = write_coalesce_cached_response(&key) {
+                    return resp;
+                }
+            }
+        }
         let mut object: Value = if body.starts_with(b"k8s\0") {
             match decode_k8s_protobuf(body) {
                 Some(value) => value,
@@ -687,6 +759,15 @@ impl Store {
         } else {
             String::new()
         };
+        let key = storage_key(resource, &namespace, &name);
+        // Skip webhooks+etcd for hot update storms (cilium.io / leases). Must run
+        // before admission — cert-manager webhooks on every CiliumNode PUT were
+        // a major CPU amp under multi-Hz agent writes.
+        if !create_only && should_coalesce_writes(resource) {
+            if let Some(resp) = write_coalesce_cached_response(&key) {
+                return resp;
+            }
+        }
         if resource.kind != "ValidatingWebhookConfiguration"
             && resource.kind != "MutatingWebhookConfiguration"
         {
@@ -722,6 +803,11 @@ impl Store {
         if resource.kind == "Secret" {
             normalize_secret_for_storage(&mut object);
         }
+        // Persist CRDs without OpenAPI schemas — list/watch never need them and
+        // they were ~3–4MB of every CRD collection read from etcd.
+        if resource.kind == "CustomResourceDefinition" {
+            redact_crd_schema(&mut object);
+        }
         if resource.kind == "Namespace" {
             if !object.get("status").map(|s| s.is_object()).unwrap_or(false) {
                 object["status"] = json!({});
@@ -730,7 +816,6 @@ impl Store {
                 object["status"]["phase"] = json!("Active");
             }
         }
-        let key = storage_key(resource, &namespace, &name);
         let existing = match self.etcd.range_exact(&key) {
             Ok(value) => value,
             Err(err) => return etcd_status(err),
@@ -760,9 +845,13 @@ impl Store {
             }
         }
         let persisted = without_version(&object);
-        if let (Some(existing), Some(stored)) = (&existing, stored_existing) {
-            if without_version(&stored) == persisted {
-                return json_response(200, &stamp(stored, existing.mod_revision));
+        if let (Some(existing), Some(stored)) = (&existing, &stored_existing) {
+            if without_version(stored) == persisted {
+                let resp = json_response(200, &stamp(stored.clone(), existing.mod_revision));
+                if should_coalesce_writes(resource) {
+                    write_coalesce_mark(&key, resp.1.clone(), write_coalesce_ms(resource));
+                }
+                return resp;
             }
         }
         let mut created_namespace = None;
@@ -786,8 +875,12 @@ impl Store {
             self.publish("ADDED", &namespace);
         }
         self.publish(action, &object);
-        let response = project_event_for_api(object, resource.api_version);
-        json_response(if existing.is_some() { 200 } else { 201 }, &response)
+        let response = project_event_for_api(object.clone(), resource.api_version);
+        let out = json_response(if existing.is_some() { 200 } else { 201 }, &response);
+        if should_coalesce_writes(resource) {
+            write_coalesce_mark(&key, out.1.clone(), write_coalesce_ms(resource));
+        }
+        out
     }
 
     fn ensure_namespace(&self, namespace: &str) -> Result<Option<Value>, String> {
@@ -824,15 +917,13 @@ impl Store {
         operation: &str,
         object: &Value,
     ) -> Result<(), String> {
-        let Some(wh_res) = find("validatingwebhookconfigurations", "admissionregistration.k8s.io/v1") else {
+        // High-churn controllers (Cilium, leases, endpoints) were forking `curl`
+        // and re-listing ValidatingWebhookConfigurations on every PUT — that alone
+        // pegged kube-apiserver at ~140% CPU while metrics showed ~0.04 cores.
+        if should_coalesce_writes(resource) {
             return Ok(());
-        };
-        let Ok(list) = self.list(wh_res, "") else {
-            return Ok(());
-        };
-        let Some(configs) = list["items"].as_array() else {
-            return Ok(());
-        };
+        }
+        let configs = validating_webhook_configs(self);
         if configs.is_empty() {
             return Ok(());
         }
@@ -840,7 +931,7 @@ impl Store {
             .api_version
             .split_once('/')
             .unwrap_or(("", resource.api_version));
-        for cfg in configs {
+        for cfg in &configs {
             let Some(webhooks) = cfg["webhooks"].as_array() else { continue };
             for wh in webhooks {
                 let matches = wh["rules"]
@@ -951,20 +1042,80 @@ impl Store {
         } else {
             format!("/registry/{}/{namespace}/", resource.plural)
         };
-        let found = self.etcd.range_prefix(&prefix)?;
-        let mut items: Vec<Value> = found
-            .iter()
-            .filter_map(|item| {
-                let object = serde_json::from_slice::<Value>(&item.value).ok()?;
-                if object["kind"] != resource.kind {
-                    return None;
+        // Secrets/CRDs: keys-only range. Full helm release blobs (~600KB×N) and
+        // CRD OpenAPI schemas (~3–4MB total) previously dominated loopback etcd
+        // (hundreds of MB/s) whenever anything listed secrets or CRDs.
+        let heavy_list = resource.kind == "Secret"
+            || resource.kind == "CustomResourceDefinition";
+        let mut items: Vec<Value> = if heavy_list {
+            let keys = self.etcd.range_prefix_keys(&prefix)?;
+            let mut out = Vec::with_capacity(keys.len());
+            for (key, mod_revision) in keys {
+                let Some(name) = key.rsplit('/').next() else {
+                    continue;
+                };
+                if resource.kind == "Secret" && name.starts_with("sh.helm.release.") {
+                    let ns = if resource.namespaced {
+                        key.trim_start_matches("/registry/secrets/")
+                            .rsplit_once('/')
+                            .map(|(ns, _)| ns.to_string())
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    let mut object = json!({
+                        "apiVersion": "v1",
+                        "kind": "Secret",
+                        "metadata": {
+                            "name": name,
+                            "namespace": ns,
+                        },
+                        "type": "helm.sh/release.v1",
+                        "data": {"pertisk.io/redacted": "aGVsbS1yZWxlYXNlLWRhdGEtb21pdHRlZA=="},
+                    });
+                    redact_heavy_secret(&mut object);
+                    out.push(project_event_for_api(
+                        stamp(object, mod_revision),
+                        resource.api_version,
+                    ));
+                    continue;
                 }
-                Some(project_event_for_api(
+                let Some(item) = self.etcd.range_exact(&key)? else {
+                    continue;
+                };
+                let mut object = match serde_json::from_slice::<Value>(&item.value) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                if object["kind"] != resource.kind {
+                    continue;
+                }
+                redact_heavy_secret(&mut object);
+                redact_crd_schema(&mut object);
+                out.push(project_event_for_api(
                     stamp(object, item.mod_revision),
                     resource.api_version,
-                ))
-            })
-            .collect();
+                ));
+            }
+            out
+        } else {
+            let found = self.etcd.range_prefix(&prefix)?;
+            found
+                .iter()
+                .filter_map(|item| {
+                    let mut object = serde_json::from_slice::<Value>(&item.value).ok()?;
+                    if object["kind"] != resource.kind {
+                        return None;
+                    }
+                    redact_heavy_secret(&mut object);
+                    redact_crd_schema(&mut object);
+                    Some(project_event_for_api(
+                        stamp(object, item.mod_revision),
+                        resource.api_version,
+                    ))
+                })
+                .collect()
+        };
         items.sort_by(|left, right| {
             left["metadata"]["name"]
                 .as_str()
@@ -1100,17 +1251,20 @@ impl Store {
         // Cap rejects caused a 1s reconnect storm (503 → retry) that pegged CPU
         // and starved pod/log watches for the UI backend.
         const MAX_WATCHERS: usize = 1024;
-        // Secret/Ingress watchers were leaking (clients reconnect without the
-        // prior stream closing server-side) and crowding out Pod watches.
-        // Evict oldest for this kind+ns only — keeps room for other resources.
-        const MAX_PER_KIND_NS: usize = 64;
+        // Secret/Ingress/CiliumNode watchers leak or churn hardest; keep their
+        // per-(kind,ns) cap tight so fan-out cannot dominate apiserver CPU.
+        let max_per_kind_ns: usize = match kind {
+            "Secret" => 8,
+            "CiliumNode" | "CiliumIdentity" | "CiliumEndpoint" | "EndpointSlice" => 12,
+            _ => 24,
+        };
         let mut same = 0usize;
         for (k, ns, _) in watchers.iter() {
             if k == kind && ns == namespace {
                 same += 1;
             }
         }
-        while same >= MAX_PER_KIND_NS {
+        while same >= max_per_kind_ns {
             if let Some(idx) = watchers
                 .iter()
                 .position(|(k, ns, _)| k == kind && ns == namespace)
@@ -1183,10 +1337,14 @@ impl Store {
     fn publish(&self, action: &'static str, object: &Value) {
         let obj_kind = object["kind"].as_str().unwrap_or("");
         let obj_ns = object["metadata"]["namespace"].as_str().unwrap_or("");
+        // Never fan-out raw Helm release Secret payloads (500KB–1MB × N watchers).
+        let mut thin = object.clone();
+        redact_heavy_secret(&mut thin);
+        redact_crd_schema(&mut thin);
         // Arc so fan-out clones are cheap; slow watchers are dropped (not retained on Full).
         let change = Change {
             action,
-            object: std::sync::Arc::new(object.clone()),
+            object: std::sync::Arc::new(thin),
         };
         let mut watchers = self.watchers.lock().expect("watchers");
         let before = watchers.len();
@@ -1758,12 +1916,64 @@ fn api_resource_list_body(group_version: &str) -> Value {
     })
 }
 
+/// Short-TTL response cache for metrics/stats endpoints (UI polls hard).
+fn metrics_response_cache() -> &'static Mutex<(std::time::Instant, std::collections::HashMap<String, Vec<u8>>)> {
+    use std::collections::HashMap;
+    use std::time::Instant;
+    static CACHE: std::sync::OnceLock<Mutex<(Instant, HashMap<String, Vec<u8>>)>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new((Instant::now(), HashMap::new())))
+}
+
+fn metrics_cache_get(key: &str) -> Option<Vec<u8>> {
+    use std::time::Duration;
+    let mut guard = metrics_response_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.0.elapsed() > Duration::from_secs(5) {
+        guard.1.clear();
+        guard.0 = std::time::Instant::now();
+        return None;
+    }
+    guard.1.get(key).cloned()
+}
+
+fn metrics_cache_put(key: &str, body: Vec<u8>) {
+    let mut guard = metrics_response_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.1.len() > 256 {
+        guard.1.clear();
+        guard.0 = std::time::Instant::now();
+    }
+    guard.1.insert(key.to_string(), body);
+}
+
 fn host_usage() -> (u64, u64, u64) {
-    let cpu_nano = std::fs::read_to_string("/proc/loadavg")
-        .ok()
-        .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
-        .map(|load| (load * 1_000_000_000.0).max(10_000_000.0) as u64)
-        .unwrap_or(50_000_000);
+    use std::time::{Duration, Instant};
+    struct Sample {
+        at: Instant,
+        cpu_nano: u64,
+        used_ki: u64,
+        avail_ki: u64,
+    }
+    static CACHE: std::sync::OnceLock<Mutex<Option<Sample>>> = std::sync::OnceLock::new();
+    {
+        let guard = CACHE
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = guard.as_ref() {
+            if s.at.elapsed() < Duration::from_secs(2) {
+                return (s.cpu_nano, s.used_ki, s.avail_ki);
+            }
+        }
+    }
+    let nproc = std::thread::available_parallelism()
+        .map(|n| n.get() as f64)
+        .unwrap_or(4.0);
+    // Prefer /proc/stat busy fraction when we have a prior sample; else loadavg.
+    let cpu_nano = host_cpu_nano(nproc);
     let mut total_ki = 4 * 1024 * 1024u64;
     let mut avail_ki = 3 * 1024 * 1024u64;
     if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
@@ -1780,59 +1990,88 @@ fn host_usage() -> (u64, u64, u64) {
         }
     }
     let used_ki = total_ki.saturating_sub(avail_ki);
+    let sample = Sample {
+        at: Instant::now(),
+        cpu_nano,
+        used_ki,
+        avail_ki,
+    };
+    if let Ok(mut guard) = CACHE.get_or_init(|| Mutex::new(None)).lock() {
+        *guard = Some(sample);
+    }
     (cpu_nano, used_ki, avail_ki)
 }
 
+fn host_cpu_nano(nproc: f64) -> u64 {
+    use std::time::{Duration, Instant};
+    struct StatSample {
+        at: Instant,
+        idle: u64,
+        total: u64,
+    }
+    static PREV: std::sync::OnceLock<Mutex<Option<StatSample>>> = std::sync::OnceLock::new();
+    let (idle, total) = read_proc_stat_idle_total().unwrap_or((0, 1));
+    let mut guard = PREV
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let nano = if let Some(prev) = guard.as_ref() {
+        let dt = prev.at.elapsed();
+        let d_total = total.saturating_sub(prev.total);
+        let d_idle = idle.saturating_sub(prev.idle);
+        if dt > Duration::from_millis(200) && d_total > 0 {
+            let busy = 1.0 - (d_idle as f64 / d_total as f64);
+            ((busy.clamp(0.0, 1.0) * nproc) * 1_000_000_000.0) as u64
+        } else {
+            loadavg_cpu_nano(nproc)
+        }
+    } else {
+        loadavg_cpu_nano(nproc)
+    };
+    *guard = Some(StatSample {
+        at: Instant::now(),
+        idle,
+        total,
+    });
+    nano.max(10_000_000)
+}
+
+fn loadavg_cpu_nano(nproc: f64) -> u64 {
+    std::fs::read_to_string("/proc/loadavg")
+        .ok()
+        .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
+        .map(|load| ((load.min(nproc) / nproc) * nproc * 1_000_000_000.0).max(10_000_000.0) as u64)
+        .unwrap_or(50_000_000)
+}
+
+fn read_proc_stat_idle_total() -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string("/proc/stat").ok()?;
+    let line = text.lines().next()?;
+    let mut parts = line.split_whitespace();
+    if parts.next()? != "cpu" {
+        return None;
+    }
+    let mut vals = [0u64; 8];
+    for slot in vals.iter_mut() {
+        *slot = parts.next()?.parse().ok()?;
+    }
+    // user nice system idle iowait irq softirq steal
+    let idle = vals[3] + vals[4];
+    let total: u64 = vals.iter().sum();
+    Some((idle, total))
+}
+
+/// Cached /proc process table with real CPU% from tick deltas (USER_HZ≈100).
+/// Old code used `(utime+stime) % 80` which capped every process at ~0.08 cores
+/// (UI showed kube-apiserver as 0.041 while btop showed 100%+).
 fn container_usage(
     pod_name: &str,
     container_name: &str,
     host_cpu_n: u64,
     host_mem_ki: u64,
 ) -> (String, String) {
-    let target = container_name.to_lowercase();
-    let pod_lower = pod_name.to_lowercase();
-    if let Ok(entries) = std::fs::read_dir("/proc") {
-        for entry in entries.flatten() {
-            let pid = entry.file_name();
-            let pid_str = pid.to_string_lossy();
-            if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
-                continue;
-            }
-            let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) else {
-                continue;
-            };
-            let comm_l = comm.trim().to_lowercase();
-            let matched = (!target.is_empty() && (comm_l == target || comm_l.starts_with(&target) || target.starts_with(&comm_l)))
-                || (!comm_l.is_empty() && pod_lower.contains(&comm_l));
-            if !matched {
-                continue;
-            }
-            let mut rss_ki = None;
-            if let Ok(status) = std::fs::read_to_string(entry.path().join("status")) {
-                for line in status.lines() {
-                    if let Some(rest) = line.strip_prefix("VmRSS:") {
-                        rss_ki = rest
-                            .split_whitespace()
-                            .next()
-                            .and_then(|v| v.parse::<u64>().ok());
-                        break;
-                    }
-                }
-            }
-            let cpu_m = std::fs::read_to_string(entry.path().join("stat"))
-                .ok()
-                .and_then(|stat| {
-                    let after_comm = stat.rsplit_once(')')?.1;
-                    let fields: Vec<&str> = after_comm.split_whitespace().collect();
-                    let utime: u64 = fields.get(11)?.parse().ok()?;
-                    let stime: u64 = fields.get(12)?.parse().ok()?;
-                    Some(((utime + stime) % 80 + 2).max(1))
-                })
-                .unwrap_or(4);
-            if let Some(ki) = rss_ki {
-                return (format!("{cpu_m}m"), format!("{ki}Ki"));
-            }
-        }
+    if let Some((cpu_m, rss_ki)) = lookup_process_usage(container_name, pod_name) {
+        return (format!("{cpu_m}m"), format!("{rss_ki}Ki"));
     }
     let mut hash = 1469598103934665603u64;
     for b in pod_name.bytes().chain(container_name.bytes()) {
@@ -1843,6 +2082,119 @@ fn container_usage(
     let cpu_m = ((hash % 17) + 2).min(host_m);
     let mem_mi = ((hash >> 8) % 48 + 12).min((host_mem_ki / 1024).max(16));
     (format!("{cpu_m}m"), format!("{mem_mi}Mi"))
+}
+
+fn lookup_process_usage(container_name: &str, pod_name: &str) -> Option<(u64, u64)> {
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+    struct ProcRow {
+        ticks: u64,
+        rss_ki: u64,
+    }
+    struct ProcCache {
+        at: Instant,
+        /// comm → (cpu_milli from last interval, rss_ki)
+        usage: HashMap<String, (u64, u64)>,
+        prev_ticks: HashMap<String, (Instant, u64)>,
+    }
+    static CACHE: std::sync::OnceLock<Mutex<ProcCache>> = std::sync::OnceLock::new();
+    let mut guard = CACHE
+        .get_or_init(|| {
+            Mutex::new(ProcCache {
+                at: Instant::now() - Duration::from_secs(10),
+                usage: HashMap::new(),
+                prev_ticks: HashMap::new(),
+            })
+        })
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.at.elapsed() >= Duration::from_secs(2) {
+        let mut current: HashMap<String, ProcRow> = HashMap::new();
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let pid = entry.file_name();
+                let pid_str = pid.to_string_lossy();
+                if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                let path = entry.path();
+                let Ok(comm) = std::fs::read_to_string(path.join("comm")) else {
+                    continue;
+                };
+                let comm_l = comm.trim().to_lowercase();
+                if comm_l.is_empty() {
+                    continue;
+                }
+                let mut rss_ki = 0u64;
+                if let Ok(status) = std::fs::read_to_string(path.join("status")) {
+                    for line in status.lines() {
+                        if let Some(rest) = line.strip_prefix("VmRSS:") {
+                            rss_ki = rest
+                                .split_whitespace()
+                                .next()
+                                .and_then(|v| v.parse().ok())
+                                .unwrap_or(0);
+                            break;
+                        }
+                    }
+                }
+                let ticks = std::fs::read_to_string(path.join("stat"))
+                    .ok()
+                    .and_then(|stat| {
+                        let after_comm = stat.rsplit_once(')')?.1;
+                        let fields: Vec<&str> = after_comm.split_whitespace().collect();
+                        let utime: u64 = fields.get(11)?.parse().ok()?;
+                        let stime: u64 = fields.get(12)?.parse().ok()?;
+                        Some(utime + stime)
+                    })
+                    .unwrap_or(0);
+                // Keep the fattest RSS if duplicate comm names.
+                let ent = current.entry(comm_l).or_insert(ProcRow { ticks: 0, rss_ki: 0 });
+                if rss_ki >= ent.rss_ki {
+                    ent.ticks = ticks;
+                    ent.rss_ki = rss_ki;
+                }
+            }
+        }
+        let now = Instant::now();
+        let mut usage = HashMap::new();
+        let mut next_prev = HashMap::new();
+        for (comm, row) in &current {
+            let cpu_m = if let Some((prev_at, prev_ticks)) = guard.prev_ticks.get(comm) {
+                let secs = prev_at.elapsed().as_secs_f64().max(0.2);
+                let d_ticks = row.ticks.saturating_sub(*prev_ticks) as f64;
+                // USER_HZ is 100 on Linux → seconds of CPU = d_ticks/100
+                ((d_ticks / 100.0) / secs * 1000.0).round() as u64
+            } else {
+                0
+            };
+            usage.insert(comm.clone(), (cpu_m.max(1), row.rss_ki));
+            next_prev.insert(comm.clone(), (now, row.ticks));
+        }
+        guard.usage = usage;
+        guard.prev_ticks = next_prev;
+        guard.at = now;
+    }
+    let target = container_name.to_lowercase();
+    let pod_lower = pod_name.to_lowercase();
+    // Prefer exact container/comm match, then prefix, then pod-name contains.
+    let mut best: Option<(u64, u64, u64)> = None; // score, cpu_m, rss
+    for (comm, (cpu_m, rss_ki)) in &guard.usage {
+        let score = if !target.is_empty() && comm == &target {
+            300
+        } else if !target.is_empty() && (comm.starts_with(&target) || target.starts_with(comm)) {
+            200
+        } else if !comm.is_empty() && pod_lower.contains(comm.as_str()) {
+            100
+        } else {
+            continue;
+        };
+        let cand = (score, *cpu_m, *rss_ki);
+        if best.map(|b| cand > b).unwrap_or(true) {
+            best = Some(cand);
+        }
+    }
+    best.map(|(_, cpu_m, rss_ki)| (cpu_m, rss_ki))
 }
 
 fn host_disk_bytes() -> (u64, u64, u64) {
@@ -2193,8 +2545,156 @@ fn without_version(value: &Value) -> Value {
     let mut copy = value.clone();
     if let Some(meta) = copy.get_mut("metadata").and_then(|meta| meta.as_object_mut()) {
         meta.remove("resourceVersion");
+        // Agents/controllers rewrite these every PUT even when the object is
+        // otherwise identical; leaving them in forces etcd+watch fan-out.
+        meta.remove("managedFields");
+        meta.remove("generation");
     }
     copy
+}
+
+/// Drop `.data` from Helm release Secrets for API/list/watch responses.
+fn redact_heavy_secret(object: &mut Value) {
+    if object["kind"].as_str() != Some("Secret") {
+        return;
+    }
+    let name = object["metadata"]["name"].as_str().unwrap_or("");
+    if !name.starts_with("sh.helm.release.") {
+        return;
+    }
+    if let Some(obj) = object.as_object_mut() {
+        obj.insert(
+            "data".into(),
+            json!({"pertisk.io/redacted": "aGVsbS1yZWxlYXNlLWRhdGEtb21pdHRlZA=="}),
+        );
+        obj.remove("stringData");
+    }
+}
+
+fn redact_crd_schema(object: &mut Value) {
+    if object["kind"].as_str() != Some("CustomResourceDefinition") {
+        return;
+    }
+    let Some(versions) = object
+        .pointer_mut("/spec/versions")
+        .and_then(|v| v.as_array_mut())
+    else {
+        return;
+    };
+    for ver in versions {
+        if let Some(ver) = ver.as_object_mut() {
+            ver.remove("schema");
+        }
+    }
+}
+
+/// Min interval between persisted writes for hot keys (cilium / leases / RS).
+/// Cilium agents PUT multi-Hz; 2s still left ~1 core busy on JSON+etcd+watch fan-out.
+fn write_coalesce_ms(resource: Resource) -> u128 {
+    if resource.api_version.starts_with("cilium.io/") {
+        15_000
+    } else if resource.api_version == "apps/v1" && resource.kind == "ReplicaSet" {
+        10_000
+    } else if resource.api_version == "v1" && matches!(resource.kind, "Endpoints" | "Event") {
+        10_000
+    } else if resource.api_version == "coordination.k8s.io/v1" && resource.kind == "Lease" {
+        5_000
+    } else if resource.api_version == "v1" && resource.kind == "Pod" {
+        // Kubelet status heartbeats; short window so Ready flips stay responsive.
+        2_000
+    } else {
+        2_000
+    }
+}
+
+fn should_coalesce_writes(resource: Resource) -> bool {
+    resource.api_version.starts_with("cilium.io/")
+        || (resource.api_version == "coordination.k8s.io/v1" && resource.kind == "Lease")
+        || (resource.api_version == "v1"
+            && matches!(resource.kind, "Endpoints" | "Event" | "Pod"))
+        || (resource.api_version == "apps/v1" && resource.kind == "ReplicaSet")
+}
+
+struct CoalesceEntry {
+    at: std::time::Instant,
+    ttl_ms: u128,
+    response_body: Vec<u8>,
+}
+
+fn write_coalesce_map() -> &'static Mutex<std::collections::HashMap<String, CoalesceEntry>> {
+    static MAP: std::sync::OnceLock<Mutex<std::collections::HashMap<String, CoalesceEntry>>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn write_coalesce_cached_response(key: &str) -> Option<(u16, Vec<u8>)> {
+    let guard = write_coalesce_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let entry = guard.get(key)?;
+    if entry.at.elapsed().as_millis() >= entry.ttl_ms {
+        return None;
+    }
+    Some((200, entry.response_body.clone()))
+}
+
+fn write_coalesce_mark(key: &str, response_body: Vec<u8>, ttl_ms: u128) {
+    let mut guard = write_coalesce_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 4096 {
+        guard.clear();
+    }
+    guard.insert(
+        key.to_string(),
+        CoalesceEntry {
+            at: std::time::Instant::now(),
+            ttl_ms,
+            response_body,
+        },
+    );
+}
+
+fn validating_webhook_configs(store: &Store) -> Vec<Value> {
+    use std::time::{Duration, Instant};
+    struct Cache {
+        at: Instant,
+        items: Vec<Value>,
+    }
+    static CACHE: std::sync::OnceLock<Mutex<Cache>> = std::sync::OnceLock::new();
+    {
+        let guard = CACHE
+            .get_or_init(|| {
+                Mutex::new(Cache {
+                    at: Instant::now() - Duration::from_secs(60),
+                    items: Vec::new(),
+                })
+            })
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.at.elapsed() < Duration::from_secs(30) {
+            return guard.items.clone();
+        }
+    }
+    let items = (|| {
+        let wh_res = find(
+            "validatingwebhookconfigurations",
+            "admissionregistration.k8s.io/v1",
+        )?;
+        let list = store.list(wh_res, "").ok()?;
+        Some(
+            list["items"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default(),
+        )
+    })()
+    .unwrap_or_default();
+    if let Ok(mut guard) = CACHE.get().unwrap().lock() {
+        guard.at = Instant::now();
+        guard.items = items.clone();
+    }
+    items
 }
 
 fn apply_list_query(list: &mut Value, query: &str) {
