@@ -1086,9 +1086,10 @@ impl Store {
         kind: &str,
         namespace: &str,
     ) -> Result<Receiver<Change>, (u16, Vec<u8>)> {
-        // Small buffer: large Secret/CRD Values queued across many watchers was a
-        // multi-hundred-MB RSS contributor under Cilium update rates.
-        let (tx, rx) = channel(4);
+        // Buffer must absorb CiliumNode / lease update bursts; buffer=4 caused
+        // mass Full→drop→reconnect storms that pegged apiserver CPU and made
+        // ordinary list/get multi-second. Cap per kind+ns still bounds RSS.
+        let (tx, rx) = channel(64);
         let mut watchers = self.watchers.lock().expect("watchers");
         // Opportunistic reap so reconnect storms do not retain dead senders until
         // an unrelated publish happens.
@@ -1199,9 +1200,28 @@ impl Store {
             match tx.try_send(change.clone()) {
                 Ok(()) => true,
                 Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                    eprintln!(
-                        "[watch] dropping slow watcher kind={kind} ns={ns} action={action}"
-                    );
+                    // Throttle: Cilium storms previously logged every drop.
+                    static LAST_DROP_LOG: std::sync::atomic::AtomicU64 =
+                        std::sync::atomic::AtomicU64::new(0);
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let prev = LAST_DROP_LOG.load(std::sync::atomic::Ordering::Relaxed);
+                    if now.saturating_sub(prev) >= 5
+                        && LAST_DROP_LOG
+                            .compare_exchange(
+                                prev,
+                                now,
+                                std::sync::atomic::Ordering::Relaxed,
+                                std::sync::atomic::Ordering::Relaxed,
+                            )
+                            .is_ok()
+                    {
+                        eprintln!(
+                            "[watch] dropping slow watcher kind={kind} ns={ns} action={action}"
+                        );
+                    }
                     false
                 }
                 Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,

@@ -42,7 +42,14 @@ impl Server {
         let (ready_tx, ready_rx) = mpsc::channel();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let thread = std::thread::spawn(move || {
-            let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            // Multi-thread: flush encode/write and concurrent Range/Put RPCs no
+            // longer serialize behind a single worker (still gated by Db mutex).
+            let runtime = match tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("etcd-kv")
+                .enable_all()
+                .build()
+            {
                 Ok(runtime) => runtime,
                 Err(err) => {
                     let _ = ready_tx.send(Err(err.to_string()));
@@ -368,20 +375,24 @@ async fn accept_loop(
                 }
             }
             _ = flush_tick.tick() => {
-                // Encode + clear dirty under the lock; write outside so Range/Put
-                // are not stalled on disk I/O. Re-mark dirty if the write fails.
+                // Clone map under the lock; serde JSON encode (~9MB) runs outside
+                // so Range/Put are not stalled on CPU. Disk write stays outside too.
                 let snapshot = {
                     let mut db = db.lock().await;
-                    match db.take_flush_bytes() {
-                        Ok(bytes) => bytes,
-                        Err(err) => {
-                            eprintln!("[etcd] flush encode failed: {err}");
-                            None
-                        }
-                    }
+                    db.take_flush_snapshot()
                 };
-                if let Some((path, bytes)) = snapshot {
+                if let Some((path, revision, keys)) = snapshot {
                     let write = tokio::task::spawn_blocking(move || {
+                        #[derive(Serialize)]
+                        struct SnapshotRef<'a> {
+                            revision: u64,
+                            keys: &'a BTreeMap<String, Record>,
+                        }
+                        let bytes = serde_json::to_vec(&SnapshotRef {
+                            revision,
+                            keys: &keys,
+                        })
+                        .map_err(|err| err.to_string())?;
                         let tmp = path.with_extension("json.tmp");
                         fs::write(&tmp, &bytes)
                             .and_then(|_| fs::rename(&tmp, &path))
@@ -413,12 +424,18 @@ async fn accept_loop(
     }
     let snapshot = {
         let mut db = db.lock().await;
-        db.take_flush_bytes().ok().flatten()
+        db.take_flush_snapshot()
     };
-    if let Some((path, bytes)) = snapshot {
-        let tmp = path.with_extension("json.tmp");
-        if let Err(err) = fs::write(&tmp, &bytes).and_then(|_| fs::rename(&tmp, &path)) {
-            eprintln!("[etcd] final flush failed: {err}");
+    if let Some((path, revision, keys)) = snapshot {
+        let snap = Snapshot { revision, keys };
+        match serde_json::to_vec(&snap) {
+            Ok(bytes) => {
+                let tmp = path.with_extension("json.tmp");
+                if let Err(err) = fs::write(&tmp, &bytes).and_then(|_| fs::rename(&tmp, &path)) {
+                    eprintln!("[etcd] final flush failed: {err}");
+                }
+            }
+            Err(err) => eprintln!("[etcd] final flush encode failed: {err}"),
         }
     }
 }
@@ -511,24 +528,14 @@ impl Db {
         })
     }
 
-    /// If dirty, encode the snapshot and clear dirty. Disk write happens outside
-    /// the Db mutex (see accept_loop); caller must set dirty again on write fail.
-    fn take_flush_bytes(&mut self) -> Result<Option<(PathBuf, Vec<u8>)>, String> {
+    /// If dirty, clone the map and clear dirty. JSON encode + disk write happen
+    /// outside the Db mutex (see accept_loop); caller must set dirty again on fail.
+    fn take_flush_snapshot(&mut self) -> Option<(PathBuf, u64, BTreeMap<String, Record>)> {
         if !self.dirty {
-            return Ok(None);
+            return None;
         }
-        #[derive(Serialize)]
-        struct SnapshotRef<'a> {
-            revision: u64,
-            keys: &'a BTreeMap<String, Record>,
-        }
-        let bytes = serde_json::to_vec(&SnapshotRef {
-            revision: self.revision,
-            keys: &self.keys,
-        })
-        .map_err(|err| err.to_string())?;
         self.dirty = false;
-        Ok(Some((self.path.clone(), bytes)))
+        Some((self.path.clone(), self.revision, self.keys.clone()))
     }
 
     fn put(&mut self, message: &[u8]) -> Result<Vec<u8>, String> {
@@ -586,9 +593,12 @@ impl Db {
 
 impl Drop for Db {
     fn drop(&mut self) {
-        if let Ok(Some((path, bytes))) = self.take_flush_bytes() {
-            let tmp = path.with_extension("json.tmp");
-            let _ = fs::write(&tmp, &bytes).and_then(|_| fs::rename(&tmp, &path));
+        if let Some((path, revision, keys)) = self.take_flush_snapshot() {
+            let snap = Snapshot { revision, keys };
+            if let Ok(bytes) = serde_json::to_vec(&snap) {
+                let tmp = path.with_extension("json.tmp");
+                let _ = fs::write(&tmp, &bytes).and_then(|_| fs::rename(&tmp, &path));
+            }
         }
     }
 }
