@@ -236,24 +236,17 @@ fn spawn_on_host_network(
 }
 
 /// True when this pod is already owned by a host process (static manifests /
-/// mirror pods, or a host-network command whose listen port is bound).
-/// The CRI hook must not create sandboxes for these — that remounts cgroup2
-/// under conflicting SELinux labels and tries to pull official kube images.
+/// mirror pods). The CRI hook must not create sandboxes for these — that
+/// remounts cgroup2 under conflicting SELinux labels and tries to pull
+/// official kube images.
+///
+/// Do NOT treat ordinary hostNetwork workloads (Grafana, etc.) as managed
+/// just because a listen port is listed — that returned `NoRuntime` and the
+/// kubelet still marked the pod Running with no container.
 pub(crate) fn host_process_managed(pod: &Value) -> bool {
-    if pod["spec"]["hostNetwork"] != true {
-        return false;
-    }
     let ann = &pod["metadata"]["annotations"];
-    if ann["kubernetes.io/config.source"].as_str() == Some("file")
+    ann["kubernetes.io/config.source"].as_str() == Some("file")
         || ann["kubernetes.io/config.mirror"].is_string()
-    {
-        return true;
-    }
-    pod["spec"]["containers"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|c| !occupied_listen_addrs(c).is_empty())
 }
 
 fn occupied_listen_addrs(container: &Value) -> Vec<std::net::SocketAddr> {

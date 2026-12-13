@@ -424,6 +424,10 @@ impl Store {
         // One host sample for the whole list — per-pod host_usage + /proc walks
         // previously pegged apiserver when UIs polled metrics.k8s.io/pods.
         let (host_cpu_n, host_mem_ki, _) = host_usage();
+        // /proc is local to this apiserver node. Only attribute real process
+        // usage to pods scheduled here — otherwise every kube-apiserver-*
+        // PodMetrics clone shows the primary's CPU (kubectl top looks identical).
+        let local_node = local_node_name();
         let items: Vec<Value> = list["items"]
             .as_array()
             .into_iter()
@@ -436,13 +440,22 @@ impl Store {
             .map(|pod| {
                 let pod_name = pod["metadata"]["name"].as_str().unwrap_or("");
                 let pod_ns = pod["metadata"]["namespace"].as_str().unwrap_or("default");
+                let on_local = pod["spec"]["nodeName"]
+                    .as_str()
+                    .zip(local_node.as_deref())
+                    .is_some_and(|(n, local)| n == local);
                 let containers: Vec<Value> = pod["spec"]["containers"]
                     .as_array()
                     .into_iter()
                     .flatten()
                     .map(|c| {
                         let cname = c["name"].as_str().unwrap_or("app");
-                        let (cpu, mem) = container_usage(pod_name, cname, host_cpu_n, host_mem_ki);
+                        let (cpu, mem) = if on_local {
+                            container_usage(pod_name, cname, host_cpu_n, host_mem_ki)
+                        } else {
+                            // Stable stub for remote pods (not the primary's /proc).
+                            synthetic_container_usage(pod_name, cname, host_cpu_n, host_mem_ki)
+                        };
                         json!({
                             "name": cname,
                             "usage": {
@@ -2091,6 +2104,16 @@ fn read_proc_stat_idle_total() -> Option<(u64, u64)> {
 /// Cached /proc process table with real CPU% from tick deltas (USER_HZ≈100).
 /// Old code used `(utime+stime) % 80` which capped every process at ~0.08 cores
 /// (UI showed kube-apiserver as 0.041 while btop showed 100%+).
+fn local_node_name() -> Option<String> {
+    if let Ok(name) = std::fs::read_to_string("/etc/hostname") {
+        let name = name.trim();
+        if !name.is_empty() {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
 fn container_usage(
     pod_name: &str,
     container_name: &str,
@@ -2100,6 +2123,15 @@ fn container_usage(
     if let Some((cpu_m, rss_ki)) = lookup_process_usage(container_name, pod_name) {
         return (format!("{cpu_m}m"), format!("{rss_ki}Ki"));
     }
+    synthetic_container_usage(pod_name, container_name, host_cpu_n, host_mem_ki)
+}
+
+fn synthetic_container_usage(
+    pod_name: &str,
+    container_name: &str,
+    host_cpu_n: u64,
+    host_mem_ki: u64,
+) -> (String, String) {
     let mut hash = 1469598103934665603u64;
     for b in pod_name.bytes().chain(container_name.bytes()) {
         hash ^= b as u64;

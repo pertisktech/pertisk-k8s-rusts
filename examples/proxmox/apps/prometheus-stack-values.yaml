@@ -6,10 +6,15 @@ prometheusOperator:
     enabled: false
   tls:
     enabled: false
+  # Co-locate with Grafana / ingress (VIP on worker-1).
+  nodeSelector:
+    kubernetes.io/hostname: k8s-rust-worker-1
 
 prometheus:
   prometheusSpec:
     retention: 14d
+    nodeSelector:
+      kubernetes.io/hostname: k8s-rust-worker-1
     storageSpec:
       volumeClaimTemplate:
         spec:
@@ -31,8 +36,13 @@ alertmanager:
               storage: 10Gi
 
 grafana:
+  enabled: true
   forceDeployDatasources: true
+  adminUser: admin
   adminPassword: "admin"
+  # Co-locate with pertisk-ingress (VIP / worker-1) — Cilium cross-node Service routing is unreliable.
+  nodeSelector:
+    kubernetes.io/hostname: k8s-rust-worker-1
   # Node LAN IP: cluster DNS short names + cross-node ClusterIP are unreliable here.
   datasources:
     datasources.yaml:
@@ -48,9 +58,27 @@ grafana:
           isDefault: false
           access: proxy
           url: http://10.1.1.122:3100
+  # Pertisk kubelet CRI starts only the first app container; keep a single
+  # container so Grafana itself is what actually runs (no kiwigrid sidecar).
   sidecar:
     datasources:
       enabled: false
     dashboards:
-      enabled: true
-      defaultFolderName: "General"
+      enabled: false
+  # Prefer hostNetwork so ingress on the same node can reach :3000 without
+  # relying on Cilium cross-pod ClusterIP (still broken for some CNI IPs).
+  hostNetwork: true
+  dnsPolicy: ClusterFirstWithHostNet
+  ingress:
+    enabled: true
+    ingressClassName: pertisk-proxy
+    annotations:
+      proxy.pertisk.tech/security-exempt: "true"
+    hosts:
+      - grafana.rust.pertisk.com
+    path: /
+    pathType: Prefix
+    tls:
+      - secretName: grafana-rust-tls
+        hosts:
+          - grafana.rust.pertisk.com

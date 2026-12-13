@@ -439,7 +439,10 @@ pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiE
                         emit_event(client, &ns, "Pod", &name, "Failed", &msg, "kubelet");
                         Some(("CreateContainerError", msg))
                     }
-                    crate::cri::StartOutcome::NoRuntime => None,
+                    crate::cri::StartOutcome::NoRuntime => Some((
+                        "CreateContainerError",
+                        "no container runtime available for this pod".into(),
+                    )),
                 }
             } else if exited && restart_policy != "Always" {
                 let code = runtime_state
@@ -482,7 +485,13 @@ pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiE
                         emit_event(client, &ns, "Pod", &name, "Failed", &msg, "kubelet");
                         Some(("CreateContainerError", msg))
                     }
-                    crate::cri::StartOutcome::NoRuntime => None,
+                    crate::cri::StartOutcome::NoRuntime => {
+                        // Image pods must not be marked Running without a runtime.
+                        Some((
+                            "CreateContainerError",
+                            "no container runtime available for this pod".into(),
+                        ))
+                    }
                 }
             }
         } else {
