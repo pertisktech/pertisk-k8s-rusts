@@ -271,10 +271,17 @@ fn start_cri(namespace: &str, pod_name: &str, pod: &Value, image: &str, cname: &
     let host_network = pod["spec"]["hostNetwork"].as_bool().unwrap_or(false);
     let use_cni = !host_network && has_cni_config();
     let privileged_sandbox = pod_needs_privileged_sandbox(pod);
+    // Write CRI logs into the kubelet layout so hostPath mounts of
+    // `/var/log/pods` (promtail, etc.) see real files — not dangling
+    // symlinks into /tmp/pertisk-cri outside that bind mount.
+    let log_dir = PathBuf::from("/var/log/pods").join(format!("{namespace}_{pod_name}_{uid}"));
+    if let Err(err) = fs::create_dir_all(&log_dir) {
+        return StartOutcome::CreateError(format!("create log dir: {err}"));
+    }
     let sandbox_path = dir.join("sandbox.json");
     if let Err(err) = write_json(
         &sandbox_path,
-        &sandbox_config_for(namespace, pod_name, uid, &dir, use_cni, privileged_sandbox),
+        &sandbox_config_for(namespace, pod_name, uid, &log_dir, use_cni, privileged_sandbox),
     ) {
         return StartOutcome::CreateError(format!("write sandbox config: {err}"));
     }
@@ -290,19 +297,35 @@ fn start_cri(namespace: &str, pod_name: &str, pod: &Value, image: &str, cname: &
         }
     }
     for img in &images_to_pull {
-        if !run_ok("crictl", &["inspecti", "-q", img]) && !run_ok("crictl", &["pull", img]) {
-            return StartOutcome::ImagePullError(format!("crictl pull failed for {img}"));
+        // Prefer a local image. Registry pulls often fail with Docker Hub
+        // rate-limit / HTML bodies ("manifest is not JSON") even when the
+        // image is already present in containerd.
+        if image_present_locally(img) {
+            continue;
         }
+        if run_ok("crictl", &["pull", img]) || run_ok("ctr", &["-n", "k8s.io", "images", "pull", img])
+        {
+            continue;
+        }
+        // Last chance: pull may have partially failed after layers existed.
+        if image_present_locally(img) {
+            continue;
+        }
+        return StartOutcome::ImagePullError(format!(
+            "failed to pull {img}: not present locally and registry pull failed"
+        ));
     }
 
-    // CRI-O rejects privileged containers unless the sandbox itself is
-    // privileged. Drop any older non-privileged sandbox before runp.
-    if privileged_sandbox {
-        if let Some(old) = existing_sandbox(namespace, pod_name) {
-            if !sandbox_is_privileged(&old) {
-                let _ = run_ok("crictl", &["stopp", &old]);
-                let _ = run_ok("crictl", &["rmp", "-f", &old]);
-            }
+    // Drop a reused sandbox when it no longer matches the pod: CRI-O needs a
+    // privileged sandbox for privileged containers, and hostNetwork pods must
+    // not keep a prior CNI (POD-network) sandbox — otherwise Promtail etc. stay
+    // unreachable on the host and cannot reach the apiserver.
+    if let Some(old) = existing_sandbox(namespace, pod_name) {
+        let priv_mismatch = privileged_sandbox && !sandbox_is_privileged(&old);
+        let net_mismatch = sandbox_uses_pod_network(&old) != use_cni;
+        if priv_mismatch || net_mismatch {
+            let _ = run_ok("crictl", &["stopp", &old]);
+            let _ = run_ok("crictl", &["rmp", "-f", &old]);
         }
     }
     let Some(pod_id) = existing_sandbox(namespace, pod_name)
@@ -381,6 +404,9 @@ fn start_cri(namespace: &str, pod_name: &str, pod: &Value, image: &str, cname: &
     if !run_ok("crictl", &["start", &container_id]) {
         return StartOutcome::CreateError(format!("crictl start failed for {image}"));
     }
+    // Keep a copy under /tmp/pertisk-cri for kubectl logs readers that still
+    // look there; hard-link when possible so both paths share the CRI file.
+    mirror_logs_to_cri_dir(&log_dir, &dir, pod);
     let (pod_ip, pod_ipv6) = if use_cni {
         inspect_sandbox_ips(&pod_id)
     } else {
@@ -390,6 +416,40 @@ fn start_cri(namespace: &str, pod_name: &str, pod: &Value, image: &str, cname: &
         image: image.to_string(),
         pod_ip,
         pod_ipv6,
+    }
+}
+
+fn mirror_logs_to_cri_dir(log_dir: &Path, cri_dir: &Path, pod: &Value) {
+    let link_or_copy = |src: &Path, dst: &Path| {
+        if !src.exists() {
+            return;
+        }
+        let _ = fs::remove_file(dst);
+        if fs::hard_link(src, dst).is_err() {
+            let _ = fs::copy(src, dst);
+        }
+    };
+    if let Some(inits) = pod["spec"]["initContainers"].as_array() {
+        for (idx, init) in inits.iter().enumerate() {
+            let init_name = init["name"].as_str().unwrap_or("init");
+            let src = log_dir.join(init_name).join("0.log");
+            let dst = cri_dir.join(format!("init-{idx}-{init_name}.log"));
+            link_or_copy(&src, &dst);
+        }
+    }
+    if let Some(containers) = pod["spec"]["containers"].as_array() {
+        for (idx, container) in containers.iter().enumerate() {
+            let cname = container["name"].as_str().unwrap_or("container");
+            let src = log_dir.join(cname).join("0.log");
+            let ns = pod["metadata"]["namespace"].as_str().unwrap_or("");
+            let pod_name = pod["metadata"]["name"].as_str().unwrap_or("");
+            let dst = if idx == 0 {
+                cri_dir.join(format!("k8s-{ns}-{pod_name}.log"))
+            } else {
+                cri_dir.join(format!("k8s-{ns}-{pod_name}-{cname}.log"))
+            };
+            link_or_copy(&src, &dst);
+        }
     }
 }
 
@@ -638,6 +698,9 @@ fn prepare_volume_roots(dir: &Path, namespace: &str, pod: &Value) -> HashMap<Str
                 if let Some(cm) = vol["configMap"]["name"].as_str() {
                     materialize_configmap(namespace, cm, &ed);
                 }
+                if let Some(secret) = vol["secret"]["secretName"].as_str() {
+                    materialize_secret(namespace, secret, &ed);
+                }
                 roots.insert(vname.to_string(), ed);
             }
         } else if let Some(nfs) = vol["nfs"].as_object() {
@@ -685,6 +748,30 @@ fn prepare_volume_roots(dir: &Path, namespace: &str, pod: &Value) -> HashMap<Str
                     "/var/lib/kubelet/pods/{uid}/volumes/kubernetes.io~pvc/{claim}"
                 ));
                 let _ = fs::create_dir_all(&target);
+                // Resolve PVC → PV and mount backed storage (NFS/hostPath).
+                // Without this, pods only get an empty local directory.
+                if let Some(client) = kube_local_client() {
+                    if let Ok(pvc_obj) = client.get_json(&format!(
+                        "/api/v1/namespaces/{namespace}/persistentvolumeclaims/{claim}"
+                    )) {
+                        if let Some(pv_name) = pvc_obj["spec"]["volumeName"].as_str() {
+                            if let Ok(pv) =
+                                client.get_json(&format!("/api/v1/persistentvolumes/{pv_name}"))
+                            {
+                                mount_persistent_volume(&pv, &target);
+                            }
+                        }
+                    }
+                }
+                // Match pod fsGroup so non-root containers can write (NFS often
+                // ignores fsGroup; explicit chown covers static NFS PVs).
+                if let Some(gid) = pod["spec"]["securityContext"]["fsGroup"].as_u64() {
+                    let _ = run_ok(
+                        "chown",
+                        &["-R", &format!(":{gid}"), &target.to_string_lossy()],
+                    );
+                    let _ = run_ok("chmod", &["-R", "g+rwX", &target.to_string_lossy()]);
+                }
                 roots.insert(vname.to_string(), target);
             }
         }
@@ -873,6 +960,54 @@ fn kube_local_client() -> Option<crate::Client> {
         .ok()
 }
 
+/// Mount a PersistentVolume's backend onto `target` (NFS or hostPath).
+/// Idempotent: skips when `target` is already a mountpoint.
+fn mount_persistent_volume(pv: &Value, target: &Path) {
+    if is_mountpoint(target) {
+        return;
+    }
+    let _ = fs::create_dir_all(target);
+    if let Some(nfs) = pv["spec"]["nfs"].as_object() {
+        if let (Some(server), Some(path)) = (
+            nfs.get("server").and_then(|v| v.as_str()),
+            nfs.get("path").and_then(|v| v.as_str()),
+        ) {
+            let src = format!("{server}:{path}");
+            // Prefer nfs4 (matches typical Alma/RHEL exports); fall back to nfs.
+            if !run_ok("mount", &["-t", "nfs4", &src, &target.to_string_lossy()]) {
+                let _ = run_ok("mount", &["-t", "nfs", &src, &target.to_string_lossy()]);
+            }
+        }
+        return;
+    }
+    if let Some(hp) = pv["spec"]["hostPath"]["path"].as_str() {
+        let src = PathBuf::from(hp);
+        let _ = fs::create_dir_all(&src);
+        let _ = run_ok(
+            "mount",
+            &[
+                "--bind",
+                &src.to_string_lossy(),
+                &target.to_string_lossy(),
+            ],
+        );
+    }
+}
+
+fn is_mountpoint(path: &Path) -> bool {
+    let Ok(s) = fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+    let needle = format!(" {}", path.to_string_lossy());
+    s.lines().any(|line| {
+        line.split_whitespace()
+            .nth(4)
+            .map(|mp| mp == path.to_string_lossy())
+            .unwrap_or(false)
+            || line.contains(&format!("{needle} "))
+    })
+}
+
 fn read_configmap_key(namespace: &str, name: &str, key: &str) -> Option<String> {
     let client = kube_local_client()?;
     let cm = client
@@ -927,6 +1062,37 @@ fn materialize_configmap(namespace: &str, name: &str, target: &Path) {
     };
     if let Some(data) = cm["data"].as_object() {
         for (key, value) in data {
+            if let Some(text) = value.as_str() {
+                let _ = fs::write(target.join(key), text);
+            }
+        }
+    }
+}
+
+fn materialize_secret(namespace: &str, name: &str, target: &Path) {
+    use base64::Engine as _;
+    let Some(client) = kube_local_client() else {
+        return;
+    };
+    let Ok(secret) = client.get_json(&format!("/api/v1/namespaces/{namespace}/secrets/{name}")) else {
+        return;
+    };
+    // Prefer .data (base64). Fall back to .stringData for objects that were
+    // stored before the apiserver normalized stringData on write.
+    if let Some(data) = secret["data"].as_object() {
+        for (key, value) in data {
+            if let Some(b64) = value.as_str() {
+                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
+                    let _ = fs::write(target.join(key), bytes);
+                }
+            }
+        }
+    }
+    if let Some(data) = secret["stringData"].as_object() {
+        for (key, value) in data {
+            if target.join(key).exists() {
+                continue;
+            }
             if let Some(text) = value.as_str() {
                 let _ = fs::write(target.join(key), text);
             }
@@ -1157,6 +1323,18 @@ fn sandbox_config_for(
     // "unable to set hostname without a private UTS namespace".
     if use_cni {
         cfg["hostname"] = json!(pod_name);
+        // ClusterFirst DNS (default for non-hostNetwork pods). Without this,
+        // containerd copies the host resolv.conf and cluster Service names
+        // (e.g. `loki`) fail against LAN DNS.
+        cfg["dns_config"] = json!({
+            "servers": ["10.96.0.10"],
+            "searches": [
+                format!("{namespace}.svc.cluster.local"),
+                "svc.cluster.local",
+                "cluster.local"
+            ],
+            "options": ["ndots:5"]
+        });
     }
     cfg
 }
@@ -1195,27 +1373,49 @@ fn pod_needs_privileged_sandbox(pod: &Value) -> bool {
 }
 
 fn sandbox_is_privileged(pod_id: &str) -> bool {
-    let out = Command::new("crictl")
-        .args(["inspectp", "-o", "json", pod_id])
-        .output();
-    let Ok(out) = out else {
+    let Some(v) = inspect_sandbox_json(pod_id) else {
         return false;
     };
-    if !out.status.success() {
+    v["info"]["runtimeSpec"]["linux"]["privileged"].as_bool() == Some(true)
+        || v["status"]["annotations"]["io.kubernetes.cri-o.Privileged"].as_str() == Some("true")
+        || format!("{v}").contains("\"privileged\":true")
+        || format!("{v}").contains("\"privileged\": true")
+}
+
+/// True when the sandbox is on the CNI/POD network (`NamespaceMode::POD` or a
+/// non-empty pod IP). Host-network sandboxes use `NamespaceMode::NODE`.
+fn sandbox_uses_pod_network(pod_id: &str) -> bool {
+    let Some(v) = inspect_sandbox_json(pod_id) else {
+        // Fail open toward recreating when we cannot inspect.
+        return true;
+    };
+    let mode = v["status"]["linux"]["namespaces"]["options"]["network"]
+        .as_u64()
+        .or_else(|| v["status"]["linux"]["namespaces"]["options"]["Network"].as_u64());
+    if mode == Some(u64::from(NAMESPACE_MODE_NODE)) {
         return false;
     }
-    let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) else {
-        return false;
-    };
-    v["status"]["linux"]["namespaces"]["options"]["network"]
-        .as_u64()
-        .is_some()
-        && (v["info"]["runtimeSpec"]["linux"]["privileged"].as_bool() == Some(true)
-            || v["status"]["annotations"]["io.kubernetes.cri-o.Privileged"]
-                .as_str()
-                == Some("true")
-            || format!("{v}").contains("\"privileged\":true")
-            || format!("{v}").contains("\"privileged\": true"))
+    if mode == Some(u64::from(NAMESPACE_MODE_POD)) {
+        return true;
+    }
+    // Fall back: CNI sandboxes report a pod IP; host-network often leave it empty.
+    let ip = v["status"]["network"]["ip"]
+        .as_str()
+        .or_else(|| v["status"]["network"]["IP"].as_str())
+        .unwrap_or("")
+        .trim();
+    !ip.is_empty()
+}
+
+fn inspect_sandbox_json(pod_id: &str) -> Option<Value> {
+    let out = Command::new("crictl")
+        .args(["inspectp", "-o", "json", pod_id])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&out.stdout).ok()
 }
 
 /// CRI `NamespaceMode::POD` and `NamespaceMode::NODE`.
@@ -1235,7 +1435,7 @@ pub fn container_config_with_mounts(cname: &str, image: &str, pod: &Value, mount
             "metadata": {"name": cname, "attempt": 1},
             "image": {"image": image},
             "mounts": mounts,
-            "log_path": "0.log",
+            "log_path": "container/0.log",
             "linux": {}
         }),
     }
@@ -1284,6 +1484,18 @@ fn container_config_for(
             .unwrap_or_default()
     };
     let linux = build_linux_container(container, pod);
+    // Relative to PodSandboxConfig.log_directory (`/var/log/pods/<ns>_<pod>_<uid>`).
+    let k8s_container = container["name"].as_str().unwrap_or(cname);
+    let _ = fs::create_dir_all(
+        PathBuf::from("/var/log/pods")
+            .join(format!(
+                "{}_{}_{}",
+                pod["metadata"]["namespace"].as_str().unwrap_or(""),
+                pod["metadata"]["name"].as_str().unwrap_or(""),
+                pod["metadata"]["uid"].as_str().unwrap_or("")
+            ))
+            .join(k8s_container),
+    );
     json!({
         "metadata": {"name": cname, "attempt": 1},
         "image": {"image": image},
@@ -1291,7 +1503,7 @@ fn container_config_for(
         "args": expand("args"),
         "envs": envs,
         "mounts": mounts,
-        "log_path": format!("{cname}.log"),
+        "log_path": format!("{k8s_container}/0.log"),
         "linux": linux
     })
 }
@@ -1326,24 +1538,44 @@ pub fn inspect_app_container(namespace: &str, pod_name: &str) -> Option<Containe
     })
 }
 
-/// Read CRI container logs for a pod (files under /tmp/pertisk-cri/...).
+/// Read CRI container logs for a pod (`/var/log/pods/...` or `/tmp/pertisk-cri/...`).
 pub fn read_pod_logs(namespace: &str, pod_name: &str) -> Vec<u8> {
-    let dir = std::env::temp_dir()
-        .join("pertisk-cri")
-        .join(format!("{namespace}-{pod_name}"));
     let mut body = Vec::new();
-    let Ok(entries) = fs::read_dir(&dir) else {
-        return body;
-    };
-    let mut files: Vec<PathBuf> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e == "log")
-        })
-        .collect();
+    let mut files: Vec<PathBuf> = Vec::new();
+    // Prefer kubelet layout.
+    if let Ok(entries) = fs::read_dir("/var/log/pods") {
+        for ent in entries.flatten() {
+            let name = ent.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with(&format!("{namespace}_{pod_name}_")) {
+                if let Ok(containers) = fs::read_dir(ent.path()) {
+                    for c in containers.flatten() {
+                        let log = c.path().join("0.log");
+                        if log.is_file() {
+                            files.push(log);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if files.is_empty() {
+        let dir = std::env::temp_dir()
+            .join("pertisk-cri")
+            .join(format!("{namespace}-{pod_name}"));
+        if let Ok(entries) = fs::read_dir(&dir) {
+            files.extend(
+                entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e == "log")
+                    }),
+            );
+        }
+    }
     files.sort();
     for path in files {
         if let Ok(bytes) = fs::read(&path) {
@@ -1553,6 +1785,26 @@ fn write_json(path: &Path, value: &Value) -> std::io::Result<()> {
     fs::write(path, bytes)
 }
 
+fn image_present_locally(image: &str) -> bool {
+    if run_ok("crictl", &["inspecti", "-q", image]) {
+        return true;
+    }
+    // ctr treats a missing image as a non-zero exit; success means present.
+    if run_ok("ctr", &["-n", "k8s.io", "images", "check", &format!("name=={image}")]) {
+        return true;
+    }
+    // Also match un-prefixed names (grafana/promtail:3.5.1 vs docker.io/...).
+    let alt = if image.starts_with("docker.io/") {
+        image.trim_start_matches("docker.io/").to_string()
+    } else if !image.contains('/') {
+        return false;
+    } else {
+        format!("docker.io/{image}")
+    };
+    run_ok("crictl", &["inspecti", "-q", &alt])
+        || run_ok("ctr", &["-n", "k8s.io", "images", "check", &format!("name=={alt}")])
+}
+
 fn run_ok(bin: &str, args: &[&str]) -> bool {
     Command::new(bin)
         .args(args)
@@ -1669,6 +1921,6 @@ mod tests {
         assert_eq!(cfg["image"]["image"], "nginx:1.27");
         assert_eq!(cfg["command"], json!(["/bin/sh", "-c"]));
         assert_eq!(cfg["args"], json!(["sleep 1"]));
-        assert_eq!(cfg["log_path"], "0.log");
+        assert_eq!(cfg["log_path"], "container/0.log");
     }
 }

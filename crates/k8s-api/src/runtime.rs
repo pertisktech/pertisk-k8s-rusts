@@ -23,8 +23,15 @@ use crate::ApiError;
 pub fn supervise(pod_dir: &Path, node_name: &str, client: &Client) -> Result<Vec<String>, ApiError> {
     let pods = client.get_json("/api/v1/pods")?;
     let mut started = Vec::new();
+    // When containerd/CRI-O/Docker is up, workload pods are started by
+    // `cri::start_container`. Native supervise must not also HTTP-pull their
+    // images (Docker Hub rate-limits → "manifest is not JSON" spam).
+    let cri_handles_workloads = crate::cri::host_runtime().is_some();
     for pod in pods["items"].as_array().cloned().unwrap_or_default() {
         if pod["spec"]["nodeName"].as_str() != Some(node_name) {
+            continue;
+        }
+        if cri_handles_workloads && !host_process_managed(&pod) {
             continue;
         }
         let host_network = pod["spec"]["hostNetwork"] == true;

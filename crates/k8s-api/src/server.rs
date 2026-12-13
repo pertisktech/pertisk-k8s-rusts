@@ -850,13 +850,25 @@ async fn serve_h2_connection(
                     partial_meta,
                 } => {
                     let replay = watch_replay_current_objects(&query);
-                    let Ok((initial, list_rv, kind, api_version, mut updates)) =
-                        service.store.open_watch_with_items(&path, replay)
-                    else {
-                        let Ok(resp) = http::Response::builder().status(404).body(()) else { return };
-                        let _ = respond.send_response(resp, true);
-                        return;
-                    };
+                    let (initial, list_rv, kind, api_version, mut updates) =
+                        match service.store.open_watch_with_items(&path, replay) {
+                            Ok(opened) => opened,
+                            Err((code, payload)) => {
+                                let mut builder = http::Response::builder()
+                                    .status(code)
+                                    .header("content-type", "application/json");
+                                if code == 503 {
+                                    builder = builder.header("retry-after", "5");
+                                }
+                                let Ok(resp) = builder.body(()) else { return };
+                                if let Ok(mut send) = respond.send_response(resp, payload.is_empty()) {
+                                    if !payload.is_empty() {
+                                        let _ = send.send_data(Bytes::from(payload), true);
+                                    }
+                                }
+                                return;
+                            }
+                        };
                     let Ok(resp) = http::Response::builder()
                         .status(200)
                         .header("content-type", "application/json")
@@ -1016,14 +1028,24 @@ async fn serve_h1_connection(
             partial_meta,
         } => {
             let replay = watch_replay_current_objects(&query);
-            let Ok((initial, list_rv, kind, api_version, mut updates)) =
-                service.store.open_watch_with_items(&path, replay)
-            else {
-                tls.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
-                    .await
-                    .map_err(ApiError::message)?;
-                return Ok(());
-            };
+            let (initial, list_rv, kind, api_version, mut updates) =
+                match service.store.open_watch_with_items(&path, replay) {
+                    Ok(opened) => opened,
+                    Err((code, payload)) => {
+                        let retry = if code == 503 {
+                            "retry-after: 5\r\n"
+                        } else {
+                            ""
+                        };
+                        let header = format!(
+                            "HTTP/1.1 {code} Error\r\ncontent-type: application/json\r\ncontent-length: {}\r\n{retry}connection: close\r\n\r\n",
+                            payload.len()
+                        );
+                        tls.write_all(header.as_bytes()).await.map_err(ApiError::message)?;
+                        tls.write_all(&payload).await.map_err(ApiError::message)?;
+                        return Ok(());
+                    }
+                };
             tls.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n")
                 .await
                 .map_err(ApiError::message)?;
@@ -1470,11 +1492,13 @@ where
     let (_empty, mut list_rv, kind, api_version, mut events) = match opened {
         Ok(opened) => opened,
         Err((status, payload)) => {
-            let response = http::Response::builder()
+            let mut builder = http::Response::builder()
                 .status(status)
-                .header("content-type", "application/json")
-                .body(())
-                .map_err(ApiError::message)?;
+                .header("content-type", "application/json");
+            if status == 503 {
+                builder = builder.header("retry-after", "5");
+            }
+            let response = builder.body(()).map_err(ApiError::message)?;
             stream.send_response(response).await.map_err(ApiError::message)?;
             stream.send_data(Bytes::from(payload)).await.map_err(ApiError::message)?;
             stream.finish().await.map_err(ApiError::message)?;
@@ -1763,9 +1787,19 @@ async fn handle_pod(
                 ],
                 exec::PodAction::Log => Vec::new(),
             };
-            match client.exchange(method, &forwarded, stdin, &headers).await {
-                Ok((status, body)) => (status, content, body),
-                Err(err) => (502, "text/plain", format!("kubelet: {err}\n").into_bytes()),
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(8),
+                client.exchange(method, &forwarded, stdin, &headers),
+            )
+            .await
+            {
+                Ok(Ok((status, body))) => (status, content, body),
+                Ok(Err(err)) => (502, "text/plain", format!("kubelet: {err}\n").into_bytes()),
+                Err(_) => (
+                    504,
+                    "text/plain",
+                    b"kubelet: timed out talking to node\n".to_vec(),
+                ),
             }
         }
     }
@@ -1961,15 +1995,27 @@ fn remember_output(service: &Service, namespace: &str, name: &str, output: &exec
 
 fn kubelet_addr(node: &serde_json::Value) -> Option<SocketAddr> {
     let port = node["status"]["daemonEndpoints"]["kubeletEndpoint"]["Port"].as_u64()?;
-    let ip = node["status"]["addresses"]
-        .as_array()
-        .and_then(|addresses| {
+    let addresses = node["status"]["addresses"].as_array()?;
+    // Prefer IPv4 InternalIP — dual-stack nodes list v6 too, and the kubelet
+    // exec listener currently binds IPv4 (0.0.0.0).
+    let ip = addresses
+        .iter()
+        .find_map(|address| {
+            if address["type"] != "InternalIP" {
+                return None;
+            }
+            let a = address["address"].as_str()?;
+            if a.contains(':') {
+                None
+            } else {
+                Some(a)
+            }
+        })
+        .or_else(|| {
             addresses.iter().find_map(|address| {
-                if address["type"] == "InternalIP" {
-                    address["address"].as_str()
-                } else {
-                    None
-                }
+                (address["type"] == "InternalIP")
+                    .then(|| address["address"].as_str())
+                    .flatten()
             })
         })
         .unwrap_or("127.0.0.1");

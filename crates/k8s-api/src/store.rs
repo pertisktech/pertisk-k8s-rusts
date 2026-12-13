@@ -719,6 +719,9 @@ impl Store {
         if resource.kind == "Event" {
             normalize_event_for_storage(&mut object);
         }
+        if resource.kind == "Secret" {
+            normalize_secret_for_storage(&mut object);
+        }
         if resource.kind == "Namespace" {
             if !object.get("status").map(|s| s.is_object()).unwrap_or(false) {
                 object["status"] = json!({});
@@ -1092,15 +1095,55 @@ impl Store {
         let before = watchers.len();
         watchers.retain(|(_, _, tx)| !tx.is_closed());
         let reaped = before - watchers.len();
-        // Hard cap: reject new watches (503) instead of silently dropping the
-        // oldest — eviction forced immediate client reconnects and pegged us at
-        // MAX forever while RSS climbed from churn allocations.
-        const MAX_WATCHERS: usize = 256;
+        // HA + Cilium + cert-manager + pertisk-kube-backend needs well above 256.
+        // Cap rejects caused a 1s reconnect storm (503 → retry) that pegged CPU
+        // and starved pod/log watches for the UI backend.
+        const MAX_WATCHERS: usize = 1024;
+        // Secret/Ingress watchers were leaking (clients reconnect without the
+        // prior stream closing server-side) and crowding out Pod watches.
+        // Evict oldest for this kind+ns only — keeps room for other resources.
+        const MAX_PER_KIND_NS: usize = 64;
+        let mut same = 0usize;
+        for (k, ns, _) in watchers.iter() {
+            if k == kind && ns == namespace {
+                same += 1;
+            }
+        }
+        while same >= MAX_PER_KIND_NS {
+            if let Some(idx) = watchers
+                .iter()
+                .position(|(k, ns, _)| k == kind && ns == namespace)
+            {
+                watchers.remove(idx);
+                same -= 1;
+            } else {
+                break;
+            }
+        }
         if watchers.len() >= MAX_WATCHERS {
-            eprintln!(
-                "[watch] watchers={} at cap; rejecting {kind} ns={namespace}",
-                watchers.len()
-            );
+            // Throttle logs: reject storms previously wrote ~50 lines/sec.
+            static LAST_REJECT_LOG: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let prev = LAST_REJECT_LOG.load(std::sync::atomic::Ordering::Relaxed);
+            if now.saturating_sub(prev) >= 5
+                && LAST_REJECT_LOG
+                    .compare_exchange(
+                        prev,
+                        now,
+                        std::sync::atomic::Ordering::Relaxed,
+                        std::sync::atomic::Ordering::Relaxed,
+                    )
+                    .is_ok()
+            {
+                eprintln!(
+                    "[watch] watchers={} at cap; rejecting {kind} ns={namespace}",
+                    watchers.len()
+                );
+            }
             return Err(status(
                 503,
                 format!("too many watches (max {MAX_WATCHERS}); retry later"),
@@ -1108,9 +1151,9 @@ impl Store {
         }
         watchers.push((kind.to_string(), namespace.to_string(), tx));
         let n = watchers.len();
-        if reaped > 0 && (reaped >= 10 || n % 25 == 0) {
+        if reaped > 0 && (reaped >= 10 || n % 50 == 0) {
             eprintln!("[watch] watchers={n} (reaped {reaped} closed; subscribed {kind} ns={namespace})");
-        } else if n == 1 || n % 25 == 0 || n > 200 {
+        } else if n == 1 || n % 50 == 0 || n > 900 {
             eprintln!("[watch] watchers={n} (subscribed {kind} ns={namespace})");
         }
         Ok(rx)
@@ -1867,6 +1910,34 @@ fn storage_key(resource: Resource, namespace: &str, name: &str) -> String {
         format!("/registry/{}/{namespace}/{name}", resource.plural)
     } else {
         format!("/registry/{}/{name}", resource.plural)
+    }
+}
+
+/// Kubernetes accepts Secret.stringData on write, base64-encodes into .data,
+/// and drops stringData from the stored object. Without this, helm charts that
+/// only set stringData (loki-promtail) leave .data empty and volume mounts fail.
+fn normalize_secret_for_storage(object: &mut Value) {
+    use base64::Engine as _;
+    let Some(string_data) = object
+        .as_object_mut()
+        .and_then(|o| o.remove("stringData"))
+    else {
+        return;
+    };
+    let Some(map) = string_data.as_object() else {
+        return;
+    };
+    if !object["data"].is_object() {
+        object["data"] = json!({});
+    }
+    let data = object["data"].as_object_mut().expect("data");
+    for (key, value) in map {
+        if let Some(text) = value.as_str() {
+            data.insert(
+                key.clone(),
+                json!(base64::engine::general_purpose::STANDARD.encode(text.as_bytes())),
+            );
+        }
     }
 }
 

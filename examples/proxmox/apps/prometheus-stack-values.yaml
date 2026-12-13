@@ -1,0 +1,56 @@
+namespaceOverride: "monitoring"
+
+# Admission webhooks need working Jobs + Cilium; keep off on this cluster.
+prometheusOperator:
+  admissionWebhooks:
+    enabled: false
+  tls:
+    enabled: false
+
+prometheus:
+  prometheusSpec:
+    retention: 14d
+    storageSpec:
+      volumeClaimTemplate:
+        spec:
+          storageClassName: nfs-client
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 50Gi
+
+alertmanager:
+  alertmanagerSpec:
+    storage:
+      volumeClaimTemplate:
+        spec:
+          storageClassName: nfs-client
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 10Gi
+
+grafana:
+  forceDeployDatasources: true
+  adminPassword: "admin"
+  # Node LAN IP: cluster DNS short names + cross-node ClusterIP are unreliable here.
+  datasources:
+    datasources.yaml:
+      apiVersion: 1
+      datasources:
+        - name: Prometheus
+          type: prometheus
+          url: http://kube-prometheus-stack-prometheus.monitoring:9090
+          access: proxy
+          isDefault: true
+        - name: Loki
+          type: loki
+          isDefault: false
+          access: proxy
+          url: http://10.1.1.122:3100
+  sidecar:
+    datasources:
+      enabled: false
+    dashboards:
+      enabled: true
+      defaultFolderName: "General"

@@ -32,9 +32,11 @@ fn main() {
 }
 
 fn run(cli: Cli) -> Result<(), i32> {
+    // Bind on all interfaces so the apiserver can proxy logs/exec to this
+    // node's InternalIP:Port (loopback-only made remote `kubectl logs` hang).
     let exec_server = match k8s_api::kubelet_server_config(
         &cli.root_dir,
-        "127.0.0.1:0".parse().expect("loopback"),
+        "0.0.0.0:0".parse().expect("any"),
     ) {
         Ok(config) => match k8s_api::spawn_background(config) {
             Ok(server) => {

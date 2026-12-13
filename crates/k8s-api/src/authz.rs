@@ -175,9 +175,80 @@ fn node_builtin(store: &Store, node: &str, attrs: &Attrs, path: &str, body: &[u8
         ("", "secrets" | "configmaps", "get") => {
             node_uses(store, node, &attrs.namespace, &attrs.resource, &attrs.name)
         }
+        // Volume plugin: resolve PVC → PV for pods scheduled here.
+        ("", "persistentvolumeclaims", "get") => {
+            node_uses_pvc(store, node, &attrs.namespace, &attrs.name)
+        }
+        ("", "persistentvolumes", "get") => node_uses_pv(store, node, &attrs.name),
         ("", "events", "create" | "update" | "patch") => true,
         _ => false,
     }
+}
+
+/// Kubelet may read a PVC when a pod on this node mounts that claim.
+fn node_uses_pvc(store: &Store, node: &str, namespace: &str, name: &str) -> bool {
+    if namespace.is_empty() || name.is_empty() {
+        return false;
+    }
+    let (status, body) = store.handle("GET", &format!("/api/v1/namespaces/{namespace}/pods"), b"");
+    if status != 200 {
+        return false;
+    }
+    let Ok(list) = serde_json::from_slice::<Value>(&body) else {
+        return false;
+    };
+    list["items"].as_array().is_some_and(|pods| {
+        pods.iter().any(|pod| {
+            pod["spec"]["nodeName"].as_str() == Some(node)
+                && pod["spec"]["volumes"].as_array().is_some_and(|volumes| {
+                    volumes.iter().any(|volume| {
+                        volume["persistentVolumeClaim"]["claimName"].as_str() == Some(name)
+                    })
+                })
+        })
+    })
+}
+
+/// Kubelet may read a PV when a pod on this node mounts a PVC bound to it.
+fn node_uses_pv(store: &Store, node: &str, pv_name: &str) -> bool {
+    if pv_name.is_empty() {
+        return false;
+    }
+    let (status, body) = store.handle("GET", "/api/v1/pods", b"");
+    if status != 200 {
+        return false;
+    }
+    let Ok(list) = serde_json::from_slice::<Value>(&body) else {
+        return false;
+    };
+    let Some(pods) = list["items"].as_array() else {
+        return false;
+    };
+    for pod in pods {
+        if pod["spec"]["nodeName"].as_str() != Some(node) {
+            continue;
+        }
+        let ns = pod["metadata"]["namespace"].as_str().unwrap_or("default");
+        let Some(volumes) = pod["spec"]["volumes"].as_array() else {
+            continue;
+        };
+        for volume in volumes {
+            let Some(claim) = volume["persistentVolumeClaim"]["claimName"].as_str() else {
+                continue;
+            };
+            let path = format!("/api/v1/namespaces/{ns}/persistentvolumeclaims/{claim}");
+            let (st, pvc_body) = store.handle("GET", &path, b"");
+            if st != 200 {
+                continue;
+            }
+            if let Ok(pvc) = serde_json::from_slice::<Value>(&pvc_body) {
+                if pvc["spec"]["volumeName"].as_str() == Some(pv_name) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// A kubelet may read a secret or configmap only when a pod on its node names it.
