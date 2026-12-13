@@ -1240,7 +1240,9 @@ impl Store {
         // Buffer must absorb CiliumNode / lease update bursts; buffer=4 caused
         // mass Full→drop→reconnect storms that pegged apiserver CPU and made
         // ordinary list/get multi-second. Cap per kind+ns still bounds RSS.
-        let (tx, rx) = channel(64);
+        // 64 retained Arc payloads × hundreds of watchers × hot objects → multi‑GB RSS.
+        // 16 is enough for Cilium bursts; slow clients are dropped on Full (already handled).
+        let (tx, rx) = channel(16);
         let mut watchers = self.watchers.lock().expect("watchers");
         // Opportunistic reap so reconnect storms do not retain dead senders until
         // an unrelated publish happens.
@@ -1332,6 +1334,31 @@ impl Store {
             );
         }
         dropped
+    }
+
+    /// Delete old Event objects when the store grows past a soft cap.
+    /// Events are the bulk of key count (~400+) and never GC'd otherwise.
+    pub(crate) fn gc_old_events(&self) -> usize {
+        let Ok(mut key_revs) = self.etcd.range_prefix_keys("/registry/events/") else {
+            return 0;
+        };
+        const SOFT_CAP: usize = 250;
+        if key_revs.len() <= SOFT_CAP {
+            return 0;
+        }
+        // Sort by mod_revision ascending (oldest first).
+        key_revs.sort_by_key(|(_, rev)| *rev);
+        let remove_n = key_revs.len().saturating_sub(SOFT_CAP / 2);
+        let mut deleted = 0usize;
+        for (key, _) in key_revs.into_iter().take(remove_n) {
+            if self.etcd.delete(&key).unwrap_or(false) {
+                deleted += 1;
+            }
+        }
+        if deleted > 0 {
+            eprintln!("[store] gc removed {deleted} old Event objects");
+        }
+        deleted
     }
 
     fn publish(&self, action: &'static str, object: &Value) {
@@ -2642,7 +2669,8 @@ fn write_coalesce_mark(key: &str, response_body: Vec<u8>, ttl_ms: u128) {
     let mut guard = write_coalesce_map()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if guard.len() > 4096 {
+    // Bound retained PUT response bodies (was 4096 → multi‑MB RSS under Cilium).
+    if guard.len() > 512 {
         guard.clear();
     }
     guard.insert(
@@ -2653,6 +2681,16 @@ fn write_coalesce_mark(key: &str, response_body: Vec<u8>, ttl_ms: u128) {
             response_body,
         },
     );
+}
+
+/// Drop expired coalesce entries so response bodies cannot accumulate indefinitely.
+pub(crate) fn write_coalesce_gc() -> usize {
+    let mut guard = write_coalesce_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let before = guard.len();
+    guard.retain(|_, e| e.at.elapsed().as_millis() < e.ttl_ms);
+    before.saturating_sub(guard.len())
 }
 
 fn validating_webhook_configs(store: &Store) -> Vec<Value> {

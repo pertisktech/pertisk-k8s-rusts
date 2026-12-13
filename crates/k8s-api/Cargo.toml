@@ -31,7 +31,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net",
 tokio-rustls = "0.26"
 webpki-roots = "0.26"
 x509-parser = "0.16"
-tikv-jemallocator = "0.6"
+tikv-jemallocator = { version = "0.6", features = ["unprefixed_malloc_on_supported_platforms"] }
+tikv-jemalloc-ctl = "0.6"
 
 [[bin]]
 name = "kube-apiserver"

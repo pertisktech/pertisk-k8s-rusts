@@ -187,21 +187,44 @@ pub fn spawn_background_with_tcp(
                 tokio::spawn(async move {
                     let mut tick =
                         tokio::time::interval(std::time::Duration::from_secs(2));
+                    let mut slow =
+                        tokio::time::interval(std::time::Duration::from_secs(30));
                     loop {
                         tokio::select! {
                             _ = tick.tick() => {
                                 reap_service.store.reap_closed_watchers();
-                                // glibc often keeps freed arenas; ask it to return pages
-                                // after watch/list churn (seen multi-GB RSS with ~6MB store).
-                                #[cfg(target_os = "linux")]
+                                crate::store::write_coalesce_gc();
+                                // Drop finished exec sessions clients abandoned without Close.
                                 {
-                                    extern "C" {
-                                        fn malloc_trim(pad: usize) -> i32;
+                                    let mut sessions = reap_service
+                                        .exec_sessions
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    let before = sessions.len();
+                                    sessions.retain(|_, s| !s.is_finished());
+                                    if before > sessions.len() {
+                                        // keep map from retaining ExecOutput forever
                                     }
-                                    unsafe {
-                                        let _ = malloc_trim(0);
+                                    if sessions.len() > 64 {
+                                        sessions.clear();
                                     }
                                 }
+                                // jemalloc (not glibc): malloc_trim is a no-op here.
+                                jemalloc_purge_arenas();
+                            }
+                            _ = slow.tick() => {
+                                reap_service.store.gc_old_events();
+                                // Bound in-memory exec log append buffers.
+                                {
+                                    let mut logs = reap_service
+                                        .logs
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    if logs.len() > 64 {
+                                        logs.clear();
+                                    }
+                                }
+                                jemalloc_purge_arenas();
                             }
                             changed = reap_shutdown.changed() => {
                                 if changed.is_err() || *reap_shutdown.borrow() {
@@ -1154,6 +1177,15 @@ fn watch_line(kind: &str, object: &serde_json::Value) -> Vec<u8> {
         .unwrap_or_else(|_| b"{}".to_vec());
     line.push(b'\n');
     line
+}
+
+/// Return dirty/muzzy pages to the OS. We use jemalloc; glibc `malloc_trim` is useless here
+/// and RSS was climbing past 1GiB with only ~5MiB of etcd data.
+fn jemalloc_purge_arenas() {
+    // Advance epoch so stats/purge see current state.
+    let _ = tikv_jemalloc_ctl::epoch::advance();
+    // `arenas.purge` drops unused dirty pages across all arenas.
+    let _ = tikv_jemalloc_ctl::raw::write(b"arenas.purge\0", 0);
 }
 
 fn public_request(method: &str, path: &str) -> bool {

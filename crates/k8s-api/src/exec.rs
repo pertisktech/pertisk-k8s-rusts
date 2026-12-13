@@ -110,6 +110,15 @@ impl ChannelSession {
         self.ready.notify_all();
     }
 
+    /// True once stdin finished and output is available (safe to drop if Close was skipped).
+    pub fn is_finished(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .output
+            .is_some()
+    }
+
     pub fn wait(&self) -> Result<ExecOutput, String> {
         let state = self.state.lock().unwrap_or_else(|err| err.into_inner());
         let (state, timeout) = self
