@@ -777,6 +777,7 @@ async fn tcp_accept_loop(
             }
             accepted = listener.accept() => {
                 let Ok((stream, _)) = accepted else { continue };
+                let _ = stream.set_nodelay(true);
                 let acceptor = acceptor.clone();
                 let service = service.clone();
                 tokio::spawn(async move {
@@ -979,11 +980,15 @@ async fn serve_h1_connection(
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     // Keep-alive: previously every H1 request closed the TLS session, and
     // clients (log tails, anonymous watches) burned CPU on SHA512/ECDHE handshakes.
+    // Bound idle reads so half-open peers cannot pin tasks forever.
+    let read_timeout = std::time::Duration::from_secs(90);
     for _ in 0..128 {
     let mut reader = BufReader::new(&mut tls);
     let mut request_line = String::new();
-    if reader.read_line(&mut request_line).await.map_err(ApiError::message)? == 0 {
-        return Ok(());
+    match tokio::time::timeout(read_timeout, reader.read_line(&mut request_line)).await {
+        Ok(Ok(0)) | Err(_) => return Ok(()),
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => return Err(ApiError::message(err)),
     }
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("GET").to_string();
@@ -1133,16 +1138,50 @@ async fn serve_h1_connection(
             }
             tls.flush().await.map_err(ApiError::message)?;
             let mut shutdown = service.shutdown.clone();
+            // Same as QUIC: periodic BOOKMARKs so dead peers fail send and we
+            // drop the task — without this, H1 watches leak until MemoryHigh
+            // reclaim stalls the accept loop and the API becomes unreachable.
+            let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(10));
+            keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let _ = keepalive.tick().await;
             loop {
                 tokio::select! {
                     changed = shutdown.changed() => {
                         if changed.is_err() || *shutdown.borrow() { break; }
+                    }
+                    _ = keepalive.tick() => {
+                        let bookmark_obj = watch_bookmark_object(
+                            None,
+                            max_rv,
+                            partial_meta,
+                            kind,
+                            api_version,
+                            false,
+                        );
+                        let line = watch_line("BOOKMARK", &bookmark_obj);
+                        let chunk = format!("{:x}\r\n", line.len());
+                        let send = async {
+                            tls.write_all(chunk.as_bytes()).await?;
+                            tls.write_all(&line).await?;
+                            tls.write_all(b"\r\n").await?;
+                            tls.flush().await
+                        };
+                        match tokio::time::timeout(std::time::Duration::from_secs(2), send).await {
+                            Ok(Ok(())) => {}
+                            _ => break,
+                        }
                     }
                     update = updates.recv() => {
                         match update {
                             Some(change) => {
                                 if node.as_deref().is_some_and(|n| !crate::authz::node_sees(&change.object, n)) {
                                     continue;
+                                }
+                                if let Some(rv) = change.object["metadata"]["resourceVersion"]
+                                    .as_str()
+                                    .and_then(|s| s.parse::<u64>().ok())
+                                {
+                                    max_rv = max_rv.max(rv);
                                 }
                                 let obj = if partial_meta {
                                     to_partial_object_metadata(&change.object)
