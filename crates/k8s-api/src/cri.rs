@@ -7,10 +7,13 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use serde_json::{json, Value};
+
+use crate::exec::ExecOutput;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Runtime {
@@ -646,6 +649,31 @@ fn prepare_volume_roots(dir: &Path, namespace: &str, pod: &Value) -> HashMap<Str
             .unwrap_or("default");
         let token = format!("pertisk-sa:{namespace}:{sa_name}");
         let _ = fs::write(sa_dir.join("token"), &token);
+        // Helm / some clients ignore in-cluster env and require a kubeconfig file
+        // (Config::infer falls back to ~/.kube/config and errors if neither works).
+        if let Some((host, port)) = detect_apiserver_endpoint() {
+            let kubeconfig = format!(
+                r#"apiVersion: v1
+kind: Config
+clusters:
+- cluster:
+    certificate-authority: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+    server: https://{host}:{port}
+  name: pertisk
+contexts:
+- context:
+    cluster: pertisk
+    user: sa
+  name: pertisk
+current-context: pertisk
+users:
+- name: sa
+  user:
+    token: {token}
+"#
+            );
+            let _ = fs::write(sa_dir.join("kubeconfig"), kubeconfig);
+        }
         // Containers often run non-root; projected SA files must be readable.
         // Use shared MCS level s0 (not a private :Z category) so every sandbox
         // can read the token — private labels cause "permission denied".
@@ -1471,6 +1499,16 @@ fn container_config_for(
             }
         }
     }
+    // Point Helm / kube::Config::infer fallback at the projected SA kubeconfig.
+    if !envs
+        .iter()
+        .any(|e| e["key"].as_str() == Some("KUBECONFIG"))
+    {
+        envs.push(json!({
+            "key": "KUBECONFIG",
+            "value": "/var/run/secrets/kubernetes.io/serviceaccount/kubeconfig"
+        }));
+    }
     // Expand $(VAR) in command/args the way the kubelet does before CRI.
     let expand = |key: &str| -> Vec<Value> {
         container[key]
@@ -1536,6 +1574,127 @@ pub fn inspect_app_container(namespace: &str, pod_name: &str) -> Option<Containe
         exit_code,
         reason,
     })
+}
+
+/// Run `argv` inside the pod container (CRI / Docker / Podman). Used by kubelet
+/// `kubectl exec` — never run the command on the host.
+pub fn exec_in_pod(
+    namespace: &str,
+    pod_name: &str,
+    container: Option<&str>,
+    argv: &[String],
+    stdin: &[u8],
+) -> ExecOutput {
+    if argv.is_empty() {
+        return ExecOutput {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            message: "command is required".into(),
+            code: 1,
+            resize: String::new(),
+        };
+    }
+    let cname = resolve_runtime_container_name(namespace, pod_name, container);
+    let Some(host) = host_runtime() else {
+        return ExecOutput {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            message: "no container runtime on this node".into(),
+            code: 127,
+            resize: String::new(),
+        };
+    };
+    match host.runtime {
+        Runtime::Containerd | Runtime::CriO => exec_via_crictl(&cname, argv, stdin),
+        Runtime::Docker => exec_via_engine("docker", &cname, argv, stdin),
+        Runtime::Podman => exec_via_engine("podman", &cname, argv, stdin),
+    }
+}
+
+fn resolve_runtime_container_name(
+    namespace: &str,
+    pod_name: &str,
+    container: Option<&str>,
+) -> String {
+    // Main app containers are created as `k8s-<ns>-<pod>`. Init containers use
+    // `init-<idx>-<name>`; accept that form when `container=` matches.
+    if let Some(c) = container {
+        if c.starts_with("init-") || c.starts_with("k8s-") {
+            return c.to_string();
+        }
+    }
+    format!("k8s-{namespace}-{pod_name}")
+}
+
+fn exec_via_crictl(cname: &str, argv: &[String], stdin: &[u8]) -> ExecOutput {
+    let Some(id) = capture("crictl", &["ps", "-a", "--name", cname, "-q"]) else {
+        return ExecOutput {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            message: format!("container {cname} not found"),
+            code: 127,
+            resize: String::new(),
+        };
+    };
+    let mut cmd = Command::new("crictl");
+    cmd.arg("exec");
+    if !stdin.is_empty() {
+        cmd.arg("-i");
+    }
+    cmd.arg(&id);
+    cmd.args(argv);
+    run_exec_command(cmd, stdin)
+}
+
+fn exec_via_engine(bin: &str, cname: &str, argv: &[String], stdin: &[u8]) -> ExecOutput {
+    let mut cmd = Command::new(bin);
+    cmd.arg("exec");
+    if !stdin.is_empty() {
+        cmd.arg("-i");
+    }
+    cmd.arg(cname);
+    cmd.args(argv);
+    run_exec_command(cmd, stdin)
+}
+
+fn run_exec_command(mut cmd: Command, stdin: &[u8]) -> ExecOutput {
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            return ExecOutput {
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                message: format!("exec: {err}"),
+                code: 127,
+                resize: String::new(),
+            };
+        }
+    };
+    if let Some(mut pipe) = child.stdin.take() {
+        let _ = pipe.write_all(stdin);
+    }
+    match child.wait_with_output() {
+        Ok(output) => {
+            let code = output.status.code().unwrap_or(1);
+            ExecOutput {
+                stdout: output.stdout,
+                stderr: output.stderr,
+                message: String::new(),
+                code: u8::try_from(code).unwrap_or(1),
+                resize: String::new(),
+            }
+        }
+        Err(err) => ExecOutput {
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            message: err.to_string(),
+            code: 1,
+            resize: String::new(),
+        },
+    }
 }
 
 /// Read CRI container logs for a pod (`/var/log/pods/...` or `/tmp/pertisk-cri/...`).

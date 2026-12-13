@@ -1185,7 +1185,9 @@ fn jemalloc_purge_arenas() {
     // Advance epoch so stats/purge see current state.
     let _ = tikv_jemalloc_ctl::epoch::advance();
     // `arenas.purge` drops unused dirty pages across all arenas.
-    let _ = tikv_jemalloc_ctl::raw::write(b"arenas.purge\0", 0);
+    unsafe {
+        let _ = tikv_jemalloc_ctl::raw::write(b"arenas.purge\0", 0);
+    }
 }
 
 fn public_request(method: &str, path: &str) -> bool {
@@ -1975,7 +1977,15 @@ async fn exec_stream(
             } else {
                 let command = session.command().to_vec();
                 let body = stdin.to_vec();
-                match tokio::task::spawn_blocking(move || exec::capture_output(&command, &body)).await {
+                let ns = namespace.to_string();
+                let pod = name.to_string();
+                let container = exec::query_container(query);
+                // Kubelet must exec into the container runtime — never the host.
+                match tokio::task::spawn_blocking(move || {
+                    crate::cri::exec_in_pod(&ns, &pod, container.as_deref(), &command, &body)
+                })
+                .await
+                {
                     Ok(output) => output,
                     Err(err) => exec::ExecOutput {
                         stdout: Vec::new(),

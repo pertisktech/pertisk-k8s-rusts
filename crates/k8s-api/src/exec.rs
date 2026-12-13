@@ -192,6 +192,11 @@ pub fn query_port(query: &str) -> Option<u16> {
         .and_then(|value| value.parse().ok())
 }
 
+/// Optional `container=` from an exec/attach query (Kubernetes container name).
+pub fn query_container(query: &str) -> Option<String> {
+    query_value(query, "container")
+}
+
 fn query_value(query: &str, key: &str) -> Option<String> {
     query.split('&').find_map(|pair| {
         let (name, value) = pair.split_once('=')?;

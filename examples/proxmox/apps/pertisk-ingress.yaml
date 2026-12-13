@@ -3,11 +3,13 @@
 # Install into namespace pertisk-proxy: helm upgrade --install pertisk-ingress . -n pertisk-proxy --create-namespace
 
 # -- Number of controller replicas (ignored when autoscaling.enabled; use DaemonSet or multiple replicas + LB for HA)
+# Proxmox/Cilium: pin to 1 replica on the VIP node until cross-node Service routing is reliable.
+# HTTP/3 also needs UDP session affinity; keep a single replica unless the LB pins QUIC flows.
 replicaCount: 3
 
 # -- HorizontalPodAutoscaler
 autoscaling:
-  enabled: true
+  enabled: false
   minReplicas: 3
   maxReplicas: 10
   targetCPUUtilizationPercentage: 75
@@ -256,10 +258,10 @@ auth:
   # -- Secret values (used when createSecret: true). Change before production.
   # Login: username admin (or auth.username), password from this field.
   username: "admin"
-  password: "admin"
-  apiToken: ""
+  password: "PertiskAdmin!2026"
+  apiToken: "PertiskApiToken!2026"
   # -- Optional signing secret for bearer tokens. If empty, password is used.
-  signingSecret: ""
+  signingSecret: "PertiskSigning!2026"
 
 # -- Auth0 SSO settings (used by ingress admin login). Leave empty unless SSO is configured.
 auth0:
@@ -333,9 +335,9 @@ service:
     clientIP:
       timeoutSeconds: 10800
 
-# -- Node selector for pod placement
-nodeSelector: {}
-  #node-cloud: hetzner
+# -- Node selector for pod placement (VIP lives on worker-1; keep ingress co-located)
+nodeSelector:
+  kubernetes.io/hostname: k8s-rust-worker-1
 
 # -- Tolerations for pod assignment
 tolerations: []
