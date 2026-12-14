@@ -388,9 +388,17 @@ fn bindings_allow(store: &Store, username: &str, groups: &[String], attrs: &Attr
     ) {
         return true;
     }
+    // RoleBindings are namespaced; list under the request namespace (cluster-scoped
+    // /rolebindings is empty for namespaced resources in this store).
+    if attrs.namespace.is_empty() {
+        return false;
+    }
     list_allows(
         store,
-        "/apis/rbac.authorization.k8s.io/v1/rolebindings",
+        &format!(
+            "/apis/rbac.authorization.k8s.io/v1/namespaces/{}/rolebindings",
+            attrs.namespace
+        ),
         username,
         groups,
         attrs,
@@ -653,6 +661,50 @@ mod tests {
         let text = String::from_utf8(err).unwrap();
         assert!(text.contains("forbidden"), "{text}");
         assert!(text.contains("cannot update nodes"), "{text}");
+    }
+
+    #[test]
+    fn namespaced_rolebinding_grants_a_service_account() {
+        let store = Store::default();
+        let groups = vec!["system:serviceaccounts".into(), "system:authenticated".into()];
+        let user = "system:serviceaccount:cert-manager:cert-manager-webhook";
+        assert!(!allowed(
+            &store,
+            user,
+            &groups,
+            "GET",
+            "/api/v1/namespaces/cert-manager/secrets",
+            "",
+            b""
+        ));
+        store.handle(
+            "PUT",
+            "/apis/rbac.authorization.k8s.io/v1/namespaces/cert-manager/roles/cert-manager-webhook:dynamic-serving",
+            br#"{"metadata":{"name":"cert-manager-webhook:dynamic-serving","namespace":"cert-manager"},"rules":[{"apiGroups":[""],"resources":["secrets"],"verbs":["get","list","watch"]}]}"#,
+        );
+        store.handle(
+            "PUT",
+            "/apis/rbac.authorization.k8s.io/v1/namespaces/cert-manager/rolebindings/cert-manager-webhook:dynamic-serving",
+            br#"{"metadata":{"name":"cert-manager-webhook:dynamic-serving","namespace":"cert-manager"},"subjects":[{"kind":"ServiceAccount","name":"cert-manager-webhook","namespace":"cert-manager"}],"roleRef":{"apiGroup":"rbac.authorization.k8s.io","kind":"Role","name":"cert-manager-webhook:dynamic-serving"}}"#,
+        );
+        assert!(allowed(
+            &store,
+            user,
+            &groups,
+            "GET",
+            "/api/v1/namespaces/cert-manager/secrets",
+            "",
+            b""
+        ));
+        assert!(!allowed(
+            &store,
+            user,
+            &groups,
+            "GET",
+            "/api/v1/namespaces/default/secrets",
+            "",
+            b""
+        ));
     }
 
     #[test]

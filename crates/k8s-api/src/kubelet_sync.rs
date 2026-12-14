@@ -179,7 +179,11 @@ fn detect_node_ip(apiserver: std::net::SocketAddr) -> String {
 }
 
 pub(crate) fn detect_node_ipv6() -> Option<String> {
+    // Prefer a real NIC global address. Skipping ULA (fc00::/7) and CNI ifaces
+    // matters: advertising cilium_host fd00::… as Node InternalIP makes Cilium
+    // scramble node identities and breaks ClusterIP/DNS ("no route to host").
     if let Ok(text) = std::fs::read_to_string("/proc/net/if_inet6") {
+        let mut fallback: Option<String> = None;
         for line in text.lines() {
             let mut parts = line.split_whitespace();
             let hex = match parts.next() {
@@ -189,8 +193,19 @@ pub(crate) fn detect_node_ipv6() -> Option<String> {
             let _idx = parts.next();
             let _prefix = parts.next();
             let scope = parts.next().unwrap_or("");
+            let _flags = parts.next();
+            let ifname = parts.next().unwrap_or("");
             // scope 00 = global unicast
             if scope != "00" {
+                continue;
+            }
+            if ifname.starts_with("cilium")
+                || ifname.starts_with("lxc")
+                || ifname.starts_with("docker")
+                || ifname.starts_with("vxlan")
+                || ifname.starts_with("flannel")
+                || ifname == "lo"
+            {
                 continue;
             }
             let mut bytes = [0u8; 16];
@@ -203,20 +218,36 @@ pub(crate) fn detect_node_ipv6() -> Option<String> {
                     break;
                 }
             }
-            if ok {
-                let addr = std::net::Ipv6Addr::from(bytes);
-                if !addr.is_loopback() && !addr.is_unspecified() {
-                    return Some(addr.to_string());
-                }
+            if !ok {
+                continue;
             }
+            let addr = std::net::Ipv6Addr::from(bytes);
+            if addr.is_loopback() || addr.is_unspecified() {
+                continue;
+            }
+            // Unique Local Address (fc00::/7) — typically Cilium podCIDR, not node IP.
+            if addr.octets()[0] & 0xfe == 0xfc {
+                continue;
+            }
+            // Prefer eth*/en* host NICs.
+            if ifname.starts_with("eth") || ifname.starts_with("en") {
+                return Some(addr.to_string());
+            }
+            if fallback.is_none() {
+                fallback = Some(addr.to_string());
+            }
+        }
+        if fallback.is_some() {
+            return fallback;
         }
     }
     if let Ok(socket) = std::net::UdpSocket::bind("[::]:0") {
         if socket.connect("[2001:4860:4860::8888]:80").is_ok() {
             if let Ok(local) = socket.local_addr() {
-                let ip = local.ip();
-                if ip.is_ipv6() && !ip.is_loopback() {
-                    return Some(ip.to_string());
+                if let std::net::IpAddr::V6(v6) = local.ip() {
+                    if !v6.is_loopback() && v6.octets()[0] & 0xfe != 0xfc {
+                        return Some(v6.to_string());
+                    }
                 }
             }
         }
