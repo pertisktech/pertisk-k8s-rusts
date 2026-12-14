@@ -1,0 +1,21 @@
+# Cilium LB IPAM for Service type=LoadBalancer.
+# Requires Cilium helm values (once):
+#   --set l2announcements.enabled=true
+#   --set externalIPs.enabled=true
+#   --set enableLBIPAM=true   # already on in this cluster
+#
+# Then: kubectl apply -f examples/proxmox/apps/cilium-ip.yaml
+#
+# Note: Cilium L2 announcement on this dual-stack lab often elects a node that
+# answers ARP but does not hairpin VIP TCP. Until that is solid, keep the VIP
+# as a /32 alias on the ingress backend node (see pertisk-lb-vip.service on
+# k8s-rust-worker-1: `ip addr replace 10.1.1.119/32 dev eth0`).
+apiVersion: cilium.io/v2alpha1
+kind: CiliumLoadBalancerIPPool
+metadata:
+  name: default-pool
+spec:
+  blocks:
+    - cidr: 10.1.1.129/32
+    - cidr: 2405:9800:b900:cb67:be24:11ff:fea1:6099/128
+  disabled: false

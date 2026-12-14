@@ -729,7 +729,13 @@ async fn dispatch(
     let (status, content_type, payload) = if exec::pod_action(path).is_some() {
         handle_pod(service, method, path, query, protocol, body).await
     } else {
-        let (status, mut payload) = service.store.handle(method, path, body);
+        // Pass query through so list filters (labelSelector/fieldSelector) work.
+        let store_path = if query.is_empty() {
+            path.to_string()
+        } else {
+            format!("{path}?{query}")
+        };
+        let (status, mut payload) = service.store.handle(method, &store_path, body);
         if status == 200 {
             if let Some(user) = &user {
                 if let Some(node) = crate::authz::node_identity(&user.username, &user.groups) {

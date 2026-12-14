@@ -307,6 +307,8 @@ impl Store {
     }
 
     fn handle_locked(&self, method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
+        // Extract query before stripping — callers may pass "/api/v1/secrets?labelSelector=…".
+        let query = path.split_once('?').map(|(_, q)| q).unwrap_or("");
         let path = path.split('?').next().unwrap_or(path);
         let Some(target) = route(path) else {
             return status(404, format!("unknown path {path}"));
@@ -322,7 +324,6 @@ impl Store {
             Target::MetricsPods(ns, name) => self.metrics_pods(&ns, name.as_deref()),
             Target::NodeStatsSummary(name) => self.node_stats_summary(&name),
             Target::List(resource, namespace) => {
-                let query = path.split_once('?').map(|(_, q)| q).unwrap_or("");
                 self.collection(method, resource, &namespace, query, body)
             }
             Target::One(resource, namespace, name) => {
@@ -600,7 +601,8 @@ impl Store {
             "GET" => match self.get(resource, namespace, name) {
                 Ok(Some(mut object)) => {
                     normalize_quantities(&mut object);
-                    redact_heavy_secret(&mut object);
+                    // Keep Helm release Secret `.data` intact — helm list/status
+                    // decode the release blob from GET/list responses.
                     object = project_event_for_api(object, resource.api_version);
                     json_response(200, &object)
                 }
@@ -1068,27 +1070,19 @@ impl Store {
                     continue;
                 };
                 if resource.kind == "Secret" && name.starts_with("sh.helm.release.") {
-                    let ns = if resource.namespaced {
-                        key.trim_start_matches("/registry/secrets/")
-                            .rsplit_once('/')
-                            .map(|(ns, _)| ns.to_string())
-                            .unwrap_or_default()
-                    } else {
-                        String::new()
+                    // Full object (labels + release blob) — helm list needs both.
+                    let Some(item) = self.etcd.range_exact(&key)? else {
+                        continue;
                     };
-                    let mut object = json!({
-                        "apiVersion": "v1",
-                        "kind": "Secret",
-                        "metadata": {
-                            "name": name,
-                            "namespace": ns,
-                        },
-                        "type": "helm.sh/release.v1",
-                        "data": {"pertisk.io/redacted": "aGVsbS1yZWxlYXNlLWRhdGEtb21pdHRlZA=="},
-                    });
-                    redact_heavy_secret(&mut object);
+                    let mut object = match serde_json::from_slice::<Value>(&item.value) {
+                        Ok(v) => v,
+                        Err(_) => continue,
+                    };
+                    if object["kind"] != resource.kind {
+                        continue;
+                    }
                     out.push(project_event_for_api(
-                        stamp(object, mod_revision),
+                        stamp(object, item.mod_revision),
                         resource.api_version,
                     ));
                     continue;
@@ -1103,7 +1097,6 @@ impl Store {
                 if object["kind"] != resource.kind {
                     continue;
                 }
-                redact_heavy_secret(&mut object);
                 redact_crd_schema(&mut object);
                 out.push(project_event_for_api(
                     stamp(object, item.mod_revision),
@@ -1120,7 +1113,6 @@ impl Store {
                     if object["kind"] != resource.kind {
                         return None;
                     }
-                    redact_heavy_secret(&mut object);
                     redact_crd_schema(&mut object);
                     Some(project_event_for_api(
                         stamp(object, item.mod_revision),
@@ -2612,7 +2604,8 @@ fn without_version(value: &Value) -> Value {
     copy
 }
 
-/// Drop `.data` from Helm release Secrets for API/list/watch responses.
+/// Drop `.data` from Helm release Secrets in watch fan-out only (list/GET keep
+/// the release blob so `helm list` / `helm status` can decode it).
 fn redact_heavy_secret(object: &mut Value) {
     if object["kind"].as_str() != Some("Secret") {
         return;

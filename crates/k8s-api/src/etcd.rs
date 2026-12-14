@@ -521,9 +521,20 @@ async fn accept_loop(
                         })
                         .map_err(|err| err.to_string())?;
                         let tmp = path.with_extension("json.tmp");
-                        fs::write(&tmp, &bytes)
-                            .and_then(|_| fs::rename(&tmp, &path))
-                            .map_err(|err| err.to_string())
+                        // Write + fsync tmp, then rename, so a reboot cannot leave
+                        // an empty/truncated kv.json that crash-loops the apiserver.
+                        use std::io::Write;
+                        (|| -> Result<(), String> {
+                            let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
+                            f.write_all(&bytes).map_err(|e| e.to_string())?;
+                            f.sync_all().map_err(|e| e.to_string())?;
+                            fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+                            // Best-effort sync of the parent dir after rename.
+                            if let Some(parent) = path.parent() {
+                                let _ = fs::File::open(parent).and_then(|d| d.sync_all());
+                            }
+                            Ok(())
+                        })()
                     });
                     if let Err(err) = write.await.unwrap_or_else(|err| Err(err.to_string())) {
                         eprintln!("[etcd] flush write failed: {err}");
@@ -558,7 +569,18 @@ async fn accept_loop(
         match serde_json::to_vec(&snap) {
             Ok(bytes) => {
                 let tmp = path.with_extension("json.tmp");
-                if let Err(err) = fs::write(&tmp, &bytes).and_then(|_| fs::rename(&tmp, &path)) {
+                use std::io::Write;
+                let res = (|| -> Result<(), std::io::Error> {
+                    let mut f = fs::File::create(&tmp)?;
+                    f.write_all(&bytes)?;
+                    f.sync_all()?;
+                    fs::rename(&tmp, &path)?;
+                    if let Some(parent) = path.parent() {
+                        let _ = fs::File::open(parent).and_then(|d| d.sync_all());
+                    }
+                    Ok(())
+                })();
+                if let Err(err) = res {
                     eprintln!("[etcd] final flush failed: {err}");
                 }
             }
@@ -645,6 +667,19 @@ impl Db {
             });
         }
         let bytes = fs::read(&path).map_err(|err| format!("read {}: {err}", path.display()))?;
+        // Empty/truncated file after an unclean reboot — start fresh instead of crash-looping.
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            eprintln!(
+                "[etcd] {} is empty; starting with an empty store",
+                path.display()
+            );
+            return Ok(Self {
+                path,
+                revision: 0,
+                keys: BTreeMap::new(),
+                dirty: false,
+            });
+        }
         let snapshot: Snapshot = serde_json::from_slice(&bytes)
             .map_err(|err| format!("parse {}: {err}", path.display()))?;
         Ok(Self {
