@@ -36,14 +36,15 @@ ssh_n "$PRIMARY" 'set -e
 
 echo "== distribute binaries =="
 tmpdir=$(mktemp -d)
-for b in kubeadm kube-apiserver kube-api-gateway kubelet kube-controller-manager kube-scheduler kubectl; do
+BINS=(kubeadm kube-apiserver kube-api-gateway kubelet kube-controller-manager kube-scheduler kubectl crictl)
+for b in "${BINS[@]}"; do
   "${SCP[@]}" "almalinux@${PRIMARY}:/usr/local/bin/$b" "$tmpdir/$b"
 done
 for ip in "${NODES_CP[@]:1}" "${NODES_W[@]}"; do
-  for b in kubeadm kube-apiserver kube-api-gateway kubelet kube-controller-manager kube-scheduler kubectl; do
+  for b in "${BINS[@]}"; do
     "${SCP[@]}" "$tmpdir/$b" "almalinux@$ip:/tmp/$b.new"
   done
-  ssh_n "$ip" 'for b in kubeadm kube-apiserver kube-api-gateway kubelet kube-controller-manager kube-scheduler kubectl; do
+  ssh_n "$ip" 'for b in kubeadm kube-apiserver kube-api-gateway kubelet kube-controller-manager kube-scheduler kubectl crictl; do
     sudo install -m 0755 /tmp/$b.new /usr/local/bin/$b
     sudo restorecon /usr/local/bin/$b 2>/dev/null || true
     rm -f /tmp/$b.new
