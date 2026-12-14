@@ -398,7 +398,12 @@ pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiE
         let restart_policy = pod["spec"]["restartPolicy"].as_str().unwrap_or("Always");
         let exited = runtime_state.as_ref().is_some_and(|s| !s.running);
 
-        let start_error: Option<(&'static str, String)> = if !already {
+        // Static/mirror control-plane pods (etcd, kube-apiserver, …) are owned by
+        // systemd/native supervise — CRI deliberately returns NoRuntime for them.
+        // Do not treat that as CreateContainerError or they stay Pending forever.
+        let start_error: Option<(&'static str, String)> = if host_managed {
+            None
+        } else if !already {
             if exited && restart_policy == "Always" {
                 restart_count = restart_count.saturating_add(1);
                 // Tear down so recreate picks up fixed env/args (e.g. $(CILIUM_DEBUG)).
