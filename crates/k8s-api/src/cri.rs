@@ -473,6 +473,7 @@ fn remove_containers_named(name: &str) {
 }
 
 /// `crictl create`, clearing a stale name reservation once on conflict.
+/// On CRI-O "image not found", force a pull from the container config and retry.
 fn create_container_in_pod(pod_id: &str, container_path: &Path, sandbox_path: &Path) -> Option<String> {
     let cpath = container_path.to_string_lossy();
     let spath = sandbox_path.to_string_lossy();
@@ -493,6 +494,22 @@ fn create_container_in_pod(pod_id: &str, container_path: &Path, sandbox_path: &P
             }
         }
         return capture("crictl", &["create", pod_id, &cpath, &spath]);
+    }
+    // CRI-O: create before layers are visible → "failed to resolve image … not found".
+    // Re-pull from the config image and try once more.
+    if detail.contains("failed to resolve image")
+        || detail.contains("not found")
+        || detail.contains("ImageNotFound")
+    {
+        if let Ok(cfg) = fs::read_to_string(container_path) {
+            if let Ok(v) = serde_json::from_str::<Value>(&cfg) {
+                if let Some(img) = v["image"]["image"].as_str() {
+                    let _ = run_ok("crictl", &["pull", img]);
+                    let _ = run_ok("ctr", &["-n", "k8s.io", "images", "pull", img]);
+                    return capture("crictl", &["create", pod_id, &cpath, &spath]);
+                }
+            }
+        }
     }
     None
 }
@@ -1948,8 +1965,10 @@ fn image_present_locally(image: &str) -> bool {
     if run_ok("crictl", &["inspecti", "-q", image]) {
         return true;
     }
-    // ctr treats a missing image as a non-zero exit; success means present.
-    if run_ok("ctr", &["-n", "k8s.io", "images", "check", &format!("name=={image}")]) {
+    // Do NOT use `ctr images check name==…`: containerd exits 0 even when the
+    // filter matches nothing, which skipped pulls and made CreateContainer
+    // fail with "failed to resolve image … not found".
+    if ctr_image_listed(image) {
         return true;
     }
     // Also match un-prefixed names (grafana/promtail:3.5.1 vs docker.io/...).
@@ -1960,8 +1979,26 @@ fn image_present_locally(image: &str) -> bool {
     } else {
         format!("docker.io/{image}")
     };
-    run_ok("crictl", &["inspecti", "-q", &alt])
-        || run_ok("ctr", &["-n", "k8s.io", "images", "check", &format!("name=={alt}")])
+    run_ok("crictl", &["inspecti", "-q", &alt]) || ctr_image_listed(&alt)
+}
+
+/// True only when `ctr -n k8s.io images ls` prints a line for this ref.
+fn ctr_image_listed(image: &str) -> bool {
+    let out = Command::new("ctr")
+        .args(["-n", "k8s.io", "images", "ls", &format!("name=={image}")])
+        .output();
+    let Ok(out) = out else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .any(|line| {
+            let line = line.trim();
+            !line.is_empty() && !line.starts_with("REF") && line.contains(image)
+        })
 }
 
 fn run_ok(bin: &str, args: &[&str]) -> bool {
