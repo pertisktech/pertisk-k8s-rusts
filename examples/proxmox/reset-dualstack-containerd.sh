@@ -307,16 +307,21 @@ PY
   kubectl apply -f /tmp/cilium-crds-all.yaml 2>&1 | tail -n 30
   helm uninstall cilium -n kube-system 2>/dev/null || true
   kubectl delete secret -n kube-system --selector=owner=helm,name=cilium 2>/dev/null || true
+  # Match pertisk-vms CRI-O Cilium settings for fair runtime compare.
   helm install cilium cilium/cilium --version 1.20.5 \
     --namespace kube-system \
     --set ipv4.enabled=true \
     --set ipv6.enabled=true \
-    --set ipam.mode=cluster-pool \
-    --set "ipam.operator.clusterPoolIPv4PodCIDRList={10.0.0.0/8}" \
-    --set ipam.operator.clusterPoolIPv4MaskSize=24 \
-    --set "ipam.operator.clusterPoolIPv6PodCIDRList={fd00::/108}" \
-    --set ipam.operator.clusterPoolIPv6MaskSize=120 \
+    --set ipam.mode=kubernetes \
     --set kubeProxyReplacement=true \
+    --set bpf.masquerade=true \
+    --set routingMode=tunnel \
+    --set tunnelProtocol=vxlan \
+    --set cni.exclusive=true \
+    --set cni.install=true \
+    --set envoy.enabled=false \
+    --set l7Proxy=false \
+    --set loadBalancer.l7.backend=none \
     --set k8sServiceHost='"$PRIMARY"' \
     --set k8sServicePort=6443 \
     --set operator.replicas=2 \

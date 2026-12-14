@@ -235,6 +235,8 @@ PY
     --set cni.exclusive=true \
     --set cni.install=true \
     --set envoy.enabled=false \
+    --set l7Proxy=false \
+    --set loadBalancer.l7.backend=none \
     --set k8sServiceHost=${PRIMARY} \
     --set k8sServicePort=6443 \
     --set operator.replicas=2 \

@@ -40,10 +40,8 @@ spec:
     name: letsencrypt-prod-cluster
     kind: ClusterIssuer
     group: cert-manager.io
-  secretTemplate:
-    annotations:
-      reflector.v1.k8s.emberstack.com/reflection-allowed: "true"
-      reflector.v1.k8s.emberstack.com/reflection-auto-enabled: "true"
+  # Do not enable emberstack reflector auto-mirror here — it PATCH-storms
+  # admin-rust-tls into every namespace and pegs kube-apiserver CPU.
 ---
 apiVersion: cert-manager.io/v1
 kind: ClusterIssuer
