@@ -23,6 +23,36 @@ pub fn seed_bootstrap_roles(store: &Store) {
     }
 }
 
+/// Seed `extension-apiserver-authentication` so aggregated API clients
+/// (metrics-server, …) can load request-header / client CA material.
+/// Existing ConfigMap is left alone.
+pub fn seed_extension_apiserver_authentication(store: &Store, client_ca_pem: &str) {
+    let path = "/api/v1/namespaces/kube-system/configmaps/extension-apiserver-authentication";
+    if store.handle("GET", path, b"").0 != 404 {
+        return;
+    }
+    if client_ca_pem.trim().is_empty() {
+        return;
+    }
+    let object = json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {
+            "name": "extension-apiserver-authentication",
+            "namespace": "kube-system"
+        },
+        "data": {
+            "client-ca-file": client_ca_pem,
+            "requestheader-client-ca-file": client_ca_pem,
+            "requestheader-allowed-names": "[]",
+            "requestheader-extra-headers-prefix": "[\"X-Remote-Extra-\"]",
+            "requestheader-group-headers": "[\"X-Remote-Group\"]",
+            "requestheader-username-headers": "[\"X-Remote-User\"]"
+        }
+    });
+    store.handle("PUT", path, object.to_string().as_bytes());
+}
+
 fn bootstrap_objects() -> Vec<(String, Value)> {
     let mut objects = Vec::new();
     objects.extend(bootstrap_role(

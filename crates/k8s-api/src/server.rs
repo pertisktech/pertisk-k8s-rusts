@@ -162,6 +162,7 @@ pub fn spawn_background_with_tcp(
             }
         };
         crate::authz::seed_bootstrap_roles(&store);
+        crate::authz::seed_extension_apiserver_authentication(&store, &ca_pem);
         let etcd_addr = store.etcd_addr();
         let _ = ready_tx.send(Ok((addr, etcd_addr)));
         let service = Arc::new(Service {
