@@ -5,12 +5,12 @@
 # -- Number of controller replicas (ignored when autoscaling.enabled; use DaemonSet or multiple replicas + LB for HA)
 # Proxmox/Cilium: pin to 1 replica on the VIP node until cross-node Service routing is reliable.
 # HTTP/3 also needs UDP session affinity; keep a single replica unless the LB pins QUIC flows.
-replicaCount: 3
+replicaCount: 1
 
 # -- HorizontalPodAutoscaler
 autoscaling:
   enabled: false
-  minReplicas: 3
+  minReplicas: 1
   maxReplicas: 10
   targetCPUUtilizationPercentage: 75
   # -- Memory utilization target (%). Scale when any pod's memory usage vs request exceeds this. Set to 0 to disable memory scaling.
@@ -334,6 +334,11 @@ service:
   sessionAffinityConfig:
     clientIP:
       timeoutSeconds: 10800
+
+# hostNetwork: required while co-located with VIP on worker-1 (pod CNI was flapping).
+# Only 1 replica can bind host ports 8080/8443/9080.
+hostNetwork: true
+dnsPolicy: ClusterFirstWithHostNet
 
 # -- Node selector for pod placement (VIP lives on worker-1; keep ingress co-located)
 nodeSelector:

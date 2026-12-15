@@ -38,7 +38,7 @@ data:
   Corefile: |
     .:53 {
         errors
-        health {
+        health :8081 {
            lameduck 5s
         }
         ready
@@ -102,7 +102,7 @@ spec:
         livenessProbe:
           httpGet:
             path: /health
-            port: 8080
+            port: 8081
             scheme: HTTP
           initialDelaySeconds: 60
           timeoutSeconds: 5
@@ -118,6 +118,7 @@ spec:
             cpu: 100m
             memory: 70Mi
       dnsPolicy: Default
+      hostNetwork: true
       volumes:
       - name: config-volume
         configMap:
