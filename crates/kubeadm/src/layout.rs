@@ -10,6 +10,31 @@ pub const DEFAULT_SERVICE_CIDR: &str = "10.96.0.0/12";
 pub const DEFAULT_IMAGE_REPOSITORY: &str = "registry.k8s.io";
 pub const ETCD_VERSION: &str = "3.7.3-0";
 pub const COREDNS_VERSION: &str = "v1.15.0";
+/// Pinned digests: see `examples/slatedb-etcd/GATES.md`.
+pub const SLATEDB_ETCD_IMAGE: &str =
+    "ghcr.io/slatedb/slatedb-etcd@sha256:ef9a2a5467cab3c6f5031be99bedb0f373316ca4c3a048b8b738affb66600d23";
+
+/// Datastore binary written into the etcd static Pod.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EtcdBackend {
+    /// Stock etcd (registry.k8s.io/etcd).
+    #[default]
+    Etcd,
+    /// slatedb-etcd (Rust etcd v3 API + shared S3 state). Lab / new clusters only.
+    Slatedb,
+}
+
+impl EtcdBackend {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "etcd" | "stock" | "go" => Ok(Self::Etcd),
+            "slatedb" | "slatedb-etcd" | "rust" => Ok(Self::Slatedb),
+            other => Err(format!(
+                "unknown --etcd-backend {other:?}; expected etcd or slatedb"
+            )),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct RunOptions {
@@ -29,6 +54,25 @@ pub struct RunOptions {
     pub control_plane: bool,
     /// Decrypts the certificates uploaded by `kubeadm init`.
     pub certificate_key: String,
+    /// Stock etcd (default) or slatedb-etcd.
+    pub etcd_backend: EtcdBackend,
+    /// Numeric member ID for slatedb-etcd (`--id`).
+    pub etcd_member_id: u64,
+    /// Shared `--cluster-id` for slatedb-etcd.
+    pub etcd_cluster_id: String,
+    /// S3 bucket (required when `etcd_backend` is Slatedb).
+    pub etcd_s3_bucket: String,
+    /// S3 endpoint URL (required when `etcd_backend` is Slatedb).
+    pub etcd_s3_endpoint: String,
+    pub etcd_s3_region: String,
+    pub etcd_s3_prefix: String,
+    pub etcd_s3_allow_http: bool,
+    pub etcd_s3_access_key: String,
+    pub etcd_s3_secret_key: String,
+    /// Repeatable `ID=host:port` peer map for slatedb-etcd. Empty → local single peer.
+    pub etcd_peers: Vec<String>,
+    /// Override image reference for slatedb-etcd (digest recommended).
+    pub etcd_image: String,
 }
 
 impl Default for RunOptions {
@@ -46,6 +90,18 @@ impl Default for RunOptions {
             discovery_hash: String::new(),
             control_plane: false,
             certificate_key: String::new(),
+            etcd_backend: EtcdBackend::Etcd,
+            etcd_member_id: 1,
+            etcd_cluster_id: "pertisk".into(),
+            etcd_s3_bucket: String::new(),
+            etcd_s3_endpoint: String::new(),
+            etcd_s3_region: "us-east-1".into(),
+            etcd_s3_prefix: "slatedb-etcd".into(),
+            etcd_s3_allow_http: false,
+            etcd_s3_access_key: String::new(),
+            etcd_s3_secret_key: String::new(),
+            etcd_peers: Vec::new(),
+            etcd_image: String::new(),
         }
     }
 }

@@ -1,0 +1,55 @@
+# Cilium kube-proxy replacement needs EndpointSlices for the apiserver Service.
+# Without this, ClusterIP 10.96.0.1:443 has no backends and in-cluster clients fail.
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata:
+  name: kubernetes
+  namespace: default
+  labels:
+    kubernetes.io/service-name: kubernetes
+    endpointslice.kubernetes.io/managed-by: manual
+addressType: IPv4
+ports:
+  - name: https
+    protocol: TCP
+    port: 6443
+endpoints:
+  - addresses:
+      - "10.1.1.12"
+    conditions:
+      ready: true
+  - addresses:
+      - "10.1.1.242"
+    conditions:
+      ready: true
+  - addresses:
+      - "10.1.1.15"
+    conditions:
+      ready: true
+---
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata:
+  name: kubernetes-ipv6
+  namespace: default
+  labels:
+    kubernetes.io/service-name: kubernetes
+    endpointslice.kubernetes.io/managed-by: manual
+addressType: IPv6
+ports:
+  - name: https
+    protocol: TCP
+    port: 6443
+endpoints:
+  - addresses:
+      - "2405:9800:b901:194c:5054:ff:feed:bbfc"
+    conditions:
+      ready: true
+  - addresses:
+      - "2405:9800:b901:194c:5054:ff:feed:bbf1"
+    conditions:
+      ready: true
+  - addresses:
+      - "2405:9800:b901:194c:5054:ff:feed:bbff"
+    conditions:
+      ready: true

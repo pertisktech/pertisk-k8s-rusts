@@ -5,7 +5,7 @@
 # -- Number of controller replicas (ignored when autoscaling.enabled; use DaemonSet or multiple replicas + LB for HA)
 # Proxmox/Cilium: pin to 1 replica on the VIP node until cross-node Service routing is reliable.
 # HTTP/3 also needs UDP session affinity; keep a single replica unless the LB pins QUIC flows.
-replicaCount: 3
+replicaCount: 1
 
 # -- HorizontalPodAutoscaler
 autoscaling:
@@ -334,6 +334,12 @@ service:
   sessionAffinityConfig:
     clientIP:
       timeoutSeconds: 10800
+
+# hostNetwork: SA kubeconfig targets the apiserver host IP (10.1.1.12:6443);
+# pod CNI cannot reliably reach that, so run on the host net like proxmox.
+# Only 1 replica can bind host ports 8080/8443/9080.
+hostNetwork: true
+dnsPolicy: ClusterFirstWithHostNet
 
 # -- Node selector for pod placement (VIP lives on worker-1; keep ingress co-located)
 nodeSelector:

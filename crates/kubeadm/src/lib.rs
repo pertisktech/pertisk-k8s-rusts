@@ -18,7 +18,7 @@ use std::sync::Mutex;
 use k8s_phase::{clean_name, Phase, PhaseError, RunData, Runner};
 use k8s_release::{highest_supported_version, parse, Version};
 
-pub use layout::RunOptions;
+pub use layout::{EtcdBackend, RunOptions, SLATEDB_ETCD_IMAGE};
 
 pub const DEFAULT_KUBERNETES_VERSION: &str = "v1.38.0";
 
@@ -400,7 +400,7 @@ mod tests {
             root: root.clone(),
             bind_port: port,
             ..RunOptions::default()
-        };
+};
         let skip = [
             "wait-control-plane",
             "upload-config",
@@ -488,7 +488,7 @@ mod tests {
             bind_port: port,
             certificate_key: "control-plane-join-key".into(),
             ..RunOptions::default()
-        };
+};
         let skip = [
             "wait-control-plane",
             "upload-config",
@@ -576,7 +576,7 @@ mod tests {
             dry_run: false,
             root: root.clone(),
             ..RunOptions::default()
-        };
+};
         let skip = [
             "wait-control-plane",
             "upload-config",
@@ -640,7 +640,7 @@ mod tests {
             root: root.clone(),
             bind_port: port,
             ..RunOptions::default()
-        };
+};
         let skip = [
             "wait-control-plane",
             "upload-config",
@@ -708,7 +708,7 @@ mod tests {
             bind_port: port,
             kubernetes_version: "v1.36.0".into(),
             ..RunOptions::default()
-        };
+};
         let skip = [
             "wait-control-plane",
             "upload-config",
@@ -892,7 +892,7 @@ mod tests {
             root: root.clone(),
             certificate_key: "shared-control-plane-key".into(),
             ..RunOptions::default()
-        };
+};
         let skip = [
             "wait-control-plane",
             "upload-config",
@@ -947,7 +947,7 @@ mod tests {
             dry_run: false,
             root: root.clone(),
             ..RunOptions::default()
-        };
+};
 
         let err = actions::run(&plan(Workflow::Init, options.clone()), "not-a-phase").unwrap_err();
         assert!(err.to_string().contains("not implemented"), "{err}");
@@ -1074,7 +1074,7 @@ mod tests {
             dry_run: false,
             root: root.clone(),
             ..RunOptions::default()
-        };
+};
 
         let err = cluster::download_certs(&options).unwrap_err();
         assert!(err.to_string().contains("--certificate-key"), "{err}");

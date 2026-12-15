@@ -12,7 +12,7 @@ flowchart LR
 
     subgraph control["Control plane node"]
         apiserver["kube-apiserver<br/>HTTP/3 on UDP, optional HTTPS on TCP"]
-        etcd["etcd v3 store<br/>gRPC on loopback"]
+        etcd["etcd v3 store<br/>stock or slatedb-etcd"]
         cm["kube-controller-manager"]
         sched["kube-scheduler"]
     end
@@ -63,7 +63,7 @@ The API server stores objects in etcd. Controllers, the scheduler, the kubelet, 
 | `kube-scheduler` | Binds unscheduled pods to Ready nodes | `--kubeconfig`, `--once`, `--sync-interval` |
 | `kube-proxy` | Forwards Service traffic and writes `kube-proxy-rules` | `--kubeconfig`, `--root-dir`, `--once`, `--cluster-ip-alias`, `--sync-interval` |
 | `kubectl` | Talks to the API over HTTP/3 | `--kubeconfig` (defaults to `$KUBECONFIG`, then `~/.kube/config`, then `kubernetes/admin.conf`) |
-| `kubeadm` | Bootstraps, joins, resets, and upgrades a cluster | `init`, `join`, `reset`, `upgrade apply`, `upgrade node`, `version`, `--skip-phases` |
+| `kubeadm` | Bootstraps, joins, resets, and upgrades a cluster | `init`, `join`, `reset`, `upgrade apply`, `upgrade node`, `version`, `--skip-phases`, `--etcd-backend=etcd\|slatedb` |
 
 Each Kubernetes binary prints its version with `--version`. `kubeadm version` prints the kubeadm and Kubernetes release versions.
 
@@ -77,7 +77,7 @@ Each Kubernetes binary prints its version with `--version`. `kubeadm version` pr
 - Answers `TokenReview` and `SelfSubjectReview`.
 - Decodes Kubernetes protobuf (`k8s\0`) request bodies so Helm can write Secrets.
 - Long-lived watches (`?watch=1`) filtered by kind and namespace. Identical updates do not produce a new event.
-- Persists objects in a single-node etcd v3 store served over gRPC, under `<root-dir>/etcd-data/kv.json`. Set `--etcd-servers` (or `PERTISK_ETCD_SERVERS`) to use an external etcd v3 endpoint.
+- Persists objects in a single-node etcd v3 store served over gRPC, under `<root-dir>/etcd-data/kv.json`. Set `--etcd-servers` (or `PERTISK_ETCD_SERVERS`) to use an external etcd v3 endpoint. Optional kubeadm `--etcd-backend=slatedb` writes a slatedb-etcd static Pod (lab / new clusters; see `examples/slatedb-etcd/`).
 - Refuses the SPDY remotecommand protocol and serves only the v5 channel protocol.
 
 ### Authentication and authorization

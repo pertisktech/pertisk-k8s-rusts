@@ -378,7 +378,7 @@ mod tests {
             root: root.clone(),
             advertise_address: "control-plane.example".into(),
             ..RunOptions::default()
-        };
+};
         kubernetes_ca(&options).unwrap();
         apiserver(&options).unwrap();
         assert!(options.pki("apiserver.crt").is_file());
@@ -422,7 +422,7 @@ mod tests {
         let options = RunOptions {
             root: root.clone(),
             ..RunOptions::default()
-        };
+};
         write_text(&options.pki("ca.crt"), "not-a-cert\n", false).unwrap();
         write_text(&options.pki("ca.key"), "not-a-key\n", true).unwrap();
         let err = apiserver_kubelet_client(&options).unwrap_err();

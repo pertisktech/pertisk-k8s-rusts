@@ -155,7 +155,7 @@ mod tests {
         let options = RunOptions {
             root: root.clone(),
             ..RunOptions::default()
-        };
+};
         let err = admin(&options).unwrap_err();
         assert!(err.to_string().contains("certs/ca"), "{err}");
         let _ = std::fs::remove_dir_all(&root);
@@ -167,7 +167,7 @@ mod tests {
         let options = RunOptions {
             root: root.clone(),
             ..RunOptions::default()
-        };
+};
         pki::kubernetes_ca(&options).unwrap();
         write_text(&options.root.join("kubelet.conf"), "already\n", true).unwrap();
         kubelet_material(&options, "ca", "cert", "key").unwrap();
@@ -187,7 +187,7 @@ mod tests {
             advertise_address: "10.0.0.1".into(),
             bind_port: 8443,
             ..RunOptions::default()
-        };
+};
         kubelet_material(&options, "-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n", "cert", "key")
             .unwrap();
         let conf = std::fs::read_to_string(options.root.join("kubelet.conf")).unwrap();

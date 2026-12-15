@@ -525,7 +525,7 @@ mod tests {
         let options = RunOptions {
             root: root.clone(),
             ..RunOptions::default()
-        };
+};
         pki::kubernetes_ca(&options).unwrap();
         let ca = std::fs::read_to_string(options.pki("ca.crt")).unwrap();
 
@@ -557,7 +557,7 @@ mod tests {
         let other_opts = RunOptions {
             root: other.clone(),
             ..RunOptions::default()
-        };
+};
         pki::kubernetes_ca(&other_opts).unwrap();
         let other_ca = std::fs::read_to_string(other_opts.pki("ca.crt")).unwrap();
         let encoded = base64::engine::general_purpose::STANDARD.encode(other_ca.as_bytes());
@@ -593,7 +593,7 @@ mod tests {
         let options = RunOptions {
             root: root.clone(),
             ..RunOptions::default()
-        };
+};
         std::fs::create_dir_all(options.pki("")).unwrap();
         let err = upload_certs(&options).unwrap_err();
         assert!(err.to_string().contains("read"), "{err}");
@@ -609,7 +609,7 @@ mod tests {
             token: "abcdef.0123456789abcdef".into(),
             discovery_hash: "sha256:0123".into(),
             ..RunOptions::default()
-        };
+};
         crate::layout::write_text(&root.join("kubelet.conf"), "present\n", true).unwrap();
         bootstrap_worker(&options).unwrap();
 
@@ -645,7 +645,7 @@ mod tests {
             bind_port: port,
             node_name: "cp-2".into(),
             ..RunOptions::default()
-        };
+};
         let skip = [
             "wait-control-plane",
             "upload-config",

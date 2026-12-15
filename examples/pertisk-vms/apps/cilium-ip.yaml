@@ -11,14 +11,14 @@
 #
 # Note: if L2 ARP elects a node that does not hairpin VIP TCP, keep the VIP
 # as a /32 alias on the ingress node:
-#   ip addr replace 10.1.1.129/32 dev eth0
+#   ip addr replace 10.1.1.120/32 dev eth0
 apiVersion: cilium.io/v2
 kind: CiliumLoadBalancerIPPool
 metadata:
   name: default-pool
 spec:
   blocks:
-    - cidr: 10.1.1.129/32
+    - cidr: 10.1.1.120/32
     - cidr: 2405:9800:b900:cb67:be24:11ff:fea1:6099/128
   disabled: false
 ---

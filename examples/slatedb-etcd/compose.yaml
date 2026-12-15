@@ -1,0 +1,125 @@
+# Disposable 3-member slatedb-etcd lab + RustFS.
+# Pin digests via env (see GATES.md). Demo has no TLS — lab only.
+#
+#   docker compose -f examples/slatedb-etcd/compose.yaml up -d --wait
+#   docker compose -f examples/slatedb-etcd/compose.yaml --profile kubernetes up -d
+
+x-member: &member
+  image: ${SLATEDB_ETCD_IMAGE:-ghcr.io/slatedb/slatedb-etcd@sha256:ef9a2a5467cab3c6f5031be99bedb0f373316ca4c3a048b8b738affb66600d23}
+  network_mode: service:rustfs
+  restart: unless-stopped
+  depends_on:
+    bucket:
+      condition: service_completed_successfully
+  environment:
+    AWS_ACCESS_KEY_ID: slatedb-demo
+    AWS_SECRET_ACCESS_KEY: slatedb-demo-secret
+    AWS_EC2_METADATA_DISABLED: "true"
+    ETCDCTL_ENDPOINTS: 127.0.0.1:2379,127.0.0.1:2381,127.0.0.1:2383
+    MEMBER_FLAGS: >-
+      --peer 1=127.0.0.1:2379 --peer 2=127.0.0.1:2381 --peer 3=127.0.0.1:2383
+      --cluster-id pertisk-lab --dir /data
+      --s3-bucket slatedb-etcd --s3-endpoint http://127.0.0.1:9000 --s3-allow-http
+  entrypoint:
+    - /bin/sh
+    - -c
+    - >-
+      exec slatedb-etcd --id "$$0" --listen "127.0.0.1:$$1"
+      --listen-metrics-urls "http://127.0.0.1:$$2" $$MEMBER_FLAGS
+
+x-healthcheck: &healthcheck
+  interval: 15s
+  timeout: 2s
+  retries: 5
+  start_period: 40s
+
+services:
+  rustfs:
+    image: ${RUSTFS_IMAGE:-rustfs/rustfs@sha256:ee717072290bec9b11abfc0365f8310b00df1cd9b3639943edae47bdef05044a}
+    ports:
+      # Avoid clashing with a local etcd on :2379; in-container ports stay 2379/2381/2383.
+      - 127.0.0.1:9090:9090
+      - 127.0.0.1:12379:2379
+      - 127.0.0.1:12381:2381
+      - 127.0.0.1:12383:2383
+    environment:
+      RUSTFS_ACCESS_KEY: slatedb-demo
+      RUSTFS_SECRET_KEY: slatedb-demo-secret
+      RUSTFS_CONSOLE_ENABLE: "false"
+    volumes:
+      - rustfs:/data
+
+  bucket:
+    image: curlimages/curl:8.17.0
+    network_mode: service:rustfs
+    depends_on: [rustfs]
+    environment:
+      AWS_ACCESS_KEY_ID: slatedb-demo
+      AWS_SECRET_ACCESS_KEY: slatedb-demo-secret
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        auth="$$AWS_ACCESS_KEY_ID:$$AWS_SECRET_ACCESS_KEY"
+        for attempt in $$(seq 1 60); do
+          status=$$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
+            --aws-sigv4 aws:amz:us-east-1:s3 --user "$$auth" \
+            http://127.0.0.1:9000/slatedb-etcd)
+          case "$$status" in 200|409) exit 0 ;; esac
+          sleep 1
+        done
+        echo "RustFS did not create the bucket: HTTP $$status" >&2
+        exit 1
+
+  member-1:
+    <<: *member
+    command: ["1", "2379", "2390"]
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD-SHELL", "ETCDCTL_ENDPOINTS=127.0.0.1:2379 etcdctl endpoint health"]
+    volumes: [member-1:/data]
+
+  member-2:
+    <<: *member
+    command: ["2", "2381", "2391"]
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD-SHELL", "ETCDCTL_ENDPOINTS=127.0.0.1:2381 etcdctl endpoint health"]
+    volumes: [member-2:/data]
+
+  member-3:
+    <<: *member
+    command: ["3", "2383", "2392"]
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD-SHELL", "ETCDCTL_ENDPOINTS=127.0.0.1:2383 etcdctl endpoint health"]
+    volumes: [member-3:/data]
+
+  # Optional throwaway Kubernetes (k3s) datastore = this cluster.
+  k3s:
+    profiles: [kubernetes]
+    image: rancher/k3s:v1.34.1-k3s1
+    network_mode: service:rustfs
+    privileged: true
+    restart: unless-stopped
+    depends_on:
+      member-1:
+        condition: service_healthy
+      member-2:
+        condition: service_healthy
+      member-3:
+        condition: service_healthy
+    environment:
+      K3S_DATASTORE_ENDPOINT: "http://127.0.0.1:2379,http://127.0.0.1:2381,http://127.0.0.1:2383"
+    command:
+      - server
+      - --disable=traefik
+      - --tls-san=127.0.0.1
+    volumes:
+      - k3s:/var/lib/rancher/k3s
+
+volumes:
+  rustfs:
+  member-1:
+  member-2:
+  member-3:
+  k3s:

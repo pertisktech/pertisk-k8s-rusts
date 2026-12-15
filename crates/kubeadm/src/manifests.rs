@@ -1,27 +1,43 @@
 use crate::layout::{
-    image_tag, kubernetes_service_ip, write_text, RunOptions, COREDNS_VERSION, ETCD_VERSION,
+    image_tag, kubernetes_service_ip, write_text, EtcdBackend, RunOptions, ETCD_VERSION,
+    SLATEDB_ETCD_IMAGE,
 };
 use k8s_phase::PhaseError;
 
 pub fn etcd(options: &RunOptions) -> Result<(), PhaseError> {
+    match options.etcd_backend {
+        EtcdBackend::Etcd => etcd_stock(options),
+        EtcdBackend::Slatedb => etcd_slatedb(options),
+    }
+}
+
+fn etcd_stock(options: &RunOptions) -> Result<(), PhaseError> {
     let peer = format!("https://{}:2380", options.advertise_address);
     let client = format!("https://{}:2379", options.advertise_address);
+    let name = format!("--name={}", options.node_name);
+    let advertise_client = format!("--advertise-client-urls={client}");
+    let listen_peer = format!("--listen-peer-urls={peer}");
+    let initial_advertise = format!("--initial-advertise-peer-urls={peer}");
+    let initial_cluster = format!("--initial-cluster={}={peer}", options.node_name);
+    let state = if options.control_plane {
+        "--initial-cluster-state=existing"
+    } else {
+        "--initial-cluster-state=new"
+    };
+    let certs_host = options.pki("etcd").display().to_string();
+    let data_host = options.root.join("etcd-data").display().to_string();
     let pod = static_pod(
         "etcd",
         &options.image("etcd", ETCD_VERSION),
         &[
             "etcd",
-            &format!("--name={}", options.node_name),
+            &name,
             "--listen-client-urls=https://127.0.0.1:2379",
-            &format!("--advertise-client-urls={client}"),
-            &format!("--listen-peer-urls={peer}"),
-            &format!("--initial-advertise-peer-urls={peer}"),
-            &format!("--initial-cluster={}={peer}", options.node_name),
-            if options.control_plane {
-                "--initial-cluster-state=existing"
-            } else {
-                "--initial-cluster-state=new"
-            },
+            &advertise_client,
+            &listen_peer,
+            &initial_advertise,
+            &initial_cluster,
+            state,
             "--data-dir=/var/lib/etcd",
             "--cert-file=/etc/kubernetes/pki/etcd/server.crt",
             "--key-file=/etc/kubernetes/pki/etcd/server.key",
@@ -32,17 +48,118 @@ pub fn etcd(options: &RunOptions) -> Result<(), PhaseError> {
             "--peer-trusted-ca-file=/etc/kubernetes/pki/etcd/ca.crt",
             "--peer-client-cert-auth=true",
         ],
+        &[],
         &[
             (
                 "etcd-certs",
-                &options.pki("etcd").display().to_string(),
+                &certs_host,
                 "/etc/kubernetes/pki/etcd",
                 true,
                 "DirectoryOrCreate",
             ),
             (
                 "etcd-data",
-                &options.root.join("etcd-data").display().to_string(),
+                &data_host,
+                "/var/lib/etcd",
+                false,
+                "DirectoryOrCreate",
+            ),
+        ],
+    );
+    write_text(&options.manifest("etcd.yaml"), &pod, false)
+}
+
+fn etcd_slatedb(options: &RunOptions) -> Result<(), PhaseError> {
+    if options.etcd_s3_bucket.trim().is_empty() || options.etcd_s3_endpoint.trim().is_empty() {
+        return Err(PhaseError::new(
+            "--etcd-backend=slatedb requires --etcd-s3-bucket and --etcd-s3-endpoint",
+        ));
+    }
+    if options.etcd_member_id == 0 {
+        return Err(PhaseError::new("--etcd-member-id must be nonzero"));
+    }
+
+    let image = if options.etcd_image.trim().is_empty() {
+        SLATEDB_ETCD_IMAGE.to_string()
+    } else {
+        options.etcd_image.clone()
+    };
+
+    // TLS requires a separate peer listener; default single-node map uses :2380 for Raft.
+    let peer_default = format!("{}=127.0.0.1:2380", options.etcd_member_id);
+    let peers: Vec<String> = if options.etcd_peers.is_empty() {
+        vec![peer_default]
+    } else {
+        options.etcd_peers.clone()
+    };
+    let client_peer = format!(
+        "{}=https://127.0.0.1:2379",
+        options.etcd_member_id
+    );
+
+    let id = format!("--id={}", options.etcd_member_id);
+    let name = format!("--name={}", options.node_name);
+    let cluster_id = format!("--cluster-id={}", options.etcd_cluster_id);
+    let bucket = format!("--s3-bucket={}", options.etcd_s3_bucket);
+    let endpoint = format!("--s3-endpoint={}", options.etcd_s3_endpoint);
+    let region = format!("--s3-region={}", options.etcd_s3_region);
+    let prefix = format!("--s3-prefix={}", options.etcd_s3_prefix);
+    let client_peer_flag = format!("--client-peer={client_peer}");
+    let peer_flags: Vec<String> = peers.iter().map(|p| format!("--peer={p}")).collect();
+
+    let mut command: Vec<&str> = vec![
+        "slatedb-etcd",
+        &id,
+        &name,
+        "--listen=127.0.0.1:2379",
+        "--peer-listen=127.0.0.1:2380",
+        "--dir=/var/lib/etcd",
+        &cluster_id,
+        &bucket,
+        &endpoint,
+        &region,
+        &prefix,
+        &client_peer_flag,
+        "--cert-file=/etc/kubernetes/pki/etcd/server.crt",
+        "--key-file=/etc/kubernetes/pki/etcd/server.key",
+        "--trusted-ca-file=/etc/kubernetes/pki/etcd/ca.crt",
+        "--client-cert-auth=true",
+        "--peer-cert-file=/etc/kubernetes/pki/etcd/peer.crt",
+        "--peer-key-file=/etc/kubernetes/pki/etcd/peer.key",
+        "--peer-trusted-ca-file=/etc/kubernetes/pki/etcd/ca.crt",
+    ];
+    if options.etcd_s3_allow_http {
+        command.push("--s3-allow-http");
+    }
+    for peer in &peer_flags {
+        command.push(peer);
+    }
+
+    let mut env: Vec<(&str, &str)> = Vec::new();
+    if !options.etcd_s3_access_key.is_empty() {
+        env.push(("AWS_ACCESS_KEY_ID", options.etcd_s3_access_key.as_str()));
+        env.push(("AWS_SECRET_ACCESS_KEY", options.etcd_s3_secret_key.as_str()));
+        env.push(("AWS_EC2_METADATA_DISABLED", "true"));
+    }
+
+    let certs_host = options.pki("etcd").display().to_string();
+    let data_host = options.root.join("etcd-data").display().to_string();
+    let pod = static_pod(
+        "etcd",
+        &image,
+        &command,
+        &env,
+        &[
+            (
+                "etcd-certs",
+                &certs_host,
+                "/etc/kubernetes/pki/etcd",
+                true,
+                "DirectoryOrCreate",
+            ),
+            (
+                "etcd-data",
+                &data_host,
                 "/var/lib/etcd",
                 false,
                 "DirectoryOrCreate",
@@ -53,13 +170,17 @@ pub fn etcd(options: &RunOptions) -> Result<(), PhaseError> {
 }
 
 pub fn apiserver(options: &RunOptions) -> Result<(), PhaseError> {
+    let advertise = format!("--advertise-address={}", options.advertise_address);
+    let port = format!("--secure-port={}", options.bind_port);
+    let service_cidr = format!("--service-cluster-ip-range={}", options.service_cidr);
+    let pki_host = options.root.join("pki").display().to_string();
     let pod = static_pod(
         "kube-apiserver",
         &options.image("kube-apiserver", &image_tag(&options.kubernetes_version)),
         &[
             "kube-apiserver",
-            &format!("--advertise-address={}", options.advertise_address),
-            &format!("--secure-port={}", options.bind_port),
+            &advertise,
+            &port,
             "--allow-privileged=true",
             "--authorization-mode=Node,RBAC",
             "--client-ca-file=/etc/kubernetes/pki/ca.crt",
@@ -71,11 +192,11 @@ pub fn apiserver(options: &RunOptions) -> Result<(), PhaseError> {
             "--kubelet-client-certificate=/etc/kubernetes/pki/apiserver-kubelet-client.crt",
             "--kubelet-client-key=/etc/kubernetes/pki/apiserver-kubelet-client.key",
             "--kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname",
-            &format!("--service-account-issuer=https://kubernetes.default.svc.cluster.local"),
+            "--service-account-issuer=https://kubernetes.default.svc.cluster.local",
             "--service-account-key-file=/etc/kubernetes/pki/sa.pub",
             "--service-account-signing-key-file=/etc/kubernetes/pki/sa.key",
-            &format!("--service-cluster-ip-range={}", options.service_cidr),
-            &format!("--service-node-port-range=30000-32767"),
+            &service_cidr,
+            "--service-node-port-range=30000-32767",
             "--tls-cert-file=/etc/kubernetes/pki/apiserver.crt",
             "--tls-private-key-file=/etc/kubernetes/pki/apiserver.key",
             "--requestheader-client-ca-file=/etc/kubernetes/pki/front-proxy-ca.crt",
@@ -86,9 +207,10 @@ pub fn apiserver(options: &RunOptions) -> Result<(), PhaseError> {
             "--proxy-client-cert-file=/etc/kubernetes/pki/front-proxy-client.crt",
             "--proxy-client-key-file=/etc/kubernetes/pki/front-proxy-client.key",
         ],
+        &[],
         &[(
             "k8s-certs",
-            &options.root.join("pki").display().to_string(),
+            &pki_host,
             "/etc/kubernetes/pki",
             true,
             "DirectoryOrCreate",
@@ -98,6 +220,12 @@ pub fn apiserver(options: &RunOptions) -> Result<(), PhaseError> {
 }
 
 pub fn controller_manager(options: &RunOptions) -> Result<(), PhaseError> {
+    let pki_host = options.root.join("pki").display().to_string();
+    let kubeconfig_host = options
+        .root
+        .join("controller-manager.conf")
+        .display()
+        .to_string();
     let pod = static_pod(
         "kube-controller-manager",
         &options.image(
@@ -110,7 +238,7 @@ pub fn controller_manager(options: &RunOptions) -> Result<(), PhaseError> {
             "--authorization-kubeconfig=/etc/kubernetes/controller-manager.conf",
             "--bind-address=127.0.0.1",
             "--client-ca-file=/etc/kubernetes/pki/ca.crt",
-            &format!("--cluster-name=kubernetes"),
+            "--cluster-name=kubernetes",
             "--cluster-signing-cert-file=/etc/kubernetes/pki/ca.crt",
             "--cluster-signing-key-file=/etc/kubernetes/pki/ca.key",
             "--controllers=*,bootstrapsigner,tokencleaner",
@@ -121,21 +249,18 @@ pub fn controller_manager(options: &RunOptions) -> Result<(), PhaseError> {
             "--service-account-private-key-file=/etc/kubernetes/pki/sa.key",
             "--use-service-account-credentials=true",
         ],
+        &[],
         &[
             (
                 "k8s-certs",
-                &options.root.join("pki").display().to_string(),
+                &pki_host,
                 "/etc/kubernetes/pki",
                 true,
                 "DirectoryOrCreate",
             ),
             (
                 "kubeconfig",
-                &options
-                    .root
-                    .join("controller-manager.conf")
-                    .display()
-                    .to_string(),
+                &kubeconfig_host,
                 "/etc/kubernetes/controller-manager.conf",
                 true,
                 "File",
@@ -146,6 +271,7 @@ pub fn controller_manager(options: &RunOptions) -> Result<(), PhaseError> {
 }
 
 pub fn scheduler(options: &RunOptions) -> Result<(), PhaseError> {
+    let kubeconfig_host = options.root.join("scheduler.conf").display().to_string();
     let pod = static_pod(
         "kube-scheduler",
         &options.image("kube-scheduler", &image_tag(&options.kubernetes_version)),
@@ -157,9 +283,10 @@ pub fn scheduler(options: &RunOptions) -> Result<(), PhaseError> {
             "--kubeconfig=/etc/kubernetes/scheduler.conf",
             "--leader-elect=true",
         ],
+        &[],
         &[(
             "kubeconfig",
-            &options.root.join("scheduler.conf").display().to_string(),
+            &kubeconfig_host,
             "/etc/kubernetes/scheduler.conf",
             true,
             "File",
@@ -194,7 +321,27 @@ pub fn kubelet_config(options: &RunOptions, rotate_certificates: bool) -> Result
 }
 
 pub fn cluster_configuration(options: &RunOptions) -> Result<(), PhaseError> {
-    let yaml = document(&[
+    let etcd_lines = match options.etcd_backend {
+        EtcdBackend::Etcd => vec![
+            "etcd:".into(),
+            "  local:".into(),
+            format!("    imageTag: {ETCD_VERSION}"),
+        ],
+        EtcdBackend::Slatedb => {
+            let image = if options.etcd_image.trim().is_empty() {
+                SLATEDB_ETCD_IMAGE
+            } else {
+                options.etcd_image.as_str()
+            };
+            vec![
+                "etcd:".into(),
+                "  local:".into(),
+                format!("    imageRepository: {image}"),
+                "    # backend: slatedb-etcd (see examples/slatedb-etcd/GATES.md)".into(),
+            ]
+        }
+    };
+    let mut lines = vec![
         "apiVersion: kubeadm.k8s.io/v1beta4".into(),
         "kind: ClusterConfiguration".into(),
         format!("kubernetesVersion: {}", image_tag(&options.kubernetes_version)),
@@ -203,11 +350,9 @@ pub fn cluster_configuration(options: &RunOptions) -> Result<(), PhaseError> {
         "networking:".into(),
         "  dnsDomain: cluster.local".into(),
         format!("  serviceSubnet: {}", options.service_cidr),
-        "etcd:".into(),
-        "  local:".into(),
-        format!("    imageTag: {ETCD_VERSION}"),
-    ]);
-    write_text(&options.root.join("kubeadm-config.yaml"), &yaml, false)
+    ];
+    lines.extend(etcd_lines);
+    write_text(&options.root.join("kubeadm-config.yaml"), &document(&lines), false)
 }
 
 pub fn coredns(options: &RunOptions) -> Result<(), PhaseError> {
@@ -267,6 +412,7 @@ fn static_pod(
     name: &str,
     image: &str,
     command: &[&str],
+    env: &[(&str, &str)],
     volumes: &[(&str, &str, &str, bool, &str)],
 ) -> String {
     let mut lines = vec![
@@ -286,6 +432,13 @@ fn static_pod(
     ];
     for arg in command {
         lines.push(format!("    - {}", yaml_quote(arg)));
+    }
+    if !env.is_empty() {
+        lines.push("    env:".into());
+        for (key, value) in env {
+            lines.push(format!("    - name: {key}"));
+            lines.push(format!("      value: {}", yaml_quote(value)));
+        }
     }
     lines.push("    volumeMounts:".into());
     for (volume_name, _host, mount, read_only, _) in volumes {
@@ -317,4 +470,53 @@ fn document(lines: &[String]) -> String {
     let mut yaml = lines.join("\n");
     yaml.push('\n');
     yaml
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::EtcdBackend;
+    use std::path::PathBuf;
+
+    fn scratch(label: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "k8s-kubeadm-manifests-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        root
+    }
+
+    #[test]
+    fn slatedb_etcd_manifest_uses_pinned_image_and_s3_flags() {
+        let root = scratch("slatedb");
+        let mut options = RunOptions {
+            root: root.clone(),
+            etcd_backend: EtcdBackend::Slatedb,
+            etcd_s3_bucket: "slatedb-etcd".into(),
+            etcd_s3_endpoint: "http://127.0.0.1:9000".into(),
+            etcd_s3_allow_http: true,
+            etcd_s3_access_key: "demo".into(),
+            etcd_s3_secret_key: "secret".into(),
+            ..Default::default()
+        };
+        etcd(&options).unwrap();
+        let yaml = std::fs::read_to_string(options.manifest("etcd.yaml")).unwrap();
+        assert!(yaml.contains(SLATEDB_ETCD_IMAGE), "{yaml}");
+        assert!(yaml.contains("slatedb-etcd"), "{yaml}");
+        assert!(yaml.contains("--s3-bucket=slatedb-etcd"), "{yaml}");
+        assert!(yaml.contains("--s3-allow-http"), "{yaml}");
+        assert!(yaml.contains("AWS_ACCESS_KEY_ID"), "{yaml}");
+        assert!(yaml.contains("--peer=1=127.0.0.1:2380"), "{yaml}");
+        assert!(yaml.contains("--peer-listen=127.0.0.1:2380"), "{yaml}");
+
+        options.etcd_s3_bucket.clear();
+        let err = etcd(&options).unwrap_err();
+        assert!(err.to_string().contains("--etcd-s3-bucket"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-use kubeadm::{execute, RunOptions, Workflow, DEFAULT_KUBERNETES_VERSION};
+use kubeadm::{execute, EtcdBackend, RunOptions, Workflow, DEFAULT_KUBERNETES_VERSION};
 
 #[derive(Parser)]
 #[command(name = "kubeadm", about = "Native Kubernetes cluster bootstrap")]
@@ -85,6 +85,38 @@ struct WorkflowArgs {
     /// CA public-key hash printed by `kubeadm init`, including the `sha256:` prefix.
     #[arg(long)]
     discovery_token_ca_cert_hash: Option<String>,
+    /// Datastore for the local etcd static Pod: `etcd` (default) or `slatedb` (lab / new clusters).
+    #[arg(long, default_value = "etcd")]
+    etcd_backend: String,
+    /// slatedb-etcd member id (`--id`). Ignored for stock etcd.
+    #[arg(long, default_value_t = 1)]
+    etcd_member_id: u64,
+    /// slatedb-etcd `--cluster-id`.
+    #[arg(long, default_value = "pertisk")]
+    etcd_cluster_id: String,
+    /// S3 bucket for slatedb-etcd shared state (required when `--etcd-backend=slatedb`).
+    #[arg(long, default_value = "")]
+    etcd_s3_bucket: String,
+    /// S3 endpoint URL for slatedb-etcd (required when `--etcd-backend=slatedb`).
+    #[arg(long, default_value = "")]
+    etcd_s3_endpoint: String,
+    #[arg(long, default_value = "us-east-1")]
+    etcd_s3_region: String,
+    #[arg(long, default_value = "slatedb-etcd")]
+    etcd_s3_prefix: String,
+    /// Permit HTTP to an isolated object store (lab only).
+    #[arg(long, default_value_t = false)]
+    etcd_s3_allow_http: bool,
+    #[arg(long, default_value = "")]
+    etcd_s3_access_key: String,
+    #[arg(long, default_value = "")]
+    etcd_s3_secret_key: String,
+    /// slatedb-etcd peers as `ID=host:port` (repeatable). Empty → single local peer.
+    #[arg(long, value_delimiter = ',', num_args = 0..)]
+    etcd_peers: Vec<String>,
+    /// Override slatedb-etcd image (digest recommended). Empty → pinned image in GATES.md.
+    #[arg(long, default_value = "")]
+    etcd_image: String,
 }
 
 fn main() {
@@ -149,6 +181,13 @@ fn workflow(workflow: Workflow, args: WorkflowArgs) -> i32 {
     if !args.dry_run {
         println!("root: {}", args.root_dir.display());
     }
+    let etcd_backend = match EtcdBackend::parse(&args.etcd_backend) {
+        Ok(backend) => backend,
+        Err(err) => {
+            eprintln!("kubeadm {}: {err}", workflow.name());
+            return 1;
+        }
+    };
     let options = RunOptions {
         dry_run: args.dry_run,
         kubernetes_version: args.kubernetes_version.clone(),
@@ -162,7 +201,20 @@ fn workflow(workflow: Workflow, args: WorkflowArgs) -> i32 {
         discovery_hash: args.discovery_token_ca_cert_hash.unwrap_or_default(),
         control_plane: args.control_plane,
         certificate_key: args.certificate_key.unwrap_or_default(),
-    };
+        etcd_backend,
+        etcd_member_id: args.etcd_member_id,
+        etcd_cluster_id: args.etcd_cluster_id,
+        etcd_s3_bucket: args.etcd_s3_bucket,
+        etcd_s3_endpoint: args.etcd_s3_endpoint,
+        etcd_s3_region: args.etcd_s3_region,
+        etcd_s3_prefix: args.etcd_s3_prefix,
+        etcd_s3_allow_http: args.etcd_s3_allow_http,
+        etcd_s3_access_key: args.etcd_s3_access_key,
+        etcd_s3_secret_key: args.etcd_s3_secret_key,
+        etcd_peers: args.etcd_peers,
+        etcd_image: args.etcd_image,
+    ..Default::default()
+};
     match execute(workflow, options, &args.filter, &args.skip_phases) {
         Ok(ran) => {
             let mode = if args.dry_run { "dry-run" } else { "ran" };
