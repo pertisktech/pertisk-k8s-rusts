@@ -1280,3 +1280,317 @@ fn node_roles(node: &Value) -> String {
         roles.join(",")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_resource_aliases() {
+        assert_eq!(
+            resolve_resource("po").unwrap(),
+            ("pods", "/api/v1", true)
+        );
+        assert_eq!(
+            resolve_resource("Nodes").unwrap(),
+            ("nodes", "/api/v1", false)
+        );
+        assert_eq!(
+            resolve_resource("deploy").unwrap(),
+            ("deployments", "/apis/apps/v1", true)
+        );
+        assert_eq!(
+            resolve_resource("crd").unwrap(),
+            (
+                "customresourcedefinitions",
+                "/apis/apiextensions.k8s.io/v1",
+                false
+            )
+        );
+        assert_eq!(
+            resolve_resource("svc").unwrap(),
+            ("services", "/api/v1", true)
+        );
+        assert!(resolve_resource("not-a-resource").is_err());
+    }
+
+    #[test]
+    fn format_cpu_and_memory() {
+        assert_eq!(format_cpu("123000000n"), "123m");
+        assert_eq!(format_cpu("250m"), "250m");
+        assert_eq!(format_cpu("2"), "2000m");
+        assert_eq!(format_cpu("bogus"), "bogus");
+
+        assert_eq!(format_memory("2048Ki"), "2Mi");
+        assert_eq!(format_memory("1024Ki"), "1Mi");
+        assert_eq!(format_memory("512Mi"), "512Mi");
+    }
+
+    #[test]
+    fn format_age_and_align_columns() {
+        assert_eq!(format_age(""), "<unknown>");
+        assert_eq!(format_age("not-a-date"), "<unknown>");
+
+        // Far enough in the past that age should use day units.
+        let age = format_age("2020-01-01T00:00:00Z");
+        assert!(age.ends_with('d'), "expected day age, got {age}");
+
+        let aligned = align_columns(&[
+            "NAME\tSTATUS".to_string(),
+            "a\tReady".to_string(),
+            "longer\tNotReady".to_string(),
+        ]);
+        assert!(aligned.contains("NAME"));
+        assert!(aligned.contains("longer"));
+        let lines: Vec<_> = aligned.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].starts_with("NAME"));
+        assert!(lines[1].starts_with("a"));
+    }
+
+    #[test]
+    fn table_formats_common_lists() {
+        let nodes = json!({
+            "kind": "NodeList",
+            "items": [{
+                "metadata": {
+                    "name": "worker",
+                    "creationTimestamp": "2020-01-01T00:00:00Z",
+                    "labels": {"node-role.kubernetes.io/worker": ""}
+                },
+                "status": {
+                    "conditions": [{"type": "Ready", "status": "True"}],
+                    "addresses": [{"type": "InternalIP", "address": "10.0.0.1"}],
+                    "nodeInfo": {
+                        "kubeletVersion": "v1.0.0",
+                        "osImage": "Linux",
+                        "kernelVersion": "6.0",
+                        "containerRuntimeVersion": "containerd"
+                    }
+                }
+            }]
+        });
+        let narrow = table(&nodes, false);
+        assert!(narrow.contains("worker"));
+        assert!(narrow.contains("Ready"));
+        assert!(narrow.contains("worker"));
+        let wide = table(&nodes, true);
+        assert!(wide.contains("10.0.0.1"));
+        assert!(wide.contains("v1.0.0"));
+
+        let pods = json!({
+            "kind": "PodList",
+            "items": [{
+                "metadata": {
+                    "namespace": "default",
+                    "name": "web",
+                    "creationTimestamp": "2020-01-01T00:00:00Z"
+                },
+                "spec": {"nodeName": "worker", "containers": [{}]},
+                "status": {
+                    "phase": "Running",
+                    "podIP": "10.244.0.2",
+                    "containerStatuses": [{"ready": true}]
+                }
+            }]
+        });
+        let out = table(&pods, true);
+        assert!(out.contains("web"));
+        assert!(out.contains("1/1"));
+        assert!(out.contains("10.244.0.2"));
+
+        let empty = table(&json!({"kind": "PodList", "items": []}), false);
+        assert!(empty.contains("NAMESPACE"));
+
+        let fallback = table(&json!({"kind": "Status", "message": "nope"}), false);
+        assert!(fallback.contains("nope"));
+    }
+
+    #[test]
+    fn apply_json_patch_and_merge_json() {
+        let mut target = json!({"metadata": {"labels": {"a": "1"}}, "spec": {"replicas": 1}});
+        apply_json_patch(
+            &mut target,
+            &json!([
+                {"op": "replace", "path": "/spec/replicas", "value": 3},
+                {"op": "add", "path": "/metadata/labels/b", "value": "2"},
+                {"op": "remove", "path": "/metadata/labels/a"}
+            ]),
+        )
+        .unwrap();
+        assert_eq!(target["spec"]["replicas"], 3);
+        assert_eq!(target["metadata"]["labels"]["b"], "2");
+        assert!(target["metadata"]["labels"].get("a").is_none());
+
+        let mut arr = json!({"items": ["x"]});
+        apply_json_patch(
+            &mut arr,
+            &json!([{"op": "add", "path": "/items/-", "value": "y"}]),
+        )
+        .unwrap();
+        assert_eq!(arr["items"], json!(["x", "y"]));
+
+        assert!(apply_json_patch(&mut target, &json!({"op": "add"})).is_err());
+        assert!(apply_json_patch(
+            &mut target,
+            &json!([{"op": "move", "path": "/spec/replicas"}])
+        )
+        .is_err());
+
+        let mut merged = json!({"a": 1, "nested": {"b": 2, "c": 3}});
+        merge_json(
+            &mut merged,
+            &json!({"nested": {"b": 9, "c": null}, "d": 4}),
+        );
+        assert_eq!(merged["a"], 1);
+        assert_eq!(merged["nested"]["b"], 9);
+        assert!(merged["nested"].get("c").is_none());
+        assert_eq!(merged["d"], 4);
+    }
+
+    #[test]
+    fn table_event_namespace_and_workload_lists() {
+        let ns = json!({
+            "kind": "NamespaceList",
+            "items": [{
+                "metadata": {"name": "default", "creationTimestamp": "2020-01-01T00:00:00Z"},
+                "status": {"phase": "Active"}
+            }]
+        });
+        let out = table(&ns, false);
+        assert!(out.contains("default"));
+        assert!(out.contains("Active"));
+
+        let events = json!({
+            "kind": "EventList",
+            "items": [{
+                "metadata": {"namespace": "default", "creationTimestamp": "2020-01-01T00:00:00Z"},
+                "lastTimestamp": "2020-01-02T00:00:00Z",
+                "type": "Warning",
+                "reason": "Failed",
+                "involvedObject": {"kind": "Pod", "name": "web"},
+                "message": "boom"
+            }]
+        });
+        let out = table(&events, false);
+        assert!(out.contains("Warning"));
+        assert!(out.contains("Failed"));
+        assert!(out.contains("pod/web"));
+        assert!(out.contains("boom"));
+        assert_eq!(
+            event_last_seen(&events["items"][0]),
+            "2020-01-02T00:00:00Z"
+        );
+        assert!(format_event_row(&events["items"][0]).contains("Warning"));
+
+        let ds = json!({
+            "kind": "DaemonSetList",
+            "items": [{
+                "metadata": {
+                    "namespace": "kube-system",
+                    "name": "agent",
+                    "creationTimestamp": "2020-01-01T00:00:00Z"
+                },
+                "status": {
+                    "desiredNumberScheduled": 2,
+                    "currentNumberScheduled": 2,
+                    "numberReady": 1,
+                    "updatedNumberScheduled": 2,
+                    "numberAvailable": 1
+                }
+            }]
+        });
+        assert!(table(&ds, false).contains("agent"));
+
+        let deploy = json!({
+            "kind": "DeploymentList",
+            "items": [{
+                "metadata": {
+                    "namespace": "default",
+                    "name": "web",
+                    "creationTimestamp": "2020-01-01T00:00:00Z"
+                },
+                "spec": {"replicas": 3},
+                "status": {
+                    "readyReplicas": 2,
+                    "updatedReplicas": 2,
+                    "availableReplicas": 2
+                }
+            }]
+        });
+        let out = table(&deploy, false);
+        assert!(out.contains("2/3"));
+
+        let sts = json!({
+            "kind": "StatefulSetList",
+            "items": [{
+                "metadata": {
+                    "namespace": "default",
+                    "name": "db",
+                    "creationTimestamp": "2020-01-01T00:00:00Z"
+                },
+                "spec": {"replicas": 2},
+                "status": {"readyReplicas": 1}
+            }]
+        });
+        assert!(table(&sts, false).contains("1/2"));
+
+        let generic = json!({
+            "kind": "SecretList",
+            "items": [{"metadata": {"namespace": "ns", "name": "tok"}}]
+        });
+        assert!(table(&generic, false).contains("tok"));
+    }
+
+    #[test]
+    fn node_and_pod_ready_helpers() {
+        let node = json!({
+            "metadata": {
+                "labels": {
+                    "node-role.kubernetes.io/control-plane": "",
+                    "node-role.kubernetes.io/master": ""
+                }
+            },
+            "status": {
+                "conditions": [{"type": "Ready", "status": "True"}],
+                "addresses": [{"type": "InternalIP", "address": "10.0.0.9"}]
+            }
+        });
+        assert_eq!(node_status(&node), "Ready");
+        assert_eq!(node_roles(&node), "control-plane,master");
+        assert_eq!(node_internal_ip(&node), "10.0.0.9");
+        assert_eq!(
+            node_status(&json!({"status": {"conditions": []}})),
+            "NotReady"
+        );
+        assert_eq!(node_roles(&json!({})), "<none>");
+
+        assert_eq!(
+            pod_ready_cells(&json!({
+                "spec": {"containers": [{}, {}]},
+                "status": {"containerStatuses": [{"ready": true}, {"ready": false}]}
+            })),
+            "1/2"
+        );
+        assert_eq!(
+            pod_ready_cells(&json!({"spec": {"containers": [{}]}})),
+            "0/1"
+        );
+
+        assert!(parse_rfc3339_secs("2020-01-01T00:00:00Z").is_some());
+        assert!(parse_rfc3339_secs("short").is_none());
+
+        assert_eq!(
+            resolve_resource("hpa").unwrap(),
+            ("horizontalpodautoscalers", "/apis/autoscaling/v2", true)
+        );
+        assert_eq!(
+            resolve_resource("pdb").unwrap(),
+            ("poddisruptionbudgets", "/apis/policy/v1", true)
+        );
+        assert_eq!(
+            resolve_resource("ing").unwrap(),
+            ("ingresses", "/apis/networking.k8s.io/v1", true)
+        );
+    }
+}

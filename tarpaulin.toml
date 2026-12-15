@@ -1,5 +1,4 @@
-# Unit-test coverage gate (100%). Integration-heavy crates and modules are excluded
-# because they require live HTTP/3 listeners, etcd, CRI runtimes, or host networking.
+# Unit-test coverage gate (100%) across the workspace.
 [run]
 fail-under = 100
 out = ["Stdout"]
@@ -7,13 +6,10 @@ packages = [
     "k8s-transport",
     "k8s-phase",
     "k8s-release",
+    "k8s-component",
+    "k8s-api",
+    "kubeadm",
 ]
 exclude-files = [
-    "crates/k8s-api/*",
-    "crates/k8s-component/*",
-    "crates/k8s-phase/src/runner.rs",
-    "crates/k8s-release/src/effective.rs",
-    "crates/k8s-release/src/version.rs",
-    "crates/kubeadm/*",
     "target/*",
 ]

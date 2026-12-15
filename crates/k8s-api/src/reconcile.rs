@@ -1626,3 +1626,205 @@ fn pod_ip(name: &str) -> String {
     format!("10.244.0.{}", (hash % 200) + 2)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pod_requests_and_host_ports() {
+        let pod = json!({
+            "spec": {
+                "containers": [{
+                    "resources": {"requests": {"cpu": "100m", "memory": "64Mi"}},
+                    "ports": [{"hostPort": 80}, {"hostPort": 70000}]
+                }],
+                "initContainers": [{
+                    "ports": [{"hostPort": 443}]
+                }]
+            }
+        });
+        assert_eq!(pod_requests(&pod), (100, 64 * 1024 * 1024));
+        assert_eq!(pod_host_ports(&pod), vec![80, 443]);
+        assert_eq!(pod_requests(&json!({})), (0, 0));
+    }
+
+    #[test]
+    fn node_selector_and_taints() {
+        let node = json!({"metadata": {"labels": {"disk": "ssd", "zone": "a"}}});
+        assert!(node_matches_selector(&node, &json!({"disk": "ssd"})));
+        assert!(!node_matches_selector(&node, &json!({"disk": "hdd"})));
+        assert!(node_matches_selector(&node, &json!(null)));
+
+        let taints = json!([{"key": "dedicated", "value": "gpu", "effect": "NoSchedule"}]);
+        assert!(!pod_tolerates_taints(&json!([]), &taints));
+        assert!(pod_tolerates_taints(
+            &json!([{"key": "dedicated", "value": "gpu", "effect": "NoSchedule"}]),
+            &taints
+        ));
+        assert!(pod_tolerates_taints(
+            &json!([{"key": "dedicated", "operator": "Exists"}]),
+            &taints
+        ));
+        assert!(pod_tolerates_taints(
+            &json!([]),
+            &json!([{"key": "x", "effect": "PreferNoSchedule"}])
+        ));
+        assert!(pod_tolerates_taints(&json!([]), &json!(null)));
+    }
+
+    #[test]
+    fn labels_match_and_pod_ready() {
+        let labels = json!({"app": "web", "tier": "front"});
+        let mut selector = serde_json::Map::new();
+        selector.insert("app".into(), json!("web"));
+        assert!(labels_match(&labels, &selector));
+        selector.insert("tier".into(), json!("back"));
+        assert!(!labels_match(&labels, &selector));
+        assert!(!labels_match(&json!(null), &selector));
+
+        assert!(pod_is_ready(&json!({
+            "status": {"conditions": [{"type": "Ready", "status": "True"}]}
+        })));
+        assert!(!pod_is_ready(&json!({
+            "status": {"conditions": [{"type": "Ready", "status": "False"}]}
+        })));
+        assert!(pod_is_ready(&json!({
+            "status": {
+                "phase": "Running",
+                "containerStatuses": [{"ready": true}, {"ready": true}]
+            }
+        })));
+        assert!(!pod_is_ready(&json!({
+            "status": {
+                "phase": "Running",
+                "containerStatuses": [{"ready": true}, {"ready": false}]
+            }
+        })));
+        assert!(!pod_is_ready(&json!({"status": {"phase": "Pending"}})));
+    }
+
+    #[test]
+    fn resolve_target_port_and_endpoint_targets() {
+        let pods = [json!({
+            "spec": {
+                "containers": [{
+                    "ports": [
+                        {"name": "http", "containerPort": 8080, "protocol": "TCP"}
+                    ]
+                }]
+            }
+        })];
+        let refs: Vec<&Value> = pods.iter().collect();
+        assert_eq!(
+            resolve_target_port(&json!({"targetPort": 9090}), &refs),
+            9090
+        );
+        assert_eq!(
+            resolve_target_port(
+                &json!({"targetPort": "http", "protocol": "TCP", "port": 80}),
+                &refs
+            ),
+            8080
+        );
+        assert_eq!(
+            resolve_target_port(&json!({"port": 80}), &refs),
+            80
+        );
+
+        let endpoints = json!({
+            "subsets": [{
+                "addresses": [
+                    {"ip": "10.244.0.2", "nodeName": "worker"},
+                    {"ip": "10.244.0.3", "nodeName": "worker-2"}
+                ],
+                "ports": [{"protocol": "TCP", "port": 8080}]
+            }]
+        });
+        assert_eq!(
+            endpoint_targets(&endpoints, "TCP", 80),
+            "10.244.0.2:8080@worker,10.244.0.3:8080@worker-2"
+        );
+        assert_eq!(
+            endpoint_targets(&json!({"subsets": [{"addresses": []}]}), "TCP", 80),
+            "no endpoints"
+        );
+    }
+
+    #[test]
+    fn owner_ref_template_labels_pod_ip_number() {
+        let owner = json!({
+            "apiVersion": "apps/v1",
+            "kind": "Deployment",
+            "metadata": {"name": "web", "uid": "uid-1"},
+            "spec": {"template": {"metadata": {"labels": {"app": "web"}}}}
+        });
+        let ore = owner_ref(&owner, "v1", "ReplicaSet");
+        assert_eq!(ore["kind"], "Deployment");
+        assert_eq!(ore["name"], "web");
+        assert_eq!(ore["controller"], true);
+
+        assert_eq!(template_labels(&owner, "web"), json!({"app": "web"}));
+        assert_eq!(
+            template_labels(&json!({"spec": {"template": {}}}), "fallback"),
+            json!({"app": "fallback"})
+        );
+
+        assert_eq!(number(&json!(7)), Some(7));
+        assert_eq!(number(&json!(7.9)), Some(7));
+        assert_eq!(number(&json!("x")), None);
+
+        let ip = pod_ip("web");
+        assert!(ip.starts_with("10.244.0."));
+        assert_eq!(pod_ip("web"), ip);
+        assert_ne!(pod_ip("web"), pod_ip("db"));
+    }
+
+    #[test]
+    fn namespace_template_spec_host_ip_and_endpoint_ports() {
+        assert_eq!(
+            namespace_of(&json!({"metadata": {"namespace": "kube-system"}})),
+            "kube-system"
+        );
+        assert_eq!(namespace_of(&json!({})), "default");
+
+        let spec = pod_spec_from_template(
+            &json!({"containers": [{"name": "c"}], "hostNetwork": true}),
+            Some("worker"),
+        );
+        assert_eq!(spec["nodeName"], "worker");
+        assert_eq!(spec["hostNetwork"], true);
+        assert_eq!(
+            pod_spec_from_template(&json!(null), None),
+            json!({})
+        );
+
+        assert_eq!(
+            detect_host_ip("127.0.0.1:6443".parse().unwrap()),
+            "127.0.0.1"
+        );
+
+        let pods = vec![json!({
+            "metadata": {"labels": {"app": "web"}},
+            "status": {"phase": "Running"},
+            "spec": {
+                "containers": [{
+                    "ports": [{"name": "http", "containerPort": 8080, "protocol": "TCP"}]
+                }]
+            }
+        })];
+        let service = json!({
+            "spec": {
+                "selector": {"app": "web"},
+                "ports": [
+                    {"name": "http", "port": 80, "targetPort": "http", "protocol": "TCP"},
+                    {"name": "metrics", "port": 9090, "targetPort": 9090, "protocol": "TCP"}
+                ]
+            }
+        });
+        let ports = resolve_endpoint_ports(&service, &pods);
+        assert_eq!(ports.len(), 2);
+        assert_eq!(ports[0]["port"], 8080);
+        assert_eq!(ports[1]["port"], 9090);
+    }
+}
+

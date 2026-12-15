@@ -699,6 +699,7 @@ use std::os::unix::fs::PermissionsExt;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
     #[test]
     fn parses_a_local_registry_tag() {
@@ -711,6 +712,165 @@ mod tests {
     }
 
     #[test]
+    fn parse_ref_docker_hub_cases() {
+        let short = parse_ref("nginx").unwrap();
+        assert_eq!(short.host, "docker.io");
+        assert_eq!(short.port, 443);
+        assert!(short.tls);
+        assert_eq!(short.repo, "library/nginx");
+        assert_eq!(short.tag, "latest");
+
+        let named = parse_ref("library/nginx:1.25").unwrap();
+        assert_eq!(named.host, "docker.io");
+        assert_eq!(named.repo, "library/nginx");
+        assert_eq!(named.tag, "1.25");
+
+        let user = parse_ref("bitnami/nginx:latest").unwrap();
+        assert_eq!(user.host, "docker.io");
+        assert_eq!(user.repo, "bitnami/nginx");
+
+        let ghcr = parse_ref("ghcr.io/org/app:v1").unwrap();
+        assert_eq!(ghcr.host, "ghcr.io");
+        assert_eq!(ghcr.port, 443);
+        assert!(ghcr.tls);
+        assert_eq!(ghcr.repo, "org/app");
+        assert_eq!(ghcr.tag, "v1");
+
+        let local = parse_ref("localhost/app").unwrap();
+        assert_eq!(local.host, "localhost");
+        assert_eq!(local.port, 80);
+        assert!(!local.tls);
+        assert_eq!(local.repo, "app");
+        assert_eq!(local.tag, "latest");
+    }
+
+    #[test]
+    fn sha256_hex_and_ensure_digest() {
+        let bytes = b"hello";
+        let hex = sha256_hex(bytes);
+        assert_eq!(
+            hex,
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        );
+        ensure_digest("img", &format!("sha256:{hex}"), bytes).unwrap();
+        assert!(ensure_digest("img", "sha256:deadbeef", bytes).is_err());
+        assert!(ensure_digest("img", "md5:abc", bytes)
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported"));
+    }
+
+    #[test]
+    fn auth_param_and_query_encode() {
+        let challenge = r#"Bearer realm="https://auth.example/token",service="registry",scope="repository:lib/nginx:pull""#;
+        assert_eq!(
+            auth_param(challenge, "realm").as_deref(),
+            Some("https://auth.example/token")
+        );
+        assert_eq!(auth_param(challenge, "service").as_deref(), Some("registry"));
+        assert_eq!(
+            auth_param(challenge, "scope").as_deref(),
+            Some("repository:lib/nginx:pull")
+        );
+        assert!(auth_param(challenge, "missing").is_none());
+        assert!(auth_param("Basic realm=x", "realm").is_none());
+
+        assert_eq!(query_encode("abc-_.~"), "abc-_.~");
+        assert_eq!(query_encode("a/b c"), "a%2Fb%20c");
+    }
+
+    #[test]
+    fn select_manifest_prefers_linux_arch() {
+        let want_arch = match std::env::consts::ARCH {
+            "x86_64" => "amd64",
+            "aarch64" => "arm64",
+            other => other,
+        };
+        let index = json!({
+            "manifests": [
+                {"digest":"sha256:win","platform":{"os":"windows","architecture":"amd64"}},
+                {"digest":"sha256:other","platform":{"os":"linux","architecture":"ppc64le"}},
+                {"digest":format!("sha256:{want_arch}"),"platform":{"os":"linux","architecture":want_arch}},
+            ]
+        });
+        assert_eq!(
+            select_manifest("img", &index).unwrap(),
+            format!("sha256:{want_arch}")
+        );
+
+        let linux_only = json!({
+            "manifests": [
+                {"digest":"sha256:linux","platform":{"os":"linux","architecture":"s390x"}},
+            ]
+        });
+        assert_eq!(select_manifest("img", &linux_only).unwrap(), "sha256:linux");
+
+        let empty = json!({"manifests":[]});
+        assert!(select_manifest("img", &empty).is_err());
+        assert!(select_manifest("img", &json!({})).is_err());
+    }
+
+    #[test]
+    fn safe_join_rejects_escape() {
+        let root = Path::new("/tmp/rootfs");
+        assert_eq!(
+            safe_join(root, "bin/sh").unwrap(),
+            PathBuf::from("/tmp/rootfs/bin/sh")
+        );
+        assert_eq!(
+            safe_join(root, "./etc/passwd").unwrap(),
+            PathBuf::from("/tmp/rootfs/etc/passwd")
+        );
+        assert!(safe_join(root, "../etc/passwd")
+            .unwrap_err()
+            .to_string()
+            .contains("escapes"));
+        assert!(safe_join(root, "a/../../b")
+            .unwrap_err()
+            .to_string()
+            .contains("escapes"));
+    }
+
+    #[test]
+    fn reads_content_length_body() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhelloEXTRA";
+        let (status, headers, body) = read_response(&mut Cursor::new(&raw[..])).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(header(&headers, "content-length"), Some("5"));
+        assert_eq!(body, b"hello");
+    }
+
+    #[test]
+    fn reads_content_length_across_reads() {
+        struct SplitRead {
+            parts: Vec<&'static [u8]>,
+            idx: usize,
+        }
+        impl Read for SplitRead {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.idx >= self.parts.len() {
+                    return Ok(0);
+                }
+                let part = self.parts[self.idx];
+                self.idx += 1;
+                let n = part.len().min(buf.len());
+                buf[..n].copy_from_slice(&part[..n]);
+                Ok(n)
+            }
+        }
+        let mut stream = SplitRead {
+            parts: vec![
+                b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\nhel",
+                b"lo world",
+            ],
+            idx: 0,
+        };
+        let (status, _, body) = read_response(&mut stream).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, b"hello world");
+    }
+
+    #[test]
     fn decodes_a_chunked_body() {
         let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
         let (status, _, body) = read_response(&mut &raw[..]).unwrap();
@@ -718,3 +878,4 @@ mod tests {
         assert_eq!(body, b"hello");
     }
 }
+

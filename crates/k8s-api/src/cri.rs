@@ -2117,6 +2117,273 @@ mod tests {
         assert_eq!(cfg["image"]["image"], "nginx:1.27");
         assert_eq!(cfg["command"], json!(["/bin/sh", "-c"]));
         assert_eq!(cfg["args"], json!(["sleep 1"]));
-        assert_eq!(cfg["log_path"], "container/0.log");
+        assert_eq!(cfg["log_path"], "app/0.log");
+    }
+
+    #[test]
+    fn parse_cpu_milli_and_mem_bytes() {
+        assert_eq!(parse_cpu_milli("250m"), Some(250));
+        assert_eq!(parse_cpu_milli("1"), Some(1000));
+        assert_eq!(parse_cpu_milli("0.5"), Some(500));
+        assert_eq!(parse_cpu_milli("bogus"), None);
+
+        assert_eq!(parse_mem_bytes("1Ki"), Some(1024));
+        assert_eq!(parse_mem_bytes("2Mi"), Some(2 * 1024 * 1024));
+        assert_eq!(parse_mem_bytes("1Gi"), Some(1024 * 1024 * 1024));
+        assert_eq!(parse_mem_bytes("3K"), Some(3000));
+        assert_eq!(parse_mem_bytes("4M"), Some(4_000_000));
+        assert_eq!(parse_mem_bytes("5G"), Some(5_000_000_000));
+        assert_eq!(parse_mem_bytes("128"), Some(128));
+        assert_eq!(parse_mem_bytes("xMi"), None);
+    }
+
+    #[test]
+    fn expand_env_refs_and_resolve_env_value() {
+        let envs = vec![
+            json!({"key": "FOO", "value": "bar"}),
+            json!({"key": "NUM", "value": "7"}),
+        ];
+        assert_eq!(expand_env_refs("x-$(FOO)-${NUM}-y", &envs), "x-bar-7-y");
+        assert_eq!(expand_env_refs("plain", &envs), "plain");
+
+        let pod = json!({
+            "metadata": {"name": "web", "namespace": "ns", "uid": "u1"},
+            "spec": {"nodeName": "worker"},
+            "status": {"podIP": "10.244.0.2", "hostIP": "10.0.0.1"}
+        });
+        assert_eq!(
+            resolve_env_value(&json!({"name": "A", "value": "literal"}), &pod),
+            "literal"
+        );
+        assert_eq!(
+            resolve_env_value(
+                &json!({"name": "N", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}}),
+                &pod
+            ),
+            "web"
+        );
+        assert_eq!(
+            resolve_env_value(
+                &json!({"name": "NS", "valueFrom": {"fieldRef": {"fieldPath": "metadata.namespace"}}}),
+                &pod
+            ),
+            "ns"
+        );
+        assert_eq!(
+            resolve_env_value(
+                &json!({"name": "IP", "valueFrom": {"fieldRef": {"fieldPath": "status.podIP"}}}),
+                &pod
+            ),
+            "10.244.0.2"
+        );
+        assert_eq!(
+            resolve_env_value(
+                &json!({"name": "X", "valueFrom": {"fieldRef": {"fieldPath": "metadata.labels['app']"}}}),
+                &pod
+            ),
+            ""
+        );
+        assert_eq!(resolve_env_value(&json!({"name": "empty"}), &pod), "");
+    }
+
+    #[test]
+    fn privileged_sandbox_detection_and_linux_resources() {
+        assert!(!pod_needs_privileged_sandbox(&json!({
+            "spec": {"containers": [{"name": "a"}]}
+        })));
+        assert!(pod_needs_privileged_sandbox(&json!({
+            "spec": {"containers": [{"securityContext": {"privileged": true}}]}
+        })));
+        assert!(pod_needs_privileged_sandbox(&json!({
+            "spec": {"initContainers": [{
+                "securityContext": {"capabilities": {"add": ["NET_ADMIN"]}}
+            }]}
+        })));
+        assert!(pod_needs_privileged_sandbox(&json!({
+            "spec": {"containers": [{
+                "securityContext": {"seLinuxOptions": {"type": "spc_t"}}
+            }]}
+        })));
+
+        let privileged = sandbox_config_for(
+            "default",
+            "web",
+            "uid",
+            Path::new("/tmp/x"),
+            true,
+            true,
+        );
+        assert_eq!(
+            privileged["linux"]["security_context"]["privileged"],
+            true
+        );
+        assert_eq!(privileged["hostname"], "web");
+
+        let pod = json!({
+            "metadata": {"name": "web", "namespace": "default", "uid": "u"},
+            "spec": {
+                "containers": [{
+                    "name": "app",
+                    "resources": {"limits": {"cpu": "500m", "memory": "64Mi"}},
+                    "securityContext": {
+                        "capabilities": {"add": ["NET_RAW"], "drop": ["ALL"]},
+                        "seccompProfile": {"type": "Unconfined"}
+                    },
+                    "command": ["echo", "$(FOO)"],
+                    "env": [{"name": "FOO", "value": "hi"}]
+                }]
+            }
+        });
+        let cfg = container_config("k8s-default-web", "busybox", &pod);
+        assert_eq!(cfg["linux"]["resources"]["cpu_period"], 100_000);
+        assert_eq!(cfg["linux"]["resources"]["cpu_quota"], 50_000);
+        assert_eq!(
+            cfg["linux"]["resources"]["memory_limit_in_bytes"],
+            64 * 1024 * 1024
+        );
+        assert_eq!(cfg["command"], json!(["echo", "hi"]));
+        assert_eq!(
+            cfg["linux"]["security_context"]["seccomp_profile_path"],
+            "unconfined"
+        );
+
+        let sysadmin = container_config(
+            "c",
+            "img",
+            &json!({"spec": {"containers": [{
+                "name": "a",
+                "securityContext": {"capabilities": {"add": ["SYS_ADMIN"]}}
+            }]}}),
+        );
+        assert_eq!(
+            sysadmin["linux"]["security_context"]["privileged"],
+            true
+        );
+    }
+
+    #[test]
+    fn mounts_overlap_serviceaccount_and_probe_port() {
+        let dir = std::env::temp_dir().join(format!(
+            "cri-mounts-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let parent = dir.join("parent");
+        let child = dir.join("child");
+        std::fs::create_dir_all(&parent).unwrap();
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(parent.join("cfg"), b"data").unwrap();
+
+        let mut roots = HashMap::new();
+        roots.insert("cfg".into(), parent.clone());
+        roots.insert("sock".into(), child.clone());
+        roots.insert("__serviceaccount__".into(), dir.join("sa"));
+        std::fs::create_dir_all(dir.join("sa")).unwrap();
+
+        let container = json!({
+            "volumeMounts": [
+                {"name": "cfg", "mountPath": "/etc/app", "readOnly": true},
+                {"name": "sock", "mountPath": "/etc/app/sockets"}
+            ]
+        });
+        let mounts = mounts_for_container(&container, &roots);
+        // RO parent with child mount is folded away; child remains.
+        assert!(mounts
+            .iter()
+            .any(|m| m["container_path"] == "/etc/app/sockets"));
+        assert!(!mounts
+            .iter()
+            .any(|m| m["container_path"] == "/etc/app"));
+
+        let with_sa = with_serviceaccount_mount(mounts.clone(), &roots);
+        assert_eq!(
+            with_sa[0]["container_path"],
+            "/var/run/secrets/kubernetes.io/serviceaccount"
+        );
+        let again = with_serviceaccount_mount(with_sa.clone(), &roots);
+        assert_eq!(again.len(), with_sa.len());
+
+        // RW parent with children is kept.
+        let rw = resolve_overlapping_mounts(vec![
+            json!({
+                "container_path": "/run/cilium",
+                "host_path": parent.to_string_lossy(),
+                "readonly": false
+            }),
+            json!({
+                "container_path": "/run/cilium/sock",
+                "host_path": child.to_string_lossy(),
+                "readonly": false
+            }),
+        ]);
+        assert!(rw
+            .iter()
+            .any(|m| m["container_path"] == "/run/cilium"));
+
+        let empty = prepare_pod_mounts(
+            &dir.join("pod"),
+            "default",
+            &json!({
+                "spec": {
+                    "serviceAccountName": "bob",
+                    "volumes": [
+                        {"name": "ed", "emptyDir": {}},
+                        {"name": "hp", "hostPath": {"path": dir.join("hp").to_string_lossy()}}
+                    ],
+                    "containers": [{
+                        "volumeMounts": [
+                            {"name": "ed", "mountPath": "/data"},
+                            {"name": "hp", "mountPath": "/host"}
+                        ]
+                    }]
+                }
+            }),
+        );
+        assert!(empty
+            .iter()
+            .any(|m| m["container_path"]
+                == "/var/run/secrets/kubernetes.io/serviceaccount"));
+        assert!(empty.iter().any(|m| m["container_path"] == "/data"));
+        assert!(empty.iter().any(|m| m["container_path"] == "/host"));
+        let token = std::fs::read_to_string(dir.join("pod/serviceaccount/token")).unwrap();
+        assert_eq!(token, "pertisk-sa:default:bob");
+
+        let c = json!({"ports": [{"name": "http", "containerPort": 8080}]});
+        assert_eq!(resolve_probe_port(Some(&json!(80)), &c), Some(80));
+        assert_eq!(resolve_probe_port(Some(&json!("8080")), &c), Some(8080));
+        assert_eq!(resolve_probe_port(Some(&json!("http")), &c), Some(8080));
+        assert_eq!(resolve_probe_port(Some(&json!(0)), &c), None);
+        assert_eq!(resolve_probe_port(None, &c), None);
+
+        assert!(run_probe(&json!(null), &c, "127.0.0.1"));
+        assert!(run_probe(&json!({}), &c, "127.0.0.1"));
+
+        assert_eq!(
+            resolve_runtime_container_name("ns", "pod", None),
+            "k8s-ns-pod"
+        );
+        assert_eq!(
+            resolve_runtime_container_name("ns", "pod", Some("init-0-setup")),
+            "init-0-setup"
+        );
+        assert_eq!(
+            resolve_runtime_container_name("ns", "pod", Some("app")),
+            "k8s-ns-pod"
+        );
+        assert!(reserved_container_id_from_err("short \"abc\"").is_none());
+
+        let src = dir.join("copy-src");
+        let dst = dir.join("copy-dst");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(src.join("a"), b"1").unwrap();
+        std::fs::write(src.join("sub/b"), b"2").unwrap();
+        copy_dir_contents(&src, &dst).unwrap();
+        assert_eq!(std::fs::read(dst.join("a")).unwrap(), b"1");
+        assert_eq!(std::fs::read(dst.join("sub/b")).unwrap(), b"2");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

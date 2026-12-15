@@ -718,8 +718,11 @@ impl Store {
         if !create_only && should_coalesce_writes(resource) {
             if let Some(name) = name_from_url {
                 let ns = if resource.namespaced { namespace } else { "" };
-                let key = storage_key(resource, ns, name);
-                if let Some(resp) = write_coalesce_cached_response(&key) {
+                // Scope by etcd endpoint so ephemeral stores in one process
+                // (unit tests) do not share coalesce hits.
+                let coalesce_key =
+                    format!("{}@{}", self.endpoint, storage_key(resource, ns, name));
+                if let Some(resp) = write_coalesce_cached_response(&coalesce_key) {
                     return resp;
                 }
             }
@@ -775,11 +778,12 @@ impl Store {
             String::new()
         };
         let key = storage_key(resource, &namespace, &name);
+        let coalesce_key = format!("{}@{key}", self.endpoint);
         // Skip webhooks+etcd for hot update storms (cilium.io / leases). Must run
         // before admission — cert-manager webhooks on every CiliumNode PUT were
         // a major CPU amp under multi-Hz agent writes.
         if !create_only && should_coalesce_writes(resource) {
-            if let Some(resp) = write_coalesce_cached_response(&key) {
+            if let Some(resp) = write_coalesce_cached_response(&coalesce_key) {
                 return resp;
             }
         }
@@ -864,7 +868,7 @@ impl Store {
             if without_version(stored) == persisted {
                 let resp = json_response(200, &stamp(stored.clone(), existing.mod_revision));
                 if should_coalesce_writes(resource) {
-                    write_coalesce_mark(&key, resp.1.clone(), write_coalesce_ms(resource));
+                    write_coalesce_mark(&coalesce_key, resp.1.clone(), write_coalesce_ms(resource));
                 }
                 return resp;
             }
@@ -893,7 +897,7 @@ impl Store {
         let response = project_event_for_api(object.clone(), resource.api_version);
         let out = json_response(if existing.is_some() { 200 } else { 201 }, &response);
         if should_coalesce_writes(resource) {
-            write_coalesce_mark(&key, out.1.clone(), write_coalesce_ms(resource));
+            write_coalesce_mark(&coalesce_key, out.1.clone(), write_coalesce_ms(resource));
         }
         out
     }
@@ -3695,5 +3699,324 @@ mod tests {
         drop(store);
         drop(server);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn secret_string_data_normalizes_and_service_gets_cluster_ip() {
+        let store = Store::default();
+        let body = br#"{
+            "metadata":{"name":"cov-secret-sd","namespace":"default"},
+            "stringData":{"token":"plain-token","user":"bob"}
+        }"#;
+        let (code, created) = store.handle(
+            "PUT",
+            "/api/v1/namespaces/default/secrets/cov-secret-sd",
+            body,
+        );
+        assert_eq!(code, 201);
+        let created: Value = serde_json::from_slice(&created).unwrap();
+        assert!(created.get("stringData").is_none());
+        let token = created["data"]["token"].as_str().unwrap();
+        use base64::Engine as _;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(token)
+            .unwrap();
+        assert_eq!(decoded, b"plain-token");
+
+        let (code, svc) = store.handle(
+            "PUT",
+            "/api/v1/namespaces/default/services/cov-svc-ip",
+            br#"{"metadata":{"name":"cov-svc-ip","namespace":"default"},"spec":{"ports":[{"port":80}]}}"#,
+        );
+        assert_eq!(code, 201);
+        let svc: Value = serde_json::from_slice(&svc).unwrap();
+        assert!(svc["spec"]["clusterIP"]
+            .as_str()
+            .unwrap()
+            .starts_with("10.96."));
+        assert!(svc["spec"]["clusterIPs"].as_array().unwrap().len() >= 1);
+
+        let (code, headless) = store.handle(
+            "PUT",
+            "/api/v1/namespaces/default/services/cov-svc-none",
+            br#"{"metadata":{"name":"cov-svc-none","namespace":"default"},"spec":{"clusterIP":"None","ports":[{"port":80}]}}"#,
+        );
+        assert_eq!(code, 201);
+        let headless: Value = serde_json::from_slice(&headless).unwrap();
+        assert_eq!(headless["spec"]["clusterIP"], "None");
+    }
+
+    #[test]
+    fn list_query_filters_paginate_and_patch_merges() {
+        let store = Store::default();
+        for (name, app) in [("cov-cm-a", "web"), ("cov-cm-b", "db"), ("cov-cm-c", "web")] {
+            let body = format!(
+                r#"{{"metadata":{{"name":"{name}","namespace":"default","labels":{{"app":"{app}"}}}}}}"#
+            );
+            let (code, _) = store.handle(
+                "PUT",
+                &format!("/api/v1/namespaces/default/configmaps/{name}"),
+                body.as_bytes(),
+            );
+            assert_eq!(code, 201, "{name}");
+        }
+
+        let (code, body) = store.handle(
+            "GET",
+            "/api/v1/namespaces/default/configmaps?labelSelector=app%3Dweb",
+            b"",
+        );
+        assert_eq!(code, 200);
+        let list: Value = serde_json::from_slice(&body).unwrap();
+        let names: Vec<_> = list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["metadata"]["name"].as_str())
+            .filter(|n| n.starts_with("cov-cm-"))
+            .collect();
+        assert_eq!(names.len(), 2);
+
+        let (code, body) = store.handle(
+            "GET",
+            "/api/v1/namespaces/default/configmaps?fieldSelector=metadata.name%3Dcov-cm-b",
+            b"",
+        );
+        assert_eq!(code, 200);
+        let list: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(list["items"][0]["metadata"]["name"], "cov-cm-b");
+
+        let (code, body) = store.handle(
+            "GET",
+            "/api/v1/namespaces/default/configmaps?labelSelector=app%3Dweb&limit=1",
+            b"",
+        );
+        assert_eq!(code, 200);
+        let list: Value = serde_json::from_slice(&body).unwrap();
+        let web_items: Vec<_> = list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| {
+                i["metadata"]["name"]
+                    .as_str()
+                    .unwrap_or("")
+                    .starts_with("cov-cm-")
+            })
+            .collect();
+        assert!(web_items.len() <= 1);
+        if list["metadata"].get("continue").is_some() {
+            let cont = list["metadata"]["continue"].as_str().unwrap();
+            let (code, _) = store.handle(
+                "GET",
+                &format!(
+                    "/api/v1/namespaces/default/configmaps?labelSelector=app%3Dweb&limit=1&continue={cont}"
+                ),
+                b"",
+            );
+            assert_eq!(code, 200);
+        }
+
+        let (code, patched) = store.handle(
+            "PATCH",
+            "/api/v1/namespaces/default/configmaps/cov-cm-a",
+            br#"{"metadata":{"labels":{"app":"web","tier":"front"}},"data":{"k":"v"}}"#,
+        );
+        assert_eq!(code, 200);
+        let patched: Value = serde_json::from_slice(&patched).unwrap();
+        assert_eq!(patched["metadata"]["labels"]["tier"], "front");
+        assert_eq!(patched["data"]["k"], "v");
+
+        let (code, _) = store.handle(
+            "DELETE",
+            "/api/v1/namespaces/default/configmaps/cov-cm-c",
+            b"",
+        );
+        assert_eq!(code, 200);
+        let (code, _) = store.handle(
+            "GET",
+            "/api/v1/namespaces/default/configmaps/cov-cm-c",
+            b"",
+        );
+        assert_eq!(code, 404);
+    }
+
+    #[test]
+    fn crd_registers_and_serves_custom_resources() {
+        let store = Store::default();
+        let crd = br#"{
+            "apiVersion":"apiextensions.k8s.io/v1",
+            "kind":"CustomResourceDefinition",
+            "metadata":{"name":"covwidgets.example.com"},
+            "spec":{
+                "group":"example.com",
+                "scope":"Namespaced",
+                "names":{"plural":"covwidgets","singular":"covwidget","kind":"CovWidget"},
+                "versions":[{"name":"v1","served":true,"storage":true}]
+            }
+        }"#;
+        let (code, created) = store.handle(
+            "PUT",
+            "/apis/apiextensions.k8s.io/v1/customresourcedefinitions/covwidgets.example.com",
+            crd,
+        );
+        assert_eq!(code, 201);
+        let created: Value = serde_json::from_slice(&created).unwrap();
+        assert!(created["status"]["acceptedNames"]["plural"]
+            .as_str()
+            .unwrap_or("")
+            .contains("covwidget")
+            || created["status"].is_object());
+
+        let (code, _) = store.handle("GET", "/apis/example.com/v1", b"");
+        assert_eq!(code, 200);
+
+        let (code, obj) = store.handle(
+            "PUT",
+            "/apis/example.com/v1/namespaces/default/covwidgets/cov-w1",
+            br#"{"apiVersion":"example.com/v1","kind":"CovWidget","metadata":{"name":"cov-w1","namespace":"default"},"spec":{"size":3}}"#,
+        );
+        assert_eq!(code, 201, "{}", String::from_utf8_lossy(&obj));
+        let (code, listed) = store.handle(
+            "GET",
+            "/apis/example.com/v1/namespaces/default/covwidgets",
+            b"",
+        );
+        assert_eq!(code, 200);
+        let listed: Value = serde_json::from_slice(&listed).unwrap();
+        assert_eq!(listed["items"][0]["metadata"]["name"], "cov-w1");
+    }
+
+    #[test]
+    fn object_path_project_event_and_coalesce_helpers() {
+        assert_eq!(
+            object_path(&json!({
+                "kind":"ConfigMap",
+                "apiVersion":"v1",
+                "metadata":{"name":"x","namespace":"ns"}
+            }))
+            .unwrap(),
+            "/api/v1/namespaces/ns/configmaps/x"
+        );
+        assert_eq!(
+            object_path(&json!({
+                "kind":"Node",
+                "apiVersion":"v1",
+                "metadata":{"name":"n1"}
+            }))
+            .unwrap(),
+            "/api/v1/nodes/n1"
+        );
+        assert!(object_path(&json!({"kind":"Bogus","metadata":{"name":"x"}})).is_err());
+
+        let core = json!({
+            "kind":"Event",
+            "apiVersion":"v1",
+            "metadata":{"name":"e1","namespace":"default"},
+            "involvedObject":{"kind":"Pod","name":"web"},
+            "message":"hello",
+            "reason":"Started",
+            "type":"Normal",
+            "source":{"component":"kubelet","host":"n1"},
+            "firstTimestamp":"2026-01-01T00:00:00Z",
+            "lastTimestamp":"2026-01-01T00:00:00Z",
+            "count": 2
+        });
+        let projected = project_event_for_api(core.clone(), "events.k8s.io/v1");
+        assert_eq!(projected["apiVersion"], "events.k8s.io/v1");
+        assert_eq!(projected["regarding"]["name"], "web");
+        assert_eq!(projected["note"], "hello");
+        assert_eq!(projected["reportingController"], "kubelet");
+        assert!(projected["eventTime"]
+            .as_str()
+            .unwrap()
+            .contains(".000000Z"));
+        let back = project_event_for_api(core, "v1");
+        assert_eq!(back["apiVersion"], "v1");
+
+        assert_eq!(percent_decode("a%20b+c"), "a b c");
+        assert!(matches_label_selector(
+            &json!({"metadata":{"labels":{"app":"web"}}}),
+            "app=web,!tier"
+        ));
+        assert!(!matches_label_selector(
+            &json!({"metadata":{"labels":{"app":"web"}}}),
+            "app!=web"
+        ));
+        assert!(matches_field_selector(
+            &json!({"metadata":{"name":"x"},"status":{"phase":"Running"}}),
+            "metadata.name=x,status.phase!=Pending"
+        ));
+
+        write_coalesce_mark("test-key", b"{}".to_vec(), 60_000);
+        assert!(write_coalesce_cached_response("test-key").is_some());
+        let _ = write_coalesce_gc();
+
+        let mut list = json!({
+            "items":[
+                {"metadata":{"name":"a","labels":{"app":"web"}}},
+                {"metadata":{"name":"b","labels":{"app":"db"}}},
+                {"metadata":{"name":"c","labels":{"app":"web"}}}
+            ]
+        });
+        apply_list_query(&mut list, "labelSelector=app=web&limit=1");
+        assert_eq!(list["items"].as_array().unwrap().len(), 1);
+        assert!(list["metadata"]["continue"].is_string());
+    }
+
+    #[test]
+    fn status_patch_merges_conditions_by_type() {
+        let store = Store::default();
+        let (code, _) = store.handle(
+            "PUT",
+            "/api/v1/nodes/cov-node-status",
+            br#"{"metadata":{"name":"cov-node-status"},"status":{"conditions":[{"type":"Ready","status":"True"}]}}"#,
+        );
+        assert_eq!(code, 201);
+        let (code, body) = store.handle(
+            "PATCH",
+            "/api/v1/nodes/cov-node-status/status",
+            br#"{"status":{"conditions":[{"type":"NetworkUnavailable","status":"False"}],"phase":"Running"}}"#,
+        );
+        assert_eq!(code, 200);
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        let types: Vec<_> = body["status"]["conditions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["type"].as_str())
+            .collect();
+        assert!(types.contains(&"Ready"));
+        assert!(types.contains(&"NetworkUnavailable"));
+    }
+
+    #[test]
+    fn namespace_gets_active_phase_and_pod_quantities_normalize() {
+        let store = Store::default();
+        let (code, ns) = store.handle(
+            "PUT",
+            "/api/v1/namespaces/cov-ns-phase",
+            br#"{"metadata":{"name":"cov-ns-phase"}}"#,
+        );
+        assert_eq!(code, 201);
+        let ns: Value = serde_json::from_slice(&ns).unwrap();
+        assert_eq!(ns["status"]["phase"], "Active");
+        assert!(ns["metadata"]["creationTimestamp"].as_str().is_some());
+
+        let (code, pod) = store.handle(
+            "PUT",
+            "/api/v1/namespaces/default/pods/cov-pod-qty",
+            br#"{
+                "metadata":{"name":"cov-pod-qty","namespace":"default"},
+                "spec":{"containers":[{"name":"c","resources":{"requests":{"cpu":1,"memory":64},"limits":{"cpu":2.5}}}]}
+            }"#,
+        );
+        assert_eq!(code, 201);
+        let pod: Value = serde_json::from_slice(&pod).unwrap();
+        assert_eq!(pod["spec"]["containers"][0]["resources"]["requests"]["cpu"], "1");
+        assert_eq!(
+            pod["spec"]["containers"][0]["resources"]["limits"]["cpu"],
+            "2.5"
+        );
     }
 }

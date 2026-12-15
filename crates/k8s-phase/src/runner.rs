@@ -248,9 +248,8 @@ impl Runner {
         self.phase_runners.clear();
         let phases = self.phases.clone();
         for phase in phases {
-            if phase.run_all_siblings {
-                continue;
-            }
+            // Keep run_all_siblings markers so expand_selector can resolve them;
+            // help/run already skip or reject them as appropriate.
             self.add_phase_runner(None, phase);
         }
     }
@@ -463,8 +462,103 @@ mod tests {
         let mut runner = Runner::new();
         runner.append_phase(parent);
         assert_eq!(runner.expand_selector("certs/all").unwrap(), "certs");
+        assert_eq!(runner.expand_selector("certs/ca").unwrap(), "certs/ca");
+        assert!(runner.expand_selector("missing").is_err());
         let help = runner.help("init");
         assert!(!help.contains("/all"));
         assert!(help.contains("/ca"));
+    }
+
+    #[test]
+    fn default_initializer_and_run_data_paths() {
+        let runner = Runner::default();
+        assert!(runner.phases.is_empty());
+
+        let mut runner = Runner::new();
+        runner.set_run_data(RunData::new("seed".to_string()));
+        assert_eq!(
+            runner.init_data(&[]).unwrap().downcast_ref::<String>().map(String::as_str),
+            Some("seed")
+        );
+
+        let mut runner = Runner::new();
+        runner.set_data_initializer(|args| {
+            assert_eq!(args, &[String::from("a")]);
+            Ok(RunData::new(42u8))
+        });
+        assert_eq!(
+            runner
+                .init_data(&[String::from("a")])
+                .unwrap()
+                .downcast_ref::<u8>()
+                .copied(),
+            Some(42)
+        );
+        // Cached after first init.
+        assert_eq!(
+            runner.init_data(&[]).unwrap().downcast_ref::<u8>().copied(),
+            Some(42)
+        );
+
+        let mut runner = Runner::new();
+        match runner.init_data(&[]) {
+            Err(err) => assert!(err.to_string().contains("not initialized")),
+            Ok(_) => panic!("expected uninitialized error"),
+        }
+
+        let mut runner = Runner::new();
+        runner.set_data_initializer(|_| Err(PhaseError::new("init failed")));
+        assert!(runner.init_data(&[]).is_err());
+
+        let mut runner = Runner::new();
+        runner.set_data_initializer(|_| Ok(RunData::new(())));
+        runner.append_phase(phase("only", vec![]));
+        runner.run(&[]).unwrap();
+
+        let mut runner = Runner::new();
+        runner.set_run_data(RunData::new(()));
+        runner.append_phase(phase("only", vec![]));
+        runner.run(&[]).unwrap();
+    }
+
+    #[test]
+    fn run_all_siblings_cannot_carry_run_hooks() {
+        let mut marker = phase("all", vec![]);
+        marker.run_all_siblings = true;
+        marker.run = Some(std::sync::Arc::new(|_: &RunData| Ok(())));
+        // Top-level run_all_siblings is skipped during prepare; nest under parent
+        // then force-select via filter after re-adding as a real runnable child.
+        let mut child = phase("all", vec![]);
+        child.run_all_siblings = true;
+        child.run = Some(std::sync::Arc::new(|_: &RunData| Ok(())));
+        let parent = phase("certs", vec![child]);
+        let mut runner = Runner::new();
+        runner.append_phase(parent);
+        // prepare skips run_all_siblings roots only; nested markers remain.
+        runner.options.filter_phases = vec!["certs/all".into()];
+        let err = runner.run(&[]).unwrap_err().to_string();
+        assert!(err.contains("RunAllSiblings"), "{err}");
+    }
+
+    #[test]
+    fn multiple_missing_dependencies_accumulate() {
+        let mut second = phase("second", vec![]);
+        second.dependencies = vec!["first".into(), "zero".into()];
+        second.run = Some(std::sync::Arc::new(|_: &RunData| Ok(())));
+        let mut runner = Runner::new();
+        runner.append_phase(second);
+        let err = runner.run(&[]).unwrap_err().to_string();
+        assert!(err.contains("first"), "{err}");
+        assert!(err.contains("zero"), "{err}");
+    }
+
+    #[test]
+    fn expand_rejects_orphan_run_all_siblings() {
+        let mut marker = phase("all", vec![]);
+        marker.run_all_siblings = true;
+        let mut runner = Runner::new();
+        runner.append_phase(marker);
+        let err = runner.expand_selector("all").unwrap_err().to_string();
+        assert!(err.contains("invalid phase name"), "{err}");
     }
 }

@@ -72,3 +72,36 @@ impl fmt::Display for ApiError {
 }
 
 impl std::error::Error for ApiError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn message_wraps_display() {
+        let err = ApiError::message("boom");
+        assert!(matches!(&err, ApiError::Message(text) if text == "boom"));
+        assert_eq!(err.to_string(), "boom");
+    }
+
+    #[test]
+    fn display_covers_each_variant() {
+        assert_eq!(ApiError::Message("m".into()).to_string(), "m");
+        assert_eq!(ApiError::Unreachable("u".into()).to_string(), "u");
+        assert_eq!(
+            ApiError::Status {
+                code: 503,
+                body: "busy".into()
+            }
+            .to_string(),
+            "HTTP 503: busy"
+        );
+    }
+
+    #[test]
+    fn error_trait_is_implemented() {
+        let err: Box<dyn std::error::Error> = Box::new(ApiError::message("x"));
+        assert_eq!(err.to_string(), "x");
+        assert!(err.source().is_none());
+    }
+}

@@ -156,9 +156,14 @@ fn decode_pem(value: Option<&str>) -> Result<String, ApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine;
+
+    fn b64(text: &str) -> String {
+        base64::engine::general_purpose::STANDARD.encode(text.as_bytes())
+    }
 
     fn sample_kubeconfig() -> String {
-        let pem = base64::engine::general_purpose::STANDARD.encode("-----BEGIN CERT-----\nx\n-----END CERT-----\n");
+        let pem = b64("-----BEGIN CERT-----\nx\n-----END CERT-----\n");
         format!(
             r#"
 apiVersion: v1
@@ -195,6 +200,27 @@ users:
         )
     }
 
+    fn simple_kubeconfig(server: &str, user: &str) -> String {
+        format!(
+            r#"
+apiVersion: v1
+clusters:
+- cluster:
+    certificate-authority-data: {ca}
+    server: {server}
+  name: local
+users:
+- name: "{user}"
+  user:
+    client-certificate-data: {cert}
+    client-key-data: {key}
+"#,
+            ca = b64("CA PEM"),
+            cert = b64("CERT PEM"),
+            key = b64("KEY PEM"),
+        )
+    }
+
     #[test]
     fn parse_uses_current_context() {
         let cfg = Kubeconfig::parse(&sample_kubeconfig()).unwrap();
@@ -213,5 +239,74 @@ users:
     fn parse_rejects_unknown_context() {
         let err = Kubeconfig::parse_with_context(&sample_kubeconfig(), Some("missing")).unwrap_err();
         assert!(err.to_string().contains("does not exist"));
+    }
+
+    #[test]
+    fn parse_reads_server_and_pems() {
+        let cfg = Kubeconfig::parse(&simple_kubeconfig("https://127.0.0.1:6443", "kubernetes-admin"))
+            .unwrap();
+        assert_eq!(cfg.server, "https://127.0.0.1:6443");
+        assert_eq!(cfg.ca_pem, "CA PEM");
+        assert_eq!(cfg.cert_pem, "CERT PEM");
+        assert_eq!(cfg.key_pem, "KEY PEM");
+        assert_eq!(cfg.user, "kubernetes-admin");
+    }
+
+    #[test]
+    fn server_name_rewrites_loopback_ip() {
+        let cfg = Kubeconfig::parse(&simple_kubeconfig("https://127.0.0.1:6443", "admin")).unwrap();
+        assert_eq!(cfg.server_name(), "localhost");
+        let cfg = Kubeconfig::parse(&simple_kubeconfig("https://api.example:6443", "admin")).unwrap();
+        assert_eq!(cfg.server_name(), "api.example");
+        let cfg = Kubeconfig::parse(&simple_kubeconfig("https://[::1]:6443", "admin")).unwrap();
+        assert_eq!(cfg.server_name(), "localhost");
+    }
+
+    #[test]
+    fn node_name_from_system_node_user() {
+        let cfg = Kubeconfig::parse(&simple_kubeconfig(
+            "https://127.0.0.1:6443",
+            "system:node:worker",
+        ))
+        .unwrap();
+        assert_eq!(cfg.node_name().as_deref(), Some("worker"));
+        let cfg = Kubeconfig::parse(&simple_kubeconfig("https://127.0.0.1:6443", "kubernetes-admin"))
+            .unwrap();
+        assert!(cfg.node_name().is_none());
+        let cfg = Kubeconfig::parse(&simple_kubeconfig("https://127.0.0.1:6443", "system:node:"))
+            .unwrap();
+        assert!(cfg.node_name().is_none());
+    }
+
+    #[test]
+    fn decode_pem_errors() {
+        assert!(decode_pem(None).unwrap_err().to_string().contains("missing"));
+        assert!(decode_pem(Some("!!!")).is_err());
+        let bad = base64::engine::general_purpose::STANDARD.encode([0xff, 0xfe]);
+        assert!(decode_pem(Some(&bad)).is_err());
+        assert_eq!(decode_pem(Some(&b64("ok"))).unwrap(), "ok");
+    }
+
+    #[test]
+    fn parse_rejects_missing_server() {
+        let text = format!(
+            r#"
+clusters:
+- cluster:
+    certificate-authority-data: {ca}
+users:
+- name: admin
+  user:
+    client-certificate-data: {cert}
+    client-key-data: {key}
+"#,
+            ca = b64("CA"),
+            cert = b64("CERT"),
+            key = b64("KEY"),
+        );
+        assert!(Kubeconfig::parse(&text)
+            .unwrap_err()
+            .to_string()
+            .contains("missing"));
     }
 }

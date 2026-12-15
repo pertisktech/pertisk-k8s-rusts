@@ -468,3 +468,38 @@ fn is_streaming_upgrade(path: &str, query: &str) -> bool {
         || lower.ends_with("/portforward")
         || query.contains("stream=")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watch_requested_parses_query() {
+        assert!(watch_requested("watch=1"));
+        assert!(watch_requested("watch=true&resourceVersion=1"));
+        assert!(watch_requested("watch="));
+        assert!(!watch_requested(""));
+        assert!(!watch_requested("watch=false"));
+    }
+
+    #[test]
+    fn streaming_upgrade_paths() {
+        assert!(is_streaming_upgrade(
+            "/api/v1/namespaces/default/pods/web/exec",
+            ""
+        ));
+        assert!(is_streaming_upgrade(
+            "/api/v1/namespaces/default/pods/web/ATTACH",
+            ""
+        ));
+        assert!(is_streaming_upgrade(
+            "/api/v1/namespaces/default/pods/web/portforward",
+            ""
+        ));
+        assert!(is_streaming_upgrade("/anything", "stream=1"));
+        assert!(!is_streaming_upgrade(
+            "/api/v1/namespaces/default/pods/web",
+            "watch=1"
+        ));
+    }
+}

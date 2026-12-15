@@ -1300,10 +1300,8 @@ fn user_from_der(der: &[u8]) -> Option<User> {
     Some(User { username, groups })
 }
 
-fn service_account_user(service: &Service, token: &str) -> Option<User> {
-    // Prefer synthetic pertisk projected tokens. Do this before scanning Secrets so a
-    // single malformed kubernetes.io/service-account-token Secret cannot `?`-abort the
-    // whole lookup (that returned 401 invalid bearer token for every pod SA).
+/// Synthetic projected SA tokens (`pertisk-sa:ns:name` / `pertisk-sa-ns`).
+fn parse_pertisk_sa_token(token: &str) -> Option<User> {
     if let Some(rest) = token.strip_prefix("pertisk-sa:") {
         if let Some((namespace, name)) = rest.split_once(':') {
             if !namespace.is_empty() && !name.is_empty() {
@@ -1329,6 +1327,16 @@ fn service_account_user(service: &Service, token: &str) -> Option<User> {
                 ],
             });
         }
+    }
+    None
+}
+
+fn service_account_user(service: &Service, token: &str) -> Option<User> {
+    // Prefer synthetic pertisk projected tokens. Do this before scanning Secrets so a
+    // single malformed kubernetes.io/service-account-token Secret cannot `?`-abort the
+    // whole lookup (that returned 401 invalid bearer token for every pod SA).
+    if let Some(user) = parse_pertisk_sa_token(token) {
+        return Some(user);
     }
     let (status, body) = service.store.handle("GET", "/api/v1/secrets", b"");
     if status != 200 {
@@ -2214,4 +2222,462 @@ fn issue_kubelet_serving(ca_pem: &str, ca_key_pem: &str) -> Result<(String, Stri
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     let cert = params.signed_by(&key, &ca, &ca_key).map_err(ApiError::message)?;
     Ok((cert.pem(), key.serialize_pem()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine;
+    use std::time::Duration;
+
+    #[test]
+    fn watch_query_helpers() {
+        assert!(watch_requested("watch=1"));
+        assert!(watch_requested("watch=true"));
+        assert!(watch_requested("watch=True"));
+        assert!(watch_requested("watch=TRUE"));
+        assert!(watch_requested("watch="));
+        assert!(watch_requested("resourceVersion=5&watch=1"));
+        assert!(!watch_requested(""));
+        assert!(!watch_requested("watch=0"));
+        assert!(!watch_requested("watch=false"));
+
+        assert!(watch_replay_current_objects(""));
+        assert!(watch_replay_current_objects("resourceVersion=0"));
+        assert!(watch_replay_current_objects("resourceVersion="));
+        assert!(!watch_replay_current_objects("resourceVersion=5"));
+        assert!(watch_replay_current_objects(
+            "resourceVersion=5&sendInitialEvents=true"
+        ));
+        assert!(watch_replay_current_objects(
+            "resourceVersion=5&sendInitialEvents=1"
+        ));
+        assert!(!watch_replay_current_objects(
+            "resourceVersion=5&sendInitialEvents=false"
+        ));
+
+        assert_eq!(watch_timeout(""), Duration::from_secs(600));
+        assert_eq!(watch_timeout("timeoutSeconds=30"), Duration::from_secs(30));
+        assert_eq!(watch_timeout("timeoutSeconds=0"), Duration::from_secs(1));
+        assert_eq!(
+            watch_timeout("foo=1&timeoutSeconds=bogus"),
+            Duration::from_secs(600)
+        );
+    }
+
+    #[test]
+    fn partial_object_metadata_helpers() {
+        assert!(wants_partial_object_metadata(Some(
+            "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1"
+        )));
+        assert!(wants_partial_object_metadata(Some(
+            "application/json;as=PartialObjectMetadataList"
+        )));
+        assert!(!wants_partial_object_metadata(Some("application/json")));
+        assert!(!wants_partial_object_metadata(None));
+
+        let object = serde_json::json!({
+            "kind": "Pod",
+            "apiVersion": "v1",
+            "metadata": {"name": "web", "namespace": "default"},
+            "spec": {"containers": []}
+        });
+        let partial = to_partial_object_metadata(&object);
+        assert_eq!(partial["kind"], "PartialObjectMetadata");
+        assert_eq!(partial["apiVersion"], "meta.k8s.io/v1");
+        assert_eq!(partial["metadata"]["name"], "web");
+        assert!(partial.get("spec").is_none());
+
+        let list = list_as_partial_object_metadata(serde_json::json!({
+            "kind": "PodList",
+            "apiVersion": "v1",
+            "items": [object]
+        }));
+        assert_eq!(list["kind"], "PartialObjectMetadataList");
+        assert_eq!(list["apiVersion"], "meta.k8s.io/v1");
+        assert_eq!(list["items"][0]["kind"], "PartialObjectMetadata");
+        assert!(list["items"][0].get("spec").is_none());
+    }
+
+    #[test]
+    fn watch_bookmark_and_line() {
+        let bookmark = watch_bookmark_object(None, 42, false, "Pod", "v1", true);
+        assert_eq!(bookmark["kind"], "Pod");
+        assert_eq!(bookmark["metadata"]["resourceVersion"], "42");
+        assert_eq!(
+            bookmark["metadata"]["annotations"]["k8s.io/initial-events-end"],
+            "true"
+        );
+
+        let keepalive = watch_bookmark_object(None, 7, false, "Pod", "v1", false);
+        assert!(keepalive["metadata"].get("annotations").is_none());
+
+        let partial = watch_bookmark_object(None, 3, true, "Pod", "v1", false);
+        assert_eq!(partial["kind"], "PartialObjectMetadata");
+        assert_eq!(partial["apiVersion"], "meta.k8s.io/v1");
+
+        let secret = watch_bookmark_object(None, 1, false, "Secret", "v1", false);
+        assert_eq!(secret["type"], "");
+
+        let line = watch_line("ADDED", &serde_json::json!({"kind": "Pod"}));
+        assert!(line.ends_with(b"\n"));
+        let parsed: serde_json::Value = serde_json::from_slice(&line[..line.len() - 1]).unwrap();
+        assert_eq!(parsed["type"], "ADDED");
+        assert_eq!(parsed["object"]["kind"], "Pod");
+    }
+
+    #[test]
+    fn auth_and_status_helpers() {
+        assert!(public_request(
+            "GET",
+            "/api/v1/namespaces/kube-public/configmaps/cluster-info"
+        ));
+        assert!(public_request("POST", "/api/v1/bootstrap/kubelet"));
+        assert!(public_request("GET", "/api/v1/bootstrap/certs"));
+        assert!(!public_request("GET", "/api/v1/pods"));
+        assert!(!public_request("POST", "/api/v1/namespaces/kube-public/configmaps/cluster-info"));
+
+        assert_eq!(bearer(Some("Bearer tok")), Some("tok"));
+        assert_eq!(bearer(Some("bearer tok")), Some("tok"));
+        assert_eq!(bearer(Some("  Bearer  tok  ")), Some("tok"));
+        assert_eq!(bearer(Some("Basic x")), None);
+        assert_eq!(bearer(Some("Bearer ")), None);
+        assert_eq!(bearer(None), None);
+
+        let encoded = base64::engine::general_purpose::STANDARD.encode(b"abc");
+        let secret = serde_json::json!({"data": {"token-id": encoded}});
+        assert!(token_field_eq(&secret, "token-id", "abc"));
+        assert!(!token_field_eq(&secret, "token-id", "nope"));
+        assert!(!token_field_eq(&secret, "missing", "abc"));
+        assert!(!token_field_eq(
+            &serde_json::json!({"data": {"token-id": "!!!"}}),
+            "token-id",
+            "abc"
+        ));
+
+        let (code, body) = status_bytes(404, "missing");
+        assert_eq!(code, 404);
+        let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status["kind"], "Status");
+        assert_eq!(status["code"], 404);
+        assert_eq!(status["message"], "missing");
+
+        let review = self_subject_review(&User {
+            username: "system:serviceaccount:default:bob".into(),
+            groups: vec!["system:authenticated".into()],
+        });
+        let body: serde_json::Value = serde_json::from_slice(&review).unwrap();
+        assert_eq!(body["kind"], "SelfSubjectReview");
+        assert_eq!(
+            body["status"]["userInfo"]["username"],
+            "system:serviceaccount:default:bob"
+        );
+        assert_eq!(
+            body["status"]["userInfo"]["groups"],
+            serde_json::json!(["system:authenticated"])
+        );
+    }
+
+    #[test]
+    fn pertisk_sa_token_forms() {
+        let user = parse_pertisk_sa_token("pertisk-sa:kube-system:cilium").unwrap();
+        assert_eq!(user.username, "system:serviceaccount:kube-system:cilium");
+        assert!(user
+            .groups
+            .contains(&"system:serviceaccounts:kube-system".into()));
+
+        let user = parse_pertisk_sa_token("pertisk-sa-default").unwrap();
+        assert_eq!(user.username, "system:serviceaccount:default:default");
+
+        assert!(parse_pertisk_sa_token("pertisk-sa:").is_none());
+        assert!(parse_pertisk_sa_token("pertisk-sa::name").is_none());
+        assert!(parse_pertisk_sa_token("pertisk-sa:ns:").is_none());
+        assert!(parse_pertisk_sa_token("pertisk-sa-").is_none());
+        assert!(parse_pertisk_sa_token("plain-token").is_none());
+    }
+
+    #[test]
+    fn kubelet_addr_prefers_ipv4_internal_ip() {
+        let node = serde_json::json!({
+            "status": {
+                "daemonEndpoints": {"kubeletEndpoint": {"Port": 10250}},
+                "addresses": [
+                    {"type": "Hostname", "address": "worker"},
+                    {"type": "InternalIP", "address": "fd00::1"},
+                    {"type": "InternalIP", "address": "10.0.0.5"},
+                    {"type": "ExternalIP", "address": "1.2.3.4"}
+                ]
+            }
+        });
+        assert_eq!(
+            kubelet_addr(&node).unwrap(),
+            "10.0.0.5:10250".parse().unwrap()
+        );
+
+        // Bare IPv6 in `{ip}:{port}` is not a valid SocketAddr string, so this
+        // path returns None until bracketed formatting is added.
+        let v6_only = serde_json::json!({
+            "status": {
+                "daemonEndpoints": {"kubeletEndpoint": {"Port": 10250}},
+                "addresses": [{"type": "InternalIP", "address": "fd00::2"}]
+            }
+        });
+        assert!(kubelet_addr(&v6_only).is_none());
+
+        let fallback = serde_json::json!({
+            "status": {
+                "daemonEndpoints": {"kubeletEndpoint": {"Port": 10250}},
+                "addresses": [{"type": "Hostname", "address": "worker"}]
+            }
+        });
+        assert_eq!(
+            kubelet_addr(&fallback).unwrap(),
+            "127.0.0.1:10250".parse().unwrap()
+        );
+
+        let no_port = serde_json::json!({"status": {"addresses": []}});
+        assert!(kubelet_addr(&no_port).is_none());
+    }
+
+    fn write_test_pki(root: &std::path::Path) {
+        use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose};
+        let pki = root.join("pki");
+        std::fs::create_dir_all(&pki).unwrap();
+
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::default();
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, "test-ca");
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::CrlSign,
+            KeyUsagePurpose::DigitalSignature,
+        ];
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        std::fs::write(pki.join("ca.crt"), ca.pem()).unwrap();
+        std::fs::write(pki.join("ca.key"), ca_key.serialize_pem()).unwrap();
+
+        for (name, cn) in [
+            ("apiserver", "kube-apiserver"),
+            ("apiserver-kubelet-client", "kube-apiserver-kubelet-client"),
+        ] {
+            let key = KeyPair::generate().unwrap();
+            let mut params = CertificateParams::default();
+            params.distinguished_name.push(DnType::CommonName, cn);
+            let cert = params.signed_by(&key, &ca, &ca_key).unwrap();
+            std::fs::write(pki.join(format!("{name}.crt")), cert.pem()).unwrap();
+            std::fs::write(pki.join(format!("{name}.key")), key.serialize_pem()).unwrap();
+        }
+    }
+
+    #[test]
+    fn config_from_root_and_kubelet_server_config_read_pki() {
+        let root = std::env::temp_dir().join(format!(
+            "k8s-api-server-pki-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        write_test_pki(&root);
+        let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
+
+        let apiserver = config_from_root(&root, bind).unwrap();
+        assert_eq!(apiserver.bind, bind);
+        assert!(apiserver.cert_pem.contains("BEGIN CERTIFICATE"));
+        assert!(apiserver.key_pem.contains("BEGIN"));
+        assert!(apiserver.ca_key_pem.unwrap().contains("BEGIN"));
+        assert!(matches!(apiserver.role, ExecRole::Proxy { .. }));
+        assert_eq!(apiserver.etcd_dir, Some(root.join("etcd-data")));
+
+        let kubelet = kubelet_server_config(&root, bind).unwrap();
+        assert!(kubelet.cert_pem.contains("BEGIN CERTIFICATE"));
+        assert!(kubelet.key_pem.contains("BEGIN"));
+        assert!(matches!(kubelet.role, ExecRole::Terminate));
+        assert_eq!(kubelet.pod_dir, Some(root.join("pods")));
+        assert!(kubelet.ca_key_pem.is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn test_service(pod_dir: Option<std::path::PathBuf>) -> Service {
+        let (_tx, rx) = watch::channel(false);
+        Service {
+            store: Store::default(),
+            role: ExecRole::Terminate,
+            logs: Mutex::new(HashMap::new()),
+            exec_sessions: Mutex::new(HashMap::new()),
+            next_exec: AtomicU64::new(1),
+            pod_dir,
+            ca_pem: String::new(),
+            ca_key_pem: None,
+            shutdown: rx,
+        }
+    }
+
+    #[test]
+    fn issue_certs_and_bootstrap_validation() {
+        use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose};
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::default();
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, "test-ca");
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::CrlSign,
+            KeyUsagePurpose::DigitalSignature,
+        ];
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let ca_pem = ca.pem();
+        let ca_key_pem = ca_key.serialize_pem();
+
+        let (cert, key) = issue_kubelet_client(&ca_pem, &ca_key_pem, "worker-1").unwrap();
+        assert!(cert.contains("BEGIN CERTIFICATE"));
+        assert!(key.contains("BEGIN"));
+        let (serving_cert, serving_key) = issue_kubelet_serving(&ca_pem, &ca_key_pem).unwrap();
+        assert!(serving_cert.contains("BEGIN CERTIFICATE"));
+        assert!(serving_key.contains("BEGIN"));
+
+        let mut service = test_service(None);
+        service.ca_pem = ca_pem.clone();
+        service.ca_key_pem = Some(ca_key_pem.clone());
+        assert!(authorize_bootstrap(&service, None).is_err());
+        assert!(authorize_bootstrap(&service, Some("Bearer notoken")).is_err());
+        assert!(authorize_bootstrap(&service, Some("Bearer id.")).is_err());
+        assert!(authorize_bootstrap(&service, Some("Bearer .secret")).is_err());
+        assert!(authorize_bootstrap(&service, Some("Bearer x.y")).is_err());
+
+        let b64 = |s: &str| {
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, s.as_bytes())
+        };
+        let secret = format!(
+            r#"{{"metadata":{{"name":"bootstrap-token-abcdef","namespace":"kube-system"}},"type":"bootstrap.kubernetes.io/token","data":{{"token-id":"{}","token-secret":"{}","usage-bootstrap-authentication":"{}","usage-bootstrap-signing":"{}"}}}}"#,
+            b64("abcdef"),
+            b64("0123456789abcdef"),
+            b64("true"),
+            b64("true"),
+        );
+        let (code, _) = service.store.handle(
+            "PUT",
+            "/api/v1/namespaces/kube-system/secrets/bootstrap-token-abcdef",
+            secret.as_bytes(),
+        );
+        assert_eq!(code, 201);
+        assert!(authorize_bootstrap(
+            &service,
+            Some("Bearer abcdef.0123456789abcdef")
+        )
+        .is_ok());
+
+        let (code, body) =
+            bootstrap_kubelet(&service, Some("Bearer abcdef.0123456789abcdef"), b"{");
+        assert_eq!(code, 400);
+        assert!(String::from_utf8_lossy(&body).contains("invalid JSON"));
+        let (code, body) = bootstrap_kubelet(
+            &service,
+            Some("Bearer abcdef.0123456789abcdef"),
+            br#"{"nodeName":""}"#,
+        );
+        assert_eq!(code, 400);
+        assert!(String::from_utf8_lossy(&body).contains("nodeName"));
+
+        let (code, body) = bootstrap_kubelet(
+            &service,
+            Some("Bearer abcdef.0123456789abcdef"),
+            br#"{"nodeName":"worker-cov"}"#,
+        );
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let issued: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(issued["cert"].as_str().unwrap().contains("BEGIN CERTIFICATE"));
+        assert!(issued["servingCert"]
+            .as_str()
+            .unwrap()
+            .contains("BEGIN CERTIFICATE"));
+
+        let (code, _) = bootstrap_certs(&service, None);
+        assert_eq!(code, 401);
+        let (code, body) =
+            bootstrap_certs(&service, Some("Bearer abcdef.0123456789abcdef"));
+        assert_eq!(code, 404);
+        assert!(String::from_utf8_lossy(&body).contains("certificates"));
+    }
+
+    #[test]
+    fn remember_output_pod_logs_and_request_labels() {
+        let root = std::env::temp_dir().join(format!(
+            "k8s-api-podlogs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let log_path = root.join("default").join("cov-web").join("log");
+        std::fs::create_dir_all(log_path.parent().unwrap()).unwrap();
+        std::fs::write(&log_path, b"from-file\n").unwrap();
+
+        let service = test_service(Some(root.clone()));
+        remember_output(
+            &service,
+            "default",
+            "cov-web",
+            &exec::ExecOutput {
+                stdout: b"out".to_vec(),
+                stderr: b"err".to_vec(),
+                message: String::new(),
+                code: 0,
+                resize: String::new(),
+            },
+        );
+        let logs = pod_log_bytes(&service, "default", "cov-web");
+        assert!(logs.windows(9).any(|w| w == b"from-file"));
+        assert!(logs.windows(3).any(|w| w == b"out"));
+        assert!(logs.windows(3).any(|w| w == b"err"));
+
+        assert_eq!(
+            request_user_label(Some(&User {
+                username: "cert-user".into(),
+                groups: vec![],
+            }), None, &service),
+            "cert-user"
+        );
+        assert_eq!(
+            request_user_label(None, Some("Bearer pertisk-sa:ns:sa"), &service),
+            "system:serviceaccount:ns:sa"
+        );
+        assert_eq!(
+            request_user_label(None, Some("Bearer bad-token"), &service),
+            "invalid-token"
+        );
+        assert_eq!(request_user_label(None, None, &service), "anonymous");
+
+        // Secret-backed SA token lookup.
+        let token = "cov-sa-token-bytes";
+        let encoded = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            token.as_bytes(),
+        );
+        let secret = format!(
+            r#"{{"metadata":{{"name":"cov-sa-secret","namespace":"default","annotations":{{"kubernetes.io/service-account.name":"cov-bob"}}}},"type":"kubernetes.io/service-account-token","data":{{"token":"{encoded}"}}}}"#
+        );
+        let (code, _) = service.store.handle(
+            "PUT",
+            "/api/v1/namespaces/default/secrets/cov-sa-secret",
+            secret.as_bytes(),
+        );
+        assert_eq!(code, 201);
+        let user = service_account_user(&service, token).unwrap();
+        assert_eq!(user.username, "system:serviceaccount:default:cov-bob");
+
+        let saw_true = (0..250).any(|_| should_log_access("GET"));
+        assert!(saw_true);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

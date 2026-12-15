@@ -311,6 +311,10 @@ fn etcd_names(options: &RunOptions) -> Result<Vec<SanType>, PhaseError> {
 }
 
 fn san_dns(name: &str) -> Result<SanType, PhaseError> {
+    // rcgen accepts many odd labels; reject blanks and whitespace before conversion.
+    if name.is_empty() || name.chars().any(char::is_whitespace) {
+        return Err(PhaseError::new(format!("dns name {name}: invalid")));
+    }
     Ok(SanType::DnsName(name.try_into().map_err(|err| {
         PhaseError::new(format!("dns name {name}: {err}"))
     })?))
@@ -347,4 +351,82 @@ fn hex(bytes: &[u8]) -> String {
 
 fn pki_err(err: impl std::fmt::Display) -> PhaseError {
     PhaseError::new(err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::RunOptions;
+
+    fn scratch(label: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "k8s-kubeadm-pki-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        root
+    }
+
+    #[test]
+    fn apiserver_accepts_hostname_advertise_address() {
+        let root = scratch("host");
+        let options = RunOptions {
+            root: root.clone(),
+            advertise_address: "control-plane.example".into(),
+            ..RunOptions::default()
+        };
+        kubernetes_ca(&options).unwrap();
+        apiserver(&options).unwrap();
+        assert!(options.pki("apiserver.crt").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn certificate_hash_rejects_bad_pem() {
+        let err = certificate_hash("not a certificate").unwrap_err();
+        assert!(
+            err.to_string().contains("decode") || err.to_string().contains("parse"),
+            "{err}"
+        );
+        let err = certificate_hash("-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n")
+            .unwrap_err();
+        assert!(err.to_string().contains("decode"), "{err}");
+        // Valid base64 that is not an X.509 certificate.
+        let err = certificate_hash(
+            "-----BEGIN CERTIFICATE-----\nAQIDBAUGBwg=\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("parse"), "{err}");
+    }
+
+    #[test]
+    fn san_helpers_reject_invalid_values() {
+        let err = san_dns("").unwrap_err();
+        assert!(err.to_string().contains("dns name"), "{err}");
+        let err = san_dns("bad name").unwrap_err();
+        assert!(err.to_string().contains("dns name"), "{err}");
+        // Non-IA5 characters pass the whitespace check but fail DnsName conversion.
+        let err = san_dns("caf\u{e9}").unwrap_err();
+        assert!(err.to_string().contains("dns name"), "{err}");
+        let err = san_ip("not-an-ip").unwrap_err();
+        assert!(err.to_string().contains("ip"), "{err}");
+    }
+
+    #[test]
+    fn signing_fails_with_corrupt_issuer_material() {
+        let root = scratch("bad-ca");
+        let options = RunOptions {
+            root: root.clone(),
+            ..RunOptions::default()
+        };
+        write_text(&options.pki("ca.crt"), "not-a-cert\n", false).unwrap();
+        write_text(&options.pki("ca.key"), "not-a-key\n", true).unwrap();
+        let err = apiserver_kubelet_client(&options).unwrap_err();
+        assert!(!err.to_string().is_empty(), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

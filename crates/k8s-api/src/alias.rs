@@ -178,4 +178,43 @@ mod tests {
         .unwrap();
         assert_eq!(read_state(&root.join(STATE_FILE)), ips(&["10.96.0.10"]));
     }
+
+    #[test]
+    fn read_write_state_round_trip() {
+        let root = temp_root("state");
+        let path = root.join(STATE_FILE);
+        let wanted = ips(&["10.96.0.1", "10.96.0.2"]);
+        write_state(&path, &wanted).unwrap();
+        assert_eq!(read_state(&path), wanted);
+        assert!(read_state(&root.join("missing")).is_empty());
+    }
+
+    #[test]
+    fn add_remove_command_argv_shape() {
+        let ip: Ipv4Addr = "10.96.0.10".parse().unwrap();
+        let add = add_command(ip);
+        let remove = remove_command(ip);
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                add.iter().map(String::as_str).collect::<Vec<_>>(),
+                ["ifconfig", "lo0", "alias", "10.96.0.10", "255.255.255.255"]
+            );
+            assert_eq!(
+                remove.iter().map(String::as_str).collect::<Vec<_>>(),
+                ["ifconfig", "lo0", "-alias", "10.96.0.10"]
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(
+                add.iter().map(String::as_str).collect::<Vec<_>>(),
+                ["ip", "addr", "add", "10.96.0.10/32", "dev", "lo"]
+            );
+            assert_eq!(
+                remove.iter().map(String::as_str).collect::<Vec<_>>(),
+                ["ip", "addr", "del", "10.96.0.10/32", "dev", "lo"]
+            );
+        }
+    }
 }

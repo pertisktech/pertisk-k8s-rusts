@@ -855,4 +855,193 @@ mod tests {
             "worker"
         ));
     }
+
+    #[test]
+    fn limit_node_view_filters_pods_and_nodes() {
+        let list = json!({
+            "kind": "PodList",
+            "items": [
+                {"kind":"Pod","metadata":{"name":"a"},"spec":{"nodeName":"worker"}},
+                {"kind":"Pod","metadata":{"name":"b"},"spec":{"nodeName":"edge"}},
+                {"kind":"Node","metadata":{"name":"worker"}},
+                {"kind":"Node","metadata":{"name":"edge"}},
+                {"kind":"Secret","metadata":{"name":"keep"}},
+            ]
+        });
+        let filtered: Value =
+            serde_json::from_slice(&limit_node_view(list.to_string().as_bytes(), "worker")).unwrap();
+        let names: Vec<_> = filtered["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["metadata"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["a", "worker", "keep"]);
+
+        assert_eq!(limit_node_view(b"not-json", "worker"), b"not-json");
+        let no_items = br#"{"kind":"Status"}"#;
+        assert_eq!(limit_node_view(no_items, "worker"), no_items);
+    }
+
+    #[test]
+    fn kubelet_may_read_pvc_and_pv_used_by_its_pods() {
+        // Unique object names avoid the process-global write-coalesce cache
+        // returning a prior test's PUT response without writing into this store.
+        let store = Store::default();
+        let groups = vec!["system:nodes".into(), "system:authenticated".into()];
+        let worker = "system:node:worker";
+        let pod = br#"{"metadata":{"name":"pvc-app","namespace":"default"},"spec":{"nodeName":"worker","volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"pvc-data"}}]}}"#;
+        store.handle("PUT", "/api/v1/namespaces/default/pods/pvc-app", pod);
+        store.handle(
+            "PUT",
+            "/api/v1/namespaces/default/persistentvolumeclaims/pvc-data",
+            br#"{"metadata":{"name":"pvc-data","namespace":"default"},"spec":{"volumeName":"pv-pvc-data"}}"#,
+        );
+        store.handle(
+            "PUT",
+            "/api/v1/persistentvolumes/pv-pvc-data",
+            br#"{"metadata":{"name":"pv-pvc-data"}}"#,
+        );
+        assert!(allowed(
+            &store,
+            worker,
+            &groups,
+            "GET",
+            "/api/v1/namespaces/default/persistentvolumeclaims/pvc-data",
+            "",
+            b""
+        ));
+        assert!(allowed(
+            &store,
+            worker,
+            &groups,
+            "GET",
+            "/api/v1/persistentvolumes/pv-pvc-data",
+            "",
+            b""
+        ));
+        assert!(!allowed(
+            &store,
+            worker,
+            &groups,
+            "GET",
+            "/api/v1/namespaces/default/persistentvolumeclaims/other",
+            "",
+            b""
+        ));
+        assert!(!allowed(
+            &store,
+            worker,
+            &groups,
+            "GET",
+            "/api/v1/persistentvolumes/other",
+            "",
+            b""
+        ));
+    }
+
+    #[test]
+    fn group_subject_grants_cluster_role() {
+        let store = Store::default();
+        let groups = vec!["developers".into(), "system:authenticated".into()];
+        let user = "alice";
+        assert!(!allowed(
+            &store,
+            user,
+            &groups,
+            "GET",
+            "/api/v1/namespaces/default/pods",
+            "",
+            b""
+        ));
+        store.handle(
+            "PUT",
+            "/apis/rbac.authorization.k8s.io/v1/clusterroles/dev-pods",
+            br#"{"metadata":{"name":"dev-pods"},"rules":[{"apiGroups":[""],"resources":["pods"],"verbs":["get","list"]}]}"#,
+        );
+        store.handle(
+            "PUT",
+            "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/devs",
+            br#"{"metadata":{"name":"devs"},"subjects":[{"kind":"Group","name":"developers"}],"roleRef":{"kind":"ClusterRole","name":"dev-pods"}}"#,
+        );
+        assert!(allowed(
+            &store,
+            user,
+            &groups,
+            "GET",
+            "/api/v1/namespaces/default/pods",
+            "",
+            b""
+        ));
+        assert!(!allowed(
+            &store,
+            "bob",
+            &["system:authenticated".into()],
+            "GET",
+            "/api/v1/namespaces/default/pods",
+            "",
+            b""
+        ));
+    }
+
+    #[test]
+    fn seed_extension_apiserver_authentication_writes_once() {
+        let store = Store::default();
+        seed_extension_apiserver_authentication(&store, "");
+        let path = "/api/v1/namespaces/kube-system/configmaps/extension-apiserver-authentication";
+        assert_eq!(store.handle("GET", path, b"").0, 404);
+
+        seed_extension_apiserver_authentication(&store, "-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n");
+        let (status, body) = store.handle("GET", path, b"");
+        assert_eq!(status, 200);
+        let cm: Value = serde_json::from_slice(&body).unwrap();
+        assert!(cm["data"]["client-ca-file"]
+            .as_str()
+            .unwrap()
+            .contains("BEGIN CERTIFICATE"));
+
+        seed_extension_apiserver_authentication(&store, "OTHER");
+        let (_, body2) = store.handle("GET", path, b"");
+        let cm2: Value = serde_json::from_slice(&body2).unwrap();
+        assert_eq!(cm2["data"]["client-ca-file"], cm["data"]["client-ca-file"]);
+    }
+
+    #[test]
+    fn resource_wildcards_match_subresources() {
+        let store = Store::default();
+        let groups = vec!["system:authenticated".into()];
+        let user = "system:serviceaccount:default:controller";
+        store.handle(
+            "PUT",
+            "/apis/rbac.authorization.k8s.io/v1/clusterroles/node-status",
+            br#"{"metadata":{"name":"node-status"},"rules":[{"apiGroups":[""],"resources":["nodes/*"],"verbs":["*"]}]}"#,
+        );
+        store.handle(
+            "PUT",
+            "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/node-status",
+            br#"{"metadata":{"name":"node-status"},"subjects":[{"kind":"ServiceAccount","name":"controller","namespace":"default"}],"roleRef":{"kind":"ClusterRole","name":"node-status"}}"#,
+        );
+        assert!(allowed(
+            &store,
+            user,
+            &groups,
+            "PUT",
+            "/api/v1/nodes/worker/status",
+            "",
+            b""
+        ));
+        assert!(allowed(&store, user, &groups, "GET", "/api/v1/nodes/worker", "", b""));
+        assert!(!allowed(
+            &store,
+            user,
+            &groups,
+            "GET",
+            "/api/v1/namespaces/default/pods",
+            "",
+            b""
+        ));
+        assert!(resource_wildcard("nodes/*", "nodes/status"));
+        assert!(resource_wildcard("nodes/*", "nodes"));
+        assert!(!resource_wildcard("nodes/*", "pods"));
+    }
 }

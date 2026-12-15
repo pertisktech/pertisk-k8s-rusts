@@ -173,8 +173,17 @@ fn wait_ready(
     rx: &mpsc::Receiver<WatchNote>,
     early: &mut VecDeque<Value>,
 ) -> Result<(), ApiError> {
+    wait_ready_for(expected, rx, early, Duration::from_secs(10))
+}
+
+fn wait_ready_for(
+    expected: usize,
+    rx: &mpsc::Receiver<WatchNote>,
+    early: &mut VecDeque<Value>,
+    timeout: Duration,
+) -> Result<(), ApiError> {
     let mut ready = 0;
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + timeout;
     while ready < expected {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -194,3 +203,110 @@ fn wait_ready(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn stream_from(
+        early: VecDeque<Value>,
+        rx: mpsc::Receiver<WatchNote>,
+        stop: Option<tokio::sync::oneshot::Sender<()>>,
+        thread: Option<JoinHandle<()>>,
+    ) -> WatchStream {
+        WatchStream {
+            early: Mutex::new(early),
+            rx,
+            stop,
+            thread,
+        }
+    }
+
+    #[test]
+    fn wait_ready_buffers_early_events_then_succeeds() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(WatchNote::Event(json!({"type":"ADDED"}))).unwrap();
+        tx.send(WatchNote::Ready).unwrap();
+        let mut early = VecDeque::new();
+        wait_ready_for(1, &rx, &mut early, Duration::from_secs(1)).unwrap();
+        assert_eq!(early.len(), 1);
+        assert_eq!(early[0]["type"], "ADDED");
+    }
+
+    #[test]
+    fn wait_ready_returns_failed() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(WatchNote::Failed("boom".into())).unwrap();
+        let mut early = VecDeque::new();
+        let err = wait_ready_for(1, &rx, &mut early, Duration::from_secs(1)).unwrap_err();
+        assert_eq!(err.to_string(), "boom");
+    }
+
+    #[test]
+    fn wait_ready_times_out() {
+        let (_tx, rx) = mpsc::channel::<WatchNote>();
+        let mut early = VecDeque::new();
+        let err = wait_ready_for(1, &rx, &mut early, Duration::from_millis(20)).unwrap_err();
+        assert!(matches!(err, ApiError::Unreachable(msg) if msg.contains("timed out")));
+    }
+
+    #[test]
+    fn wait_ready_closed_channel() {
+        let (tx, rx) = mpsc::channel::<WatchNote>();
+        drop(tx);
+        let mut early = VecDeque::new();
+        let err = wait_ready_for(1, &rx, &mut early, Duration::from_secs(1)).unwrap_err();
+        assert_eq!(err.to_string(), "watch closed");
+    }
+
+    #[test]
+    fn recv_timeout_drains_early_then_channel() {
+        let (tx, rx) = mpsc::channel();
+        let mut early = VecDeque::new();
+        early.push_back(json!({"n":1}));
+        let stream = stream_from(early, rx, None, None);
+        assert_eq!(stream.recv_timeout(Duration::from_millis(50)).unwrap()["n"], 1);
+        tx.send(WatchNote::Ready).unwrap();
+        tx.send(WatchNote::Event(json!({"n":2}))).unwrap();
+        assert_eq!(stream.recv_timeout(Duration::from_millis(50)).unwrap()["n"], 2);
+    }
+
+    #[test]
+    fn recv_timeout_failed_and_timeout_and_closed() {
+        let (tx, rx) = mpsc::channel();
+        let stream = stream_from(VecDeque::new(), rx, None, None);
+        tx.send(WatchNote::Failed("watch broken".into())).unwrap();
+        assert_eq!(
+            stream.recv_timeout(Duration::from_millis(50)).unwrap_err().to_string(),
+            "watch broken"
+        );
+
+        let (tx, rx) = mpsc::channel::<WatchNote>();
+        let stream = stream_from(VecDeque::new(), rx, None, None);
+        let err = stream.recv_timeout(Duration::from_millis(20)).unwrap_err();
+        assert_eq!(err.to_string(), "watch timed out");
+        drop(tx);
+
+        let (tx, rx) = mpsc::channel::<WatchNote>();
+        drop(tx);
+        let stream = stream_from(VecDeque::new(), rx, None, None);
+        assert_eq!(
+            stream.recv_timeout(Duration::from_millis(50)).unwrap_err().to_string(),
+            "watch closed"
+        );
+    }
+
+    #[test]
+    fn drop_joins_background_thread() {
+        let (tx, rx) = mpsc::channel::<WatchNote>();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let _ = stop_rx.blocking_recv();
+            drop(tx);
+        });
+        let stream = stream_from(VecDeque::new(), rx, Some(stop_tx), Some(thread));
+        drop(stream);
+    }
+}
+

@@ -86,9 +86,7 @@ pub fn execute(
             "kubernetes version {requested} must be v1.x"
         )));
     }
-    let supported = highest_supported_version(&[DEFAULT_KUBERNETES_VERSION]).map_err(|err| {
-        PhaseError::new(format!("release library has no supported version: {err}"))
-    })?;
+    let supported = supported_release(&[DEFAULT_KUBERNETES_VERSION])?;
     if requested.minor() > supported.minor() {
         return Err(PhaseError::new(format!(
             "kubernetes version {requested} is newer than this kubeadm ({supported})"
@@ -115,6 +113,20 @@ pub fn execute(
     Ok(ran)
 }
 
+fn supported_release(candidates: &[&str]) -> Result<Version, PhaseError> {
+    highest_supported_version(candidates).map_err(|err| {
+        PhaseError::new(format!("release library has no supported version: {err}"))
+    })
+}
+
+fn run_bound_phase(data: &RunData, path: &str) -> Result<(), PhaseError> {
+    let plan = data
+        .downcast_ref::<std::sync::Arc<Plan>>()
+        .ok_or_else(|| PhaseError::new("workflow plan missing"))?;
+    plan.ran.lock().expect("plan").push(path.to_string());
+    actions::run(plan, path)
+}
+
 fn bind_plan(phases: &mut [Phase], prefix: &str, plan: std::sync::Arc<Plan>) {
     for phase in phases {
         let cleaned = clean_name(&phase.name);
@@ -129,14 +141,7 @@ fn bind_plan(phases: &mut [Phase], prefix: &str, plan: std::sync::Arc<Plan>) {
         } else {
             let path_for_run = path.clone();
             phase.run = Some(std::sync::Arc::new(move |data: &RunData| {
-                let plan = data
-                    .downcast_ref::<std::sync::Arc<Plan>>()
-                    .ok_or_else(|| PhaseError::new("workflow plan missing"))?;
-                plan.ran
-                    .lock()
-                    .expect("plan")
-                    .push(path_for_run.clone());
-                actions::run(plan, &path_for_run)
+                run_bound_phase(data, &path_for_run)
             }));
             if plan.workflow == Workflow::Join && worker_phase_skipped(&path) {
                 let plan_for_if = plan.clone();
@@ -776,5 +781,362 @@ mod tests {
         assert!(help.contains("preflight"));
         assert!(help.contains("/ca"));
         assert!(!help.contains("/all"));
+    }
+
+    #[test]
+    fn workflow_names_and_phase_trees() {
+        assert_eq!(Workflow::Init.name(), "init");
+        assert_eq!(Workflow::Join.name(), "join");
+        assert_eq!(Workflow::Reset.name(), "reset");
+        assert_eq!(Workflow::UpgradeApply.name(), "upgrade apply");
+        assert_eq!(Workflow::UpgradeNode.name(), "upgrade node");
+
+        let init = Workflow::Init.phases();
+        assert!(init.iter().any(|p| p.name == "preflight"));
+        assert!(init.iter().any(|p| p.name == "certs"));
+        assert!(init.iter().any(|p| p.name == "show-join-command"));
+
+        let join = Workflow::Join.phases();
+        assert!(join.iter().any(|p| p.name.starts_with("preflight")));
+        assert!(join.iter().any(|p| p.name == "control-plane-prepare"));
+
+        let reset = Workflow::Reset.phases();
+        assert_eq!(
+            reset.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            ["preflight", "remove-etcd-member", "cleanup-node"]
+        );
+
+        let apply = Workflow::UpgradeApply.phases();
+        assert!(apply.iter().any(|p| p.name == "control-plane"));
+        assert!(apply.iter().any(|p| p.name == "post-upgrade"));
+
+        let node = Workflow::UpgradeNode.phases();
+        assert!(node.iter().any(|p| p.name == "kubelet-config"));
+        assert!(node.iter().any(|p| p.name == "addon"));
+    }
+
+    #[test]
+    fn execute_rejects_invalid_and_non_v1_versions() {
+        let err = execute(Workflow::Init, dry("not-a-version"), &[], &[]).unwrap_err();
+        assert!(err.to_string().contains("invalid kubernetes version"), "{err}");
+
+        let err = execute(Workflow::Init, dry("v2.0.0"), &[], &[]).unwrap_err();
+        assert!(err.to_string().contains("must be v1.x"), "{err}");
+
+        let err = supported_release(&[]).unwrap_err();
+        assert!(err.to_string().contains("no supported version"), "{err}");
+
+        let err = run_bound_phase(&RunData::new(0u8), "preflight").unwrap_err();
+        assert!(err.to_string().contains("workflow plan missing"), "{err}");
+    }
+
+    #[test]
+    fn join_and_reset_dry_runs_cover_phase_filters() {
+        let ran = execute(Workflow::Join, dry("v1.38.0"), &[], &[]).unwrap();
+        assert!(ran.contains(&"preflight".to_string()), "{ran:?}");
+        assert!(ran.contains(&"kubelet-start".to_string()), "{ran:?}");
+        assert!(
+            ran.iter().all(|phase| {
+                !phase.starts_with("control-plane-prepare")
+                    && phase != "check-etcd"
+                    && phase != "etcd-join"
+                    && !phase.starts_with("control-plane-join")
+                    && phase != "wait-control-plane"
+            }),
+            "{ran:?}"
+        );
+
+        let mut control = dry("v1.38.0");
+        control.control_plane = true;
+        let ran = execute(Workflow::Join, control, &[], &["wait-control-plane".into()]).unwrap();
+        assert!(
+            ran.contains(&"control-plane-prepare/download-certs".to_string()),
+            "{ran:?}"
+        );
+        assert!(ran.contains(&"etcd-join".to_string()), "{ran:?}");
+        assert!(!ran.iter().any(|p| p == "wait-control-plane"), "{ran:?}");
+
+        let ran = execute(Workflow::Reset, dry("v1.38.0"), &[], &[]).unwrap();
+        assert_eq!(
+            ran,
+            vec![
+                "preflight".to_string(),
+                "remove-etcd-member".to_string(),
+                "cleanup-node".to_string()
+            ]
+        );
+
+        let ran = execute(
+            Workflow::UpgradeApply,
+            dry("v1.38.0"),
+            &["post-upgrade".into()],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(ran, vec!["post-upgrade".to_string()]);
+    }
+
+    #[test]
+    fn show_join_includes_control_plane_certificate_key() {
+        let root = std::env::temp_dir().join(format!(
+            "k8s-kubeadm-join-cmd-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let options = RunOptions {
+            dry_run: false,
+            root: root.clone(),
+            certificate_key: "shared-control-plane-key".into(),
+            ..RunOptions::default()
+        };
+        let skip = [
+            "wait-control-plane",
+            "upload-config",
+            "upload-certs",
+            "mark-control-plane",
+            "addon",
+        ]
+        .map(str::to_string);
+        execute(Workflow::Init, options.clone(), &[], &skip).unwrap();
+        layout::write_text(
+            &root.join("certificate-key"),
+            "shared-control-plane-key\n",
+            true,
+        )
+        .unwrap();
+        execute(
+            Workflow::Init,
+            options,
+            &["show-join-command".into()],
+            &[],
+        )
+        .unwrap();
+        let join = std::fs::read_to_string(root.join("join")).unwrap();
+        assert!(join.contains("--control-plane --certificate-key shared-control-plane-key"), "{join}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn plan(workflow: Workflow, options: RunOptions) -> Plan {
+        let requested = parse(&options.kubernetes_version).unwrap();
+        Plan {
+            workflow,
+            options,
+            requested,
+            ran: Mutex::new(Vec::new()),
+        }
+    }
+
+    #[test]
+    fn actions_cover_upgrade_and_preflight_edge_cases() {
+        let root = std::env::temp_dir().join(format!(
+            "k8s-kubeadm-actions-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let mut options = RunOptions {
+            dry_run: false,
+            root: root.clone(),
+            ..RunOptions::default()
+        };
+
+        let err = actions::run(&plan(Workflow::Init, options.clone()), "not-a-phase").unwrap_err();
+        assert!(err.to_string().contains("not implemented"), "{err}");
+
+        let mut bad_major = plan(Workflow::Init, options.clone());
+        bad_major.requested = parse("v2.0.0").unwrap();
+        let err = actions::run(&bad_major, "preflight").unwrap_err();
+        assert!(err.to_string().contains("major must be 1"), "{err}");
+
+        let blocker = root.join("as-file");
+        std::fs::write(&blocker, "x").unwrap();
+        let mut blocked = options.clone();
+        blocked.root = blocker.join("child");
+        let err = actions::run(&plan(Workflow::Init, blocked), "preflight").unwrap_err();
+        assert!(err.to_string().contains("create"), "{err}");
+
+        let mut join = options.clone();
+        join.token = "abcdef.0123456789abcdef".into();
+        join.discovery_hash = "sha256:0123".into();
+        join.node_name = String::new();
+        let err = actions::run(&plan(Workflow::Join, join), "preflight").unwrap_err();
+        assert!(err.to_string().contains("--node-name"), "{err}");
+
+        let apply = plan(Workflow::UpgradeApply, options.clone());
+        let err = actions::run(&apply, "preflight").unwrap_err();
+        assert!(err.to_string().contains("run kubeadm init"), "{err}");
+
+        let node = plan(Workflow::UpgradeNode, options.clone());
+        let err = actions::run(&node, "preflight").unwrap_err();
+        assert!(err.to_string().contains("kubelet.conf"), "{err}");
+
+        layout::write_text(
+            &root.join("kubeadm-config.yaml"),
+            "apiVersion: kubeadm.k8s.io/v1beta4\nkind: ClusterConfiguration\n",
+            false,
+        )
+        .unwrap();
+        let err = actions::run(&plan(Workflow::UpgradeApply, options.clone()), "preflight")
+            .unwrap_err();
+        assert!(err.to_string().contains("no kubernetesVersion"), "{err}");
+
+        layout::write_text(
+            &root.join("kubeadm-config.yaml"),
+            "kubernetesVersion: not-semver\n",
+            false,
+        )
+        .unwrap();
+        let err = actions::run(&plan(Workflow::UpgradeApply, options.clone()), "preflight")
+            .unwrap_err();
+        assert!(err.to_string().contains("invalid"), "{err}");
+
+        layout::write_text(
+            &root.join("kubeadm-config.yaml"),
+            "kubernetesVersion: v1.38.0\n",
+            false,
+        )
+        .unwrap();
+        actions::run(&plan(Workflow::UpgradeApply, options.clone()), "preflight").unwrap();
+
+        let err = actions::run(
+            &plan(Workflow::UpgradeApply, options.clone()),
+            "kubelet-config",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("admin.conf is missing"), "{err}");
+
+        actions::run(
+            &plan(Workflow::UpgradeNode, options.clone()),
+            "kubelet-config",
+        )
+        .unwrap();
+        assert!(root.join("kubelet.yaml").is_file());
+
+        let err = actions::run(&plan(Workflow::UpgradeApply, options.clone()), "addon").unwrap_err();
+        assert!(err.to_string().contains("admin.conf is missing"), "{err}");
+        actions::run(&plan(Workflow::UpgradeNode, options.clone()), "addon").unwrap();
+
+        actions::run(
+            &plan(Workflow::UpgradeNode, options.clone()),
+            "control-plane",
+        )
+        .unwrap();
+
+        let err = actions::run(&plan(Workflow::UpgradeNode, options.clone()), "kubeconfig")
+            .unwrap_err();
+        assert!(err.to_string().contains("kubelet.conf is missing"), "{err}");
+
+        pki::kubernetes_ca(&options).unwrap();
+        layout::write_text(&root.join("kubelet.conf"), "placeholder\n", true).unwrap();
+        // Replace placeholder with a real kubelet conf after CA exists.
+        let _ = std::fs::remove_file(root.join("kubelet.conf"));
+        kubeconfig::kubelet(&options).unwrap();
+        actions::run(&plan(Workflow::UpgradeNode, options.clone()), "kubeconfig").unwrap();
+
+        actions::run(
+            &plan(Workflow::UpgradeApply, options.clone()),
+            "post-upgrade",
+        )
+        .unwrap();
+        assert!(std::fs::read_to_string(root.join("upgrade"))
+            .unwrap()
+            .contains("upgraded to v1.38.0"));
+
+        options.root = std::path::PathBuf::from("/");
+        let err = actions::run(&plan(Workflow::Init, options), "preflight").unwrap_err();
+        assert!(err.to_string().contains("refusing"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cluster_helpers_fail_without_live_apiserver_where_possible() {
+        let root = std::env::temp_dir().join(format!(
+            "k8s-kubeadm-cluster-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("manifests")).unwrap();
+        let mut options = RunOptions {
+            dry_run: false,
+            root: root.clone(),
+            ..RunOptions::default()
+        };
+
+        let err = cluster::download_certs(&options).unwrap_err();
+        assert!(err.to_string().contains("--certificate-key"), "{err}");
+
+        layout::write_text(
+            &options.manifest("etcd.yaml"),
+            "initial-cluster-state=new\n",
+            false,
+        )
+        .unwrap();
+        let err = cluster::confirm_etcd_member(&options).unwrap_err();
+        assert!(err.to_string().contains("not joining"), "{err}");
+
+        options.certificate_key = "key".into();
+        options.token = String::new();
+        options.discovery_hash = String::new();
+        let err = cluster::download_certs(&options).unwrap_err();
+        assert!(err.to_string().contains("--token"), "{err}");
+
+        // Unreadable ClusterConfiguration hits the read-error path in upgrade preflight.
+        let config = root.join("kubeadm-config.yaml");
+        layout::write_text(&config, "kubernetesVersion: v1.38.0\n", false).unwrap();
+        let mut perms = std::fs::metadata(&config).unwrap().permissions();
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(0o000);
+        std::fs::set_permissions(&config, perms).unwrap();
+        let err = actions::run(
+            &plan(
+                Workflow::UpgradeApply,
+                RunOptions {
+                    dry_run: false,
+                    root: root.clone(),
+                    ..RunOptions::default()
+                },
+            ),
+            "preflight",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("read"), "{err}");
+        let mut perms = std::fs::metadata(&config).unwrap().permissions();
+        perms.set_mode(0o644);
+        std::fs::set_permissions(&config, perms).unwrap();
+
+        std::fs::create_dir_all(root.join("addons")).unwrap();
+        layout::write_text(&root.join("addons/coredns.yaml"), ": not yaml\n", false).unwrap();
+        // Point admin.conf at a closed port so wait/upload helpers exercise unreachable paths.
+        pki::kubernetes_ca(&options).unwrap();
+        options.bind_port = {
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket.local_addr().unwrap().port()
+        };
+        let _ = std::fs::remove_file(root.join("admin.conf"));
+        kubeconfig::admin(&options).unwrap();
+        let err = cluster::apply_addon(&options, "coredns.yaml").unwrap_err();
+        assert!(err.to_string().contains("parse"), "{err}");
+
+        let err = cluster::wait_for_api(&options).unwrap_err();
+        assert!(err.to_string().contains("wait-control-plane"), "{err}");
+
+        let err = cluster::check_etcd(&options).unwrap_err();
+        assert!(err.to_string().contains("check-etcd"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

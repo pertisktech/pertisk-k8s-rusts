@@ -1025,3 +1025,71 @@ pub(crate) fn ephemeral() -> Result<(Server, Client), ApiError> {
     let client = server.local_client();
     Ok((server, client))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_end_advances_last_byte() {
+        assert_eq!(prefix_end("abc"), "abd");
+        assert_eq!(prefix_end("/registry/pods/"), "/registry/pods0");
+        assert_eq!(prefix_end(""), "");
+        // Increment after ASCII '/' (0x2f) yields '0' (0x30).
+        assert_eq!(prefix_end("z"), "{");
+    }
+
+    #[test]
+    fn varint_and_grpc_frame_round_trips() {
+        let mut buf = Vec::new();
+        write_varint(&mut buf, 0);
+        write_varint(&mut buf, 127);
+        write_varint(&mut buf, 128);
+        write_varint(&mut buf, 300);
+        let mut index = 0;
+        assert_eq!(read_varint(&buf, &mut index), Some(0));
+        assert_eq!(read_varint(&buf, &mut index), Some(127));
+        assert_eq!(read_varint(&buf, &mut index), Some(128));
+        assert_eq!(read_varint(&buf, &mut index), Some(300));
+        assert_eq!(index, buf.len());
+
+        let message = b"hello-etcd";
+        let frame = grpc_frame(message);
+        assert_eq!(frame[0], 0);
+        assert_eq!(&frame[5..], message);
+        assert_eq!(grpc_message(&frame).unwrap(), message);
+        assert!(grpc_message(&frame[..3]).is_err());
+        assert!(grpc_message(&[0, 0, 0, 0, 5, 1]).is_err());
+    }
+
+    #[test]
+    fn encode_helpers_round_trip_through_decoders() {
+        let put = encode_put("/k", b"v");
+        assert_eq!(put_parts(&put).unwrap(), ("/k".into(), b"v".to_vec()));
+
+        let range = encode_range("/prefix", "/prefiy", true);
+        assert_eq!(
+            range_parts(&range).unwrap(),
+            ("/prefix".into(), "/prefiy".into(), true)
+        );
+        let range_plain = encode_range("/k", "", false);
+        assert_eq!(
+            range_parts(&range_plain).unwrap(),
+            ("/k".into(), "".into(), false)
+        );
+
+        let delete = encode_delete("/gone");
+        assert_eq!(delete_key(&delete).unwrap(), "/gone");
+
+        let header = encode_header_message(99);
+        assert_eq!(revision_of(&header).unwrap(), 99);
+
+        let kv = encode_kv("/obj", b"{}", 7);
+        let fields = read_fields(&kv).unwrap();
+        assert!(fields.iter().any(|(f, _)| *f == 1));
+        assert!(fields.iter().any(|(f, v)| matches!((f, v), (3, Field::Varint(7)))));
+        assert!(fields
+            .iter()
+            .any(|(f, v)| matches!((f, v), (5, Field::Bytes(b)) if b == b"{}")));
+    }
+}

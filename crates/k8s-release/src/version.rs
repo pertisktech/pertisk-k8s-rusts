@@ -666,4 +666,45 @@ mod tests {
             assert_eq!(version.offset_minor(diff).components(), expected.as_slice());
         }
     }
+
+    #[test]
+    fn mutators_comparators_and_helpers() {
+        let version = parse_semantic("1.2.3-alpha+build").unwrap();
+        assert_eq!(version.with_major(9).components(), &[9, 2, 3]);
+        assert_eq!(version.with_minor(8).components(), &[1, 8, 3]);
+        assert_eq!(version.with_pre_release("").pre_release(), "alpha");
+        assert_eq!(version.with_pre_release("beta").pre_release(), "beta");
+        assert_eq!(version.with_build_metadata("meta").build_metadata(), "meta");
+        assert_eq!(version.add_minor(2).components(), &[1, 4]);
+        assert!(version.at_least(&parse_generic("1.2").unwrap()));
+        assert!(!version.at_least(&parse_generic("1.3").unwrap()));
+
+        let err = parse_semantic("not-a-version").unwrap_err();
+        assert!(!err.to_string().is_empty());
+
+        assert_eq!(must_parse_semantic("1.2.3").components(), &[1, 2, 3]);
+        assert_eq!(parse_major_minor("v1.34.9").unwrap().components(), &[1, 34]);
+        assert_eq!(must_parse_major_minor("1.38.0").components(), &[1, 38]);
+        assert_eq!(itoa(0), "");
+        assert_eq!(itoa(38), "38");
+
+        // Equal-length pre-release idents exercise Ordering::Equal.
+        let left = parse_semantic("1.0.0-rc.1").unwrap();
+        assert_eq!(left.compare("1.0.0-rc.1").unwrap(), 0);
+        // Longer pre-release list wins when shared idents match.
+        assert_eq!(left.compare("1.0.0-rc").unwrap(), 1);
+        // Numerically equal idents with different spellings still reach Equal.
+        let mut padded = parse_semantic("1.0.0-1").unwrap();
+        padded.pre_release = "01".to_string();
+        let plain = parse_semantic("1.0.0-1").unwrap();
+        assert!(padded.equal_to(&plain));
+
+        // Force non-numeric component error path via oversized generic-looking input
+        // that fails u64 parse — use a component that is digits-only but too large.
+        assert!(parse_generic("1.999999999999999999999999999").is_err());
+
+        // Empty extra after trim in parse_extra via semantic with trailing space only
+        // after numeric (already covered) — call parse_extra through + with empty rest.
+        assert_eq!(parse_extra("").unwrap(), (String::new(), String::new()));
+    }
 }

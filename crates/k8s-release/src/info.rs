@@ -125,4 +125,5 @@ mod tests {
         assert_eq!(default_build_binary_version().to_string(), "1.38.0");
         set_dynamic_version(DEFAULT_GIT_VERSION).unwrap();
     }
+
 }

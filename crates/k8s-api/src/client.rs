@@ -1075,3 +1075,28 @@ pub(crate) fn load_key(pem: &str) -> Result<PrivateKeyDer<'static>, ApiError> {
         .map_err(ApiError::message)?
         .ok_or_else(|| ApiError::message("missing private key"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watch_query_adds_watch_flag() {
+        assert_eq!(
+            watch_query("/api/v1/pods"),
+            "/api/v1/pods?watch=1"
+        );
+        assert_eq!(
+            watch_query("/api/v1/pods?resourceVersion=5"),
+            "/api/v1/pods?resourceVersion=5&watch=1"
+        );
+        assert_eq!(
+            watch_query("/api/v1/pods?watch=true"),
+            "/api/v1/pods?watch=true"
+        );
+        assert_eq!(
+            watch_query("/api/v1/pods?foo=1&watch=1"),
+            "/api/v1/pods?foo=1&watch=1"
+        );
+    }
+}

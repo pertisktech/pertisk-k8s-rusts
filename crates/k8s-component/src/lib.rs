@@ -68,11 +68,15 @@ pub fn version_text(component: Component) -> String {
         format!("platform: {}", info.platform),
         release.to_string(),
     ];
+    append_release_errors(&mut lines, &release);
+    lines.join("\n")
+}
+
+fn append_release_errors(lines: &mut Vec<String>, release: &EffectiveVersion) {
     let errors = release.validate();
     if !errors.is_empty() {
         lines.push(format!("release errors: {}", errors.join("; ")));
     }
-    lines.join("\n")
 }
 
 pub fn status(component: Component) -> String {
@@ -169,6 +173,20 @@ mod tests {
         assert_eq!(dispatch(Component::Kubectl, ["--help".into()]), 0);
         assert_eq!(dispatch(Component::Kubectl, ["-h".into()]), 0);
         assert_eq!(dispatch(Component::Kubectl, ["help".into()]), 0);
-        assert_eq!(dispatch(Component::Kubectl, ["--bogus".into()]), 2);
+        let code = dispatch(Component::Kubectl, ["--bogus".into()]);
+        assert_eq!(code, 2);
+    }
+
+    #[test]
+    fn append_release_errors_when_validate_fails() {
+        let broken = EffectiveVersion::from_strings("v1.38.0", "v1.40.0", "v1.40.0").expect("parses");
+        let mut lines = Vec::new();
+        append_release_errors(&mut lines, &broken);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("release errors:"));
+
+        let mut ok_lines = Vec::new();
+        append_release_errors(&mut ok_lines, &effective_release());
+        assert!(ok_lines.is_empty());
     }
 }

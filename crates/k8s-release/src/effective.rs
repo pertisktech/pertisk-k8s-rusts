@@ -181,20 +181,29 @@ impl EffectiveVersion {
     pub fn info(&self) -> Option<Info> {
         let binary = self.binary_version()?;
         let mut info = Info::get();
-        info.major = version::itoa(binary.major());
-        info.minor = version::itoa(binary.minor());
-        if info.git_version.is_empty() {
-            info.git_version = binary.to_string();
-        }
-        if let Some(emulation) = self.emulation_version() {
-            info.emulation_major = version::itoa(emulation.major());
-            info.emulation_minor = version::itoa(emulation.minor());
-        }
-        if let Some(min_compatibility) = self.min_compatibility_version() {
-            info.min_compatibility_major = version::itoa(min_compatibility.major());
-            info.min_compatibility_minor = version::itoa(min_compatibility.minor());
-        }
+        fill_info_from_effective(&mut info, &binary, self.emulation_version(), self.min_compatibility_version());
         Some(info)
+    }
+}
+
+fn fill_info_from_effective(
+    info: &mut Info,
+    binary: &Version,
+    emulation: Option<&Version>,
+    min_compatibility: Option<&Version>,
+) {
+    info.major = version::itoa(binary.major());
+    info.minor = version::itoa(binary.minor());
+    if info.git_version.is_empty() {
+        info.git_version = binary.to_string();
+    }
+    if let Some(emulation) = emulation {
+        info.emulation_major = version::itoa(emulation.major());
+        info.emulation_minor = version::itoa(emulation.minor());
+    }
+    if let Some(min_compatibility) = min_compatibility {
+        info.min_compatibility_major = version::itoa(min_compatibility.major());
+        info.min_compatibility_minor = version::itoa(min_compatibility.minor());
     }
 }
 
@@ -277,5 +286,95 @@ mod tests {
             .min_compatibility_version()
             .unwrap()
             .equal_to(&version::must_parse_generic("v1.31")));
+    }
+
+    #[test]
+    fn empty_binary_and_default_build_paths() {
+        let empty = EffectiveVersion::from_strings("", "", "").unwrap();
+        assert!(empty.binary_version().is_none());
+        assert_eq!(empty.validate(), vec!["binary version is unset".to_string()]);
+        assert!(empty.allowed_emulation_version_range().is_empty());
+        assert!(empty.allowed_min_compatibility_version_range().is_empty());
+        assert!(empty.info().is_none());
+        assert!(!empty.equal_to(&empty));
+        let rendered = empty.to_string();
+        assert!(rendered.contains("<nil>"), "{rendered}");
+
+        let partial = EffectiveVersion {
+            use_default_build_binary_version: false,
+            binary_version: Some(Version::major_minor(1, 34)),
+            emulation_version: None,
+            min_compatibility_version: None,
+            emulation_version_floor: Version::major_minor(0, 0),
+            min_compatibility_version_floor: Version::major_minor(0, 0),
+        };
+        assert_eq!(
+            partial.validate(),
+            vec!["emulation version is unset".to_string()]
+        );
+        let mut partial = partial;
+        partial.emulation_version = Some(Version::major_minor(1, 34));
+        assert_eq!(
+            partial.validate(),
+            vec!["min compatibility version is unset".to_string()]
+        );
+
+        let populated = EffectiveVersion::new(
+            Version::major_minor(1, 38),
+            false,
+            Version::major_minor(1, 31),
+            Version::major_minor(1, 30),
+        );
+        assert!(populated.binary_version().is_some());
+        assert!(!populated.allowed_emulation_version_range().is_empty());
+        assert!(!populated.allowed_min_compatibility_version_range().is_empty());
+        let info = populated.info().expect("info");
+        assert!(!info.git_version.is_empty());
+        assert!(!populated.to_string().contains("<nil>"));
+        assert_eq!(info.major, "1");
+
+        let other = effective("v1.34.0", "v1.31", "v1.30");
+        let same = effective("v1.34.0", "v1.31", "v1.30");
+        assert!(same.equal_to(&other));
+        let mut different = same.clone();
+        different.set_emulation_version(&version::must_parse_generic("v1.33"));
+        assert!(!same.equal_to(&different));
+
+        let with_default = EffectiveVersion::new(
+            Version::major_minor(1, 38),
+            true,
+            Version::major_minor(1, 31),
+            Version::major_minor(1, 30),
+        );
+        assert!(with_default.binary_version().is_some());
+
+        let mut blank = Info::get();
+        blank.git_version.clear();
+        fill_info_from_effective(
+            &mut blank,
+            &Version::major_minor(1, 38),
+            Some(&Version::major_minor(1, 34)),
+            Some(&Version::major_minor(1, 33)),
+        );
+        assert_eq!(blank.git_version, "1.38");
+        assert_eq!(blank.emulation_major, "1");
+        assert_eq!(blank.emulation_minor, "34");
+    }
+
+    #[test]
+    fn from_strings_parses_floors_and_info_fills_emulation() {
+        let version = EffectiveVersion::from_strings("v1.34.1", "", "").unwrap();
+        assert!(version.emulation_version().unwrap().equal_to(&Version::major_minor(1, 34)));
+        let version = EffectiveVersion::from_strings("v1.34.1", "v1.31.0", "v1.30.0").unwrap();
+        let info = version.info().unwrap();
+        assert_eq!(info.emulation_major, "1");
+        assert_eq!(info.emulation_minor, "34");
+        assert_eq!(info.min_compatibility_major, "1");
+        assert_eq!(info.min_compatibility_minor, "33");
+        let range = version.allowed_emulation_version_range();
+        assert!(range.contains("1.31"), "{range}");
+        assert!(range.contains("default:"), "{range}");
+        let min_range = version.allowed_min_compatibility_version_range();
+        assert!(min_range.contains("1.30"), "{min_range}");
     }
 }

@@ -129,3 +129,70 @@ fn document(lines: &[String]) -> String {
 fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::{write_text, RunOptions};
+    use crate::pki;
+
+    fn scratch(label: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "k8s-kubeadm-kubeconfig-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        root
+    }
+
+    #[test]
+    fn admin_requires_the_cluster_ca() {
+        let root = scratch("missing-ca");
+        let options = RunOptions {
+            root: root.clone(),
+            ..RunOptions::default()
+        };
+        let err = admin(&options).unwrap_err();
+        assert!(err.to_string().contains("certs/ca"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn kubelet_material_skips_when_the_file_exists() {
+        let root = scratch("material");
+        let options = RunOptions {
+            root: root.clone(),
+            ..RunOptions::default()
+        };
+        pki::kubernetes_ca(&options).unwrap();
+        write_text(&options.root.join("kubelet.conf"), "already\n", true).unwrap();
+        kubelet_material(&options, "ca", "cert", "key").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(options.root.join("kubelet.conf")).unwrap(),
+            "already\n"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn kubelet_material_writes_a_client_config() {
+        let root = scratch("write-material");
+        let options = RunOptions {
+            root: root.clone(),
+            node_name: "worker".into(),
+            advertise_address: "10.0.0.1".into(),
+            bind_port: 8443,
+            ..RunOptions::default()
+        };
+        kubelet_material(&options, "-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n", "cert", "key")
+            .unwrap();
+        let conf = std::fs::read_to_string(options.root.join("kubelet.conf")).unwrap();
+        assert!(conf.contains("system:node:worker"), "{conf}");
+        assert!(conf.contains("https://10.0.0.1:8443"), "{conf}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
