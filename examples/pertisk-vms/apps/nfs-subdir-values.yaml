@@ -1,0 +1,8 @@
+# nfs-subdir-external-provisioner values for pertisk-vms
+# Export on 10.1.1.148 is /home/storages/nfs (see showmount -e).
+nfs:
+  server: 10.1.1.148
+  path: /home/storages/nfs
+storageClass:
+  defaultClass: true
+  name: nfs-client

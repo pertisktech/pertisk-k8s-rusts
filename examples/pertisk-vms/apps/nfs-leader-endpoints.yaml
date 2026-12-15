@@ -1,0 +1,7 @@
+# Leader-election lock for nfs-subdir-external-provisioner (Endpoints-based).
+# Create once if the provisioner logs "Endpoints ... not found".
+apiVersion: v1
+kind: Endpoints
+metadata:
+  name: cluster.local-nfs-subdir-external-provisioner
+  namespace: nfs-provisioner
