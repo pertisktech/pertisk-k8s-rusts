@@ -54,10 +54,17 @@ fn pick_healthy_endpoint(primary: SocketAddr) -> SocketAddr {
 
 impl Client {
     pub fn from_kubeconfig_file(path: &std::path::Path) -> Result<Self, ApiError> {
+        Self::from_kubeconfig_file_context(path, None)
+    }
+
+    pub fn from_kubeconfig_file_context(
+        path: &std::path::Path,
+        context: Option<&str>,
+    ) -> Result<Self, ApiError> {
         let text = std::fs::read_to_string(path).map_err(|err| {
             ApiError::message(format!("read {}: {err}", path.display()))
         })?;
-        let config = Kubeconfig::parse(&text)?;
+        let config = Kubeconfig::parse_with_context(&text, context)?;
         let addr = pick_healthy_endpoint(config.socket_addr()?);
         Ok(Self {
             addr,
@@ -184,9 +191,20 @@ impl Client {
         command: &[String],
         protocol: &str,
     ) -> Result<crate::exec::ExecOutput, ApiError> {
+        self.exec_pod_in_container(namespace, name, None, command, protocol)
+    }
+
+    pub fn exec_pod_in_container(
+        &self,
+        namespace: &str,
+        name: &str,
+        container: Option<&str>,
+        command: &[String],
+        protocol: &str,
+    ) -> Result<crate::exec::ExecOutput, ApiError> {
         let path = format!(
             "/api/v1/namespaces/{namespace}/pods/{name}/exec?{}",
-            crate::exec::exec_query(command)
+            crate::exec::exec_query_with_container(command, container)
         );
         self.open_exec_streams(&path, protocol)
     }

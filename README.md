@@ -150,10 +150,10 @@ Each Kubernetes binary prints its version with `--version`. `kubeadm version` pr
 
 ### kubectl
 
-- **Reading:** `version`, `get` (`-n`, `-A`, `-w` with reconnect, `-o wide|json|yaml`, and the resource aliases `pv`, `pvc`, `sc`, `ing`, `netpol`, `hpa`, `pdb`, `csr`, `apiservice`), `describe`, `api-resources`, `api-versions`, `cluster-info`, `config view`, `config current-context`, `config get-contexts`, and `auth whoami`.
+- **Reading:** `version`, `get` (`-n`, `-A`, `-w` with reconnect, `-o wide|json|yaml`, and the resource aliases `pv`, `pvc`, `sc`, `ing`, `netpol`, `hpa`, `pdb`, `csr`, `apiservice`), `describe`, `api-resources`, `api-versions`, `cluster-info`, `config view`, `config current-context`, `config get-contexts`, and `auth whoami`. Global `--context` selects a named kubeconfig context.
 - **Writing:** `apply -f` (a file or an HTTP/HTTPS URL), `create namespace|configmap|secret`, `delete` (by resource and name, or with `-f`), `patch` (JSON patch, merge patch, or strategic merge), `label`, `annotate`, `run`, `expose`, and `scale` for Deployments and StatefulSets.
 - **Operations:** `rollout restart|status` for a deployment, `cordon`, `uncordon`, `top nodes|pods` (from the `metrics.k8s.io/v1beta1` API).
-- **Pods:** `logs`, `exec` (multi-stream v5), and `port-forward` (`LOCAL:REMOTE` or a single port).
+- **Pods:** `logs`, `exec` (`-i`/`-t`, `-c`, multi-stream v5), and `port-forward` (`LOCAL:REMOTE` or a single port).
 
 ### Metrics
 

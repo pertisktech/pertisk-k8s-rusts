@@ -250,11 +250,20 @@ pub fn port_forward_protocol() -> &'static str {
 }
 
 pub fn exec_query(command: &[String]) -> String {
-    command
-        .iter()
-        .map(|arg| format!("command={}", percent_encode(arg)))
-        .collect::<Vec<_>>()
-        .join("&")
+    exec_query_with_container(command, None)
+}
+
+pub fn exec_query_with_container(command: &[String], container: Option<&str>) -> String {
+    let mut parts = Vec::new();
+    if let Some(container) = container.filter(|name| !name.is_empty()) {
+        parts.push(format!("container={}", percent_encode(container)));
+    }
+    parts.extend(
+        command
+            .iter()
+            .map(|arg| format!("command={}", percent_encode(arg))),
+    );
+    parts.join("&")
 }
 
 pub fn commands_from_query(query: &str) -> Vec<String> {

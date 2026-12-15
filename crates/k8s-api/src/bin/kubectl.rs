@@ -11,6 +11,9 @@ struct Cli {
     /// kubeconfig path. Defaults to $KUBECONFIG, then ~/.kube/config, then kubernetes/admin.conf.
     #[arg(long)]
     kubeconfig: Option<PathBuf>,
+    /// The name of the kubeconfig context to use.
+    #[arg(long)]
+    context: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -167,6 +170,15 @@ enum Command {
         #[arg(short = 'n', long, default_value = "default")]
         namespace: String,
         pod: String,
+        /// Container name. Defaults to the only container, or the first container when unset.
+        #[arg(short = 'c', long)]
+        container: Option<String>,
+        /// Pass stdin to the container (accepted for kubectl compatibility).
+        #[arg(short = 'i', long = "stdin", default_value_t = false)]
+        stdin: bool,
+        /// Allocate a TTY (accepted for kubectl compatibility).
+        #[arg(short = 't', long = "tty", default_value_t = false)]
+        tty: bool,
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
@@ -227,6 +239,13 @@ fn main() {
         .or_else(resolve_kubeconfig_env)
         .or_else(default_kubeconfig)
         .unwrap_or_else(|| PathBuf::from("kubernetes/admin.conf"));
+    let kubeconfig = match apply_context_override(&kubeconfig, cli.context.as_deref()) {
+        Ok(path) => path,
+        Err(err) => {
+            eprintln!("kubectl: {err}");
+            std::process::exit(1);
+        }
+    };
     let result = match cli.command {
         Command::Version => {
             println!(
@@ -429,6 +448,9 @@ fn main() {
         Command::Exec {
             namespace,
             pod,
+            container,
+            stdin: _,
+            tty: _,
             command,
         } => {
             let client = match k8s_api::Client::from_kubeconfig_file(&kubeconfig) {
@@ -438,7 +460,13 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-            match client.exec_pod(&namespace, &pod, &command, k8s_api::native_exec_protocol()) {
+            match client.exec_pod_in_container(
+                &namespace,
+                &pod,
+                container.as_deref(),
+                &command,
+                k8s_api::native_exec_protocol(),
+            ) {
                 Ok(output) => {
                     let _ = std::io::Write::write_all(&mut std::io::stdout(), &output.stdout);
                     let _ = std::io::Write::write_all(&mut std::io::stderr(), &output.stderr);
@@ -535,6 +563,34 @@ fn default_kubeconfig() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
     let path = PathBuf::from(home).join(".kube").join("config");
     path.exists().then_some(path)
+}
+
+/// When `--context` is set, write a short-lived kubeconfig with that current-context so every
+/// library path that only takes a file path still selects the right cluster/user.
+fn apply_context_override(path: &std::path::Path, context: Option<&str>) -> Result<PathBuf, String> {
+    let Some(context) = context.filter(|name| !name.is_empty()) else {
+        return Ok(path.to_path_buf());
+    };
+    let text = std::fs::read_to_string(path).map_err(|err| format!("read {}: {err}", path.display()))?;
+    let mut doc: serde_yaml::Value =
+        serde_yaml::from_str(&text).map_err(|err| format!("parse {}: {err}", path.display()))?;
+    let exists = doc["contexts"]
+        .as_sequence()
+        .into_iter()
+        .flatten()
+        .any(|ctx| ctx["name"].as_str() == Some(context));
+    if !exists {
+        return Err(format!("context \"{context}\" does not exist"));
+    }
+    doc["current-context"] = serde_yaml::Value::String(context.to_string());
+    let out = std::env::temp_dir().join(format!(
+        "kubectl-{}-{}.yaml",
+        std::process::id(),
+        context.replace(['/', '\\', ':'], "_")
+    ));
+    let rendered = serde_yaml::to_string(&doc).map_err(|err| format!("serialize kubeconfig: {err}"))?;
+    std::fs::write(&out, rendered).map_err(|err| format!("write {}: {err}", out.display()))?;
+    Ok(out)
 }
 
 fn resolve_kubeconfig_env() -> Option<PathBuf> {
