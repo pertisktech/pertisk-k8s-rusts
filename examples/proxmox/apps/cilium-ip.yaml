@@ -4,13 +4,15 @@
 #   --set externalIPs.enabled=true
 #   --set enableLBIPAM=true   # already on in this cluster
 #
+# Cilium 1.20+ watches cilium.io/v2 for CiliumLoadBalancerIPPool
+# (v2alpha1 objects are ignored by LB-IPAM).
+#
 # Then: kubectl apply -f examples/proxmox/apps/cilium-ip.yaml
 #
-# Note: Cilium L2 announcement on this dual-stack lab often elects a node that
-# answers ARP but does not hairpin VIP TCP. Until that is solid, keep the VIP
-# as a /32 alias on the ingress backend node (see pertisk-lb-vip.service on
-# k8s-rust-worker-1: `ip addr replace 10.1.1.119/32 dev eth0`).
-apiVersion: cilium.io/v2alpha1
+# Note: if L2 ARP elects a node that does not hairpin VIP TCP, keep the VIP
+# as a /32 alias on the ingress node:
+#   ip addr replace 10.1.1.119/32 dev eth0
+apiVersion: cilium.io/v2
 kind: CiliumLoadBalancerIPPool
 metadata:
   name: default-pool
@@ -19,3 +21,16 @@ spec:
     - cidr: 10.1.1.119/32
     - cidr: 2405:9800:b900:cb67:be24:11ff:fea1:5099/128
   disabled: false
+---
+apiVersion: cilium.io/v2alpha1
+kind: CiliumL2AnnouncementPolicy
+metadata:
+  name: default-l2
+spec:
+  loadBalancerIPs: true
+  interfaces:
+    - ^eth[0-9]+
+  nodeSelector:
+    matchExpressions:
+      - key: node-role.kubernetes.io/control-plane
+        operator: DoesNotExist

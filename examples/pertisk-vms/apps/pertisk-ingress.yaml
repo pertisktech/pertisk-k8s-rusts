@@ -368,6 +368,6 @@ gatewayClassResource:
 adminIngress:
   enabled: true
   # -- Hostname for the management UI (viewer-only dashboard)
-  host: admin.rust.pertisk.com
+  host: admin.rust.thaidevops.co
   # -- Optional: Secret (type kubernetes.io/tls) in release namespace for HTTPS. Leave empty for HTTP only.
   tlsSecretName: "admin-rust-tls"
