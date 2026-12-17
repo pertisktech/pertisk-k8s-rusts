@@ -342,8 +342,8 @@ hostNetwork: true
 dnsPolicy: ClusterFirstWithHostNet
 
 # -- Node selector for pod placement (VIP lives on worker-1; keep ingress co-located)
-nodeSelector:
-  kubernetes.io/hostname: k8s-rust-worker-1
+#nodeSelector:
+  #kubernetes.io/hostname: k8s-rust-worker-1
 
 # -- Tolerations for pod assignment
 tolerations: []

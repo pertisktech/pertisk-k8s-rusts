@@ -9,10 +9,11 @@ use clap::{Parser, Subcommand};
 #[command(name = "kubectl", about = "Talk to the native HTTP/3 Kubernetes API")]
 struct Cli {
     /// kubeconfig path. Defaults to $KUBECONFIG, then ~/.kube/config, then kubernetes/admin.conf.
-    #[arg(long)]
+    #[arg(long, global = true)]
     kubeconfig: Option<PathBuf>,
     /// The name of the kubeconfig context to use.
-    #[arg(long)]
+    /// Global so IDE/tooling forms like `kubectl exec --context NAME ...` parse.
+    #[arg(long, global = true)]
     context: Option<String>,
     #[command(subcommand)]
     command: Command,
@@ -233,7 +234,11 @@ fn main() {
         println!("{}", k8s_component::version_text(k8s_component::Component::Kubectl));
         return;
     }
-    let cli = Cli::parse();
+    // Upstream kubectl accepts globals anywhere; clap only sees them before the
+    // subcommand unless marked global. Hoist common IDE forms like
+    // `kubectl -n kube-system exec ...` so -n is not rejected as an unknown top-level flag.
+    let args = hoist_global_flags(args);
+    let cli = Cli::parse_from(std::iter::once(String::from("kubectl")).chain(args));
     let kubeconfig = cli
         .kubeconfig
         .or_else(resolve_kubeconfig_env)
@@ -555,6 +560,72 @@ fn listen_forward(
         socket.write_all(&response).map_err(|err| err.to_string())?;
     }
     Ok(())
+}
+
+/// Move `-n` / `--namespace` that appear before the subcommand to just after it.
+/// Upstream kubectl accepts `kubectl -n ns exec ...`; clap rejects unknown top-level `-n`.
+fn hoist_global_flags(args: Vec<String>) -> Vec<String> {
+    const COMMANDS: &[&str] = &[
+        "version",
+        "get",
+        "top",
+        "scale",
+        "rollout",
+        "label",
+        "annotate",
+        "run",
+        "expose",
+        "cordon",
+        "uncordon",
+        "cluster-info",
+        "api-resources",
+        "api-versions",
+        "config",
+        "auth",
+        "apply",
+        "patch",
+        "delete",
+        "describe",
+        "create",
+        "logs",
+        "port-forward",
+        "exec",
+        "help",
+    ];
+    let Some(cmd_idx) = args.iter().position(|a| COMMANDS.contains(&a.as_str())) else {
+        return args;
+    };
+
+    let mut before = Vec::new();
+    let mut moved_ns = Vec::new();
+    let mut i = 0;
+    while i < cmd_idx {
+        let arg = &args[i];
+        if arg == "-n" || arg == "--namespace" {
+            moved_ns.push(arg.clone());
+            if i + 1 < cmd_idx && !args[i + 1].starts_with('-') {
+                moved_ns.push(args[i + 1].clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--namespace=") {
+            moved_ns.push("--namespace".into());
+            moved_ns.push(value.to_string());
+            i += 1;
+            continue;
+        }
+        before.push(arg.clone());
+        i += 1;
+    }
+
+    let mut out = before;
+    out.push(args[cmd_idx].clone());
+    out.extend(moved_ns);
+    out.extend(args[cmd_idx + 1..].iter().cloned());
+    out
 }
 
 /// Default kubeconfig when neither `--kubeconfig` nor `$KUBECONFIG` is set:
