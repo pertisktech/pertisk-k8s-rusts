@@ -65,6 +65,10 @@ pub enum ExecChannel {
 
 pub struct ChannelSession {
     command: Vec<String>,
+    /// From `tty=true` on the exec open query — allocate a PTY in the container.
+    tty: bool,
+    /// From `stdin=true` on the exec open query — keep container stdin open.
+    stdin: bool,
     state: Mutex<SessionState>,
     resize: Mutex<String>,
     ready: Condvar,
@@ -76,9 +80,11 @@ struct SessionState {
 }
 
 impl ChannelSession {
-    pub fn new(command: Vec<String>) -> Self {
+    pub fn new(command: Vec<String>, tty: bool, stdin: bool) -> Self {
         Self {
             command,
+            tty,
+            stdin,
             state: Mutex::new(SessionState {
                 output: None,
                 stdin_sent: false,
@@ -90,6 +96,14 @@ impl ChannelSession {
 
     pub fn command(&self) -> &[String] {
         &self.command
+    }
+
+    pub fn tty(&self) -> bool {
+        self.tty
+    }
+
+    pub fn stdin(&self) -> bool {
+        self.stdin
     }
 
     pub fn accept_stdin(&self) -> bool {
@@ -197,6 +211,14 @@ pub fn query_container(query: &str) -> Option<String> {
     query_value(query, "container")
 }
 
+/// Kubernetes remotecommand boolean query flags (`tty=true`, `stdin=true`, …).
+pub fn query_flag(query: &str, key: &str) -> bool {
+    matches!(
+        query_value(query, key).as_deref(),
+        Some("1" | "true" | "True" | "TRUE" | "yes" | "Yes")
+    )
+}
+
 fn query_value(query: &str, key: &str) -> Option<String> {
     query.split('&').find_map(|pair| {
         let (name, value) = pair.split_once('=')?;
@@ -254,7 +276,22 @@ pub fn exec_query(command: &[String]) -> String {
 }
 
 pub fn exec_query_with_container(command: &[String], container: Option<&str>) -> String {
+    exec_query_options(command, container, false, false)
+}
+
+pub fn exec_query_options(
+    command: &[String],
+    container: Option<&str>,
+    stdin: bool,
+    tty: bool,
+) -> String {
     let mut parts = Vec::new();
+    if stdin {
+        parts.push("stdin=true".into());
+    }
+    if tty {
+        parts.push("tty=true".into());
+    }
     if let Some(container) = container.filter(|name| !name.is_empty()) {
         parts.push(format!("container={}", percent_encode(container)));
     }
@@ -389,5 +426,17 @@ mod tests {
     fn spdy_is_refused_before_a_process_starts() {
         let err = check_protocol(Some("v4.channel.k8s.io")).unwrap_err();
         assert!(err.contains("SPDY"), "{err}");
+    }
+
+    #[test]
+    fn query_flags_and_tty_options() {
+        assert!(query_flag("tty=true&stdin=true", "tty"));
+        assert!(query_flag("stdin=1", "stdin"));
+        assert!(!query_flag("tty=false", "tty"));
+        let q = exec_query_options(&["sh".into()], Some("c1"), true, true);
+        assert!(q.contains("stdin=true"));
+        assert!(q.contains("tty=true"));
+        assert!(q.contains("container=c1"));
+        assert!(q.contains("command=sh"));
     }
 }

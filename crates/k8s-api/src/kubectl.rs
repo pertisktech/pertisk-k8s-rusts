@@ -263,6 +263,108 @@ pub fn label_or_annotate(
     Ok(format!("{kind}/{name} {verb}"))
 }
 
+/// Create a node debugger pod (host `/` at `/host`). Returns the pod name.
+/// Used by `kubectl debug node/NAME`. With `sysadmin`, the pod is privileged.
+pub fn debug_node_pod(
+    kubeconfig: &Path,
+    namespace: &str,
+    node: &str,
+    image: &str,
+    profile: &str,
+) -> Result<String, ApiError> {
+    let client = Client::from_kubeconfig_file(kubeconfig)?;
+    // Confirm the node exists before scheduling the debugger.
+    let _ = client.get_json(&format!("/api/v1/nodes/{node}"))?;
+    let suffix = debug_suffix();
+    let name = format!("node-debugger-{node}-{suffix}");
+    let privileged = matches!(profile, "sysadmin" | "netadmin");
+    let host_network = matches!(profile, "sysadmin" | "netadmin");
+    let pod = json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+            "name": name,
+            "namespace": namespace,
+            "labels": {
+                "app.kubernetes.io/managed-by": "kubectl-debug"
+            }
+        },
+        "spec": {
+            "nodeName": node,
+            "hostPID": true,
+            "hostIPC": true,
+            "hostNetwork": host_network,
+            "restartPolicy": "Never",
+            "tolerations": [{ "operator": "Exists" }],
+            "containers": [{
+                "name": "debugger",
+                "image": image,
+                "command": ["sleep", "infinity"],
+                "securityContext": { "privileged": privileged },
+                "volumeMounts": [{
+                    "name": "host-root",
+                    "mountPath": "/host"
+                }]
+            }],
+            "volumes": [{
+                "name": "host-root",
+                "hostPath": { "path": "/" }
+            }]
+        }
+    });
+    let path = format!("/api/v1/namespaces/{namespace}/pods/{name}");
+    client.put_json(&path, &pod)?;
+    wait_pod_running(&client, namespace, &name, Duration::from_secs(90))?;
+    Ok(name)
+}
+
+fn debug_suffix() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    const ALPH: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let mut out = String::with_capacity(5);
+    let mut n = nanos;
+    for _ in 0..5 {
+        out.push(ALPH[(n as usize) % ALPH.len()] as char);
+        n /= ALPH.len() as u32;
+        if n == 0 {
+            n = nanos ^ out.len() as u32;
+        }
+    }
+    out
+}
+
+fn wait_pod_running(
+    client: &Client,
+    namespace: &str,
+    name: &str,
+    timeout: Duration,
+) -> Result<(), ApiError> {
+    let path = format!("/api/v1/namespaces/{namespace}/pods/{name}");
+    let start = std::time::Instant::now();
+    loop {
+        let pod = client.get_json(&path)?;
+        let phase = pod["status"]["phase"].as_str().unwrap_or("");
+        if phase == "Running" {
+            return Ok(());
+        }
+        if phase == "Failed" || phase == "Succeeded" {
+            return Err(ApiError::message(format!(
+                "debug pod {namespace}/{name} ended in phase {phase}"
+            )));
+        }
+        if start.elapsed() > timeout {
+            return Err(ApiError::message(format!(
+                "timed out waiting for debug pod {namespace}/{name} to run (phase={phase})"
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(400));
+    }
+}
+
 pub fn run_pod(
     kubeconfig: &Path,
     namespace: &str,

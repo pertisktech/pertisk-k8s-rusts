@@ -1993,11 +1993,16 @@ async fn exec_stream(
             return (400, "text/plain", b"command is required\n".to_vec());
         }
         let id = service.next_exec.fetch_add(1, Ordering::Relaxed);
+        let tty = exec::query_flag(query, "tty");
+        let stdin = exec::query_flag(query, "stdin");
         service
             .exec_sessions
             .lock()
             .unwrap_or_else(|err| err.into_inner())
-            .insert(id, Arc::new(exec::ChannelSession::new(command)));
+            .insert(
+                id,
+                Arc::new(exec::ChannelSession::new(command, tty, stdin)),
+            );
         return (200, "text/plain", id.to_string().into_bytes());
     }
     let Some(id) = exec::session_id(query) else {
@@ -2047,9 +2052,20 @@ async fn exec_stream(
                 let ns = namespace.to_string();
                 let pod = name.to_string();
                 let container = exec::query_container(query);
+                let tty = session.tty() || exec::query_flag(query, "tty");
+                let interactive =
+                    session.stdin() || exec::query_flag(query, "stdin") || tty;
                 // Kubelet must exec into the container runtime — never the host.
                 match tokio::task::spawn_blocking(move || {
-                    crate::cri::exec_in_pod(&ns, &pod, container.as_deref(), &command, &body)
+                    crate::cri::exec_in_pod_opts(
+                        &ns,
+                        &pod,
+                        container.as_deref(),
+                        &command,
+                        &body,
+                        tty,
+                        interactive,
+                    )
                 })
                 .await
                 {

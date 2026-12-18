@@ -183,6 +183,33 @@ enum Command {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
+    /// Create an ephemeral debug pod on a node (`node/NAME`) and optionally attach.
+    Debug {
+        /// Target, e.g. `node/k8s-rust-master`.
+        target: String,
+        #[arg(short = 'n', long, default_value = "default")]
+        namespace: String,
+        #[arg(long, default_value = "busybox")]
+        image: String,
+        /// Debugging profile: `legacy`, `general`, `netadmin`, or `sysadmin`.
+        #[arg(long, default_value = "legacy")]
+        profile: String,
+        #[arg(short = 'i', long = "stdin", default_value_t = false)]
+        stdin: bool,
+        #[arg(short = 't', long = "tty", default_value_t = false)]
+        tty: bool,
+        /// Quiet: skip the "Creating debugging pod …" banner (IDE/tooling).
+        #[arg(short = 'q', long = "quiet", default_value_t = false)]
+        quiet: bool,
+        /// Attach and run the command after the pod is Ready (default true).
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        attach: bool,
+        /// Delete the debug pod when the session ends (default true).
+        #[arg(long = "rm", default_value_t = true, action = clap::ArgAction::Set)]
+        rm: bool,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -454,8 +481,8 @@ fn main() {
             namespace,
             pod,
             container,
-            stdin: _,
-            tty: _,
+            stdin,
+            tty,
             command,
         } => {
             let client = match k8s_api::Client::from_kubeconfig_file(&kubeconfig) {
@@ -465,13 +492,101 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-            match client.exec_pod_in_container(
+            match client.exec_pod_in_container_opts(
                 &namespace,
                 &pod,
                 container.as_deref(),
                 &command,
                 k8s_api::native_exec_protocol(),
+                stdin || tty,
+                tty,
             ) {
+                Ok(output) => {
+                    let _ = std::io::Write::write_all(&mut std::io::stdout(), &output.stdout);
+                    let _ = std::io::Write::write_all(&mut std::io::stderr(), &output.stderr);
+                    if !output.message.is_empty() {
+                        eprintln!("{}", output.message);
+                    }
+                    std::process::exit(output.code.into());
+                }
+                Err(err) => {
+                    eprintln!("kubectl: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Command::Debug {
+            target,
+            namespace,
+            image,
+            profile,
+            stdin: debug_stdin,
+            tty: debug_tty,
+            quiet,
+            attach,
+            rm,
+            command,
+        } => {
+            let Some(node) = target.strip_prefix("node/") else {
+                eprintln!(
+                    "kubectl: debug currently supports node/NAME only (got {target})"
+                );
+                std::process::exit(1);
+            };
+            if node.is_empty() {
+                eprintln!("kubectl: debug node/NAME requires a node name");
+                std::process::exit(1);
+            }
+            let pod_name = match k8s_api::debug_node_pod(
+                &kubeconfig,
+                &namespace,
+                node,
+                &image,
+                &profile,
+            ) {
+                Ok(name) => name,
+                Err(err) => {
+                    eprintln!("kubectl: {err}");
+                    std::process::exit(1);
+                }
+            };
+            if !quiet {
+                eprintln!(
+                    "Creating debugging pod {pod_name} with container debugger on node {node}."
+                );
+            }
+            if !attach {
+                println!("{pod_name}");
+                return;
+            }
+            let command = if command.is_empty() {
+                vec!["sh".into()]
+            } else {
+                command
+            };
+            let client = match k8s_api::Client::from_kubeconfig_file(&kubeconfig) {
+                Ok(client) => client,
+                Err(err) => {
+                    eprintln!("kubectl: {err}");
+                    if rm {
+                        let _ = k8s_api::delete(&kubeconfig, "pod", &namespace, &pod_name);
+                    }
+                    std::process::exit(1);
+                }
+            };
+            let exec_result = client.exec_pod_in_container_opts(
+                &namespace,
+                &pod_name,
+                Some("debugger"),
+                &command,
+                k8s_api::native_exec_protocol(),
+                true,
+                debug_tty || debug_stdin,
+            );
+            if rm {
+                let _ = k8s_api::delete(&kubeconfig, "pod", &namespace, &pod_name);
+            }
+            match exec_result {
                 Ok(output) => {
                     let _ = std::io::Write::write_all(&mut std::io::stdout(), &output.stdout);
                     let _ = std::io::Write::write_all(&mut std::io::stderr(), &output.stderr);
@@ -590,6 +705,7 @@ fn hoist_global_flags(args: Vec<String>) -> Vec<String> {
         "logs",
         "port-forward",
         "exec",
+        "debug",
         "help",
     ];
     let Some(cmd_idx) = args.iter().position(|a| COMMANDS.contains(&a.as_str())) else {

@@ -202,9 +202,22 @@ impl Client {
         command: &[String],
         protocol: &str,
     ) -> Result<crate::exec::ExecOutput, ApiError> {
+        self.exec_pod_in_container_opts(namespace, name, container, command, protocol, false, false)
+    }
+
+    pub fn exec_pod_in_container_opts(
+        &self,
+        namespace: &str,
+        name: &str,
+        container: Option<&str>,
+        command: &[String],
+        protocol: &str,
+        stdin: bool,
+        tty: bool,
+    ) -> Result<crate::exec::ExecOutput, ApiError> {
         let path = format!(
             "/api/v1/namespaces/{namespace}/pods/{name}/exec?{}",
-            crate::exec::exec_query_with_container(command, container)
+            crate::exec::exec_query_options(command, container, stdin, tty)
         );
         self.open_exec_streams(&path, protocol)
     }

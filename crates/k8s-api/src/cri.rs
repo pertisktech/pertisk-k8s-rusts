@@ -1602,6 +1602,32 @@ pub fn exec_in_pod(
     argv: &[String],
     stdin: &[u8],
 ) -> ExecOutput {
+    exec_in_pod_with_tty(namespace, pod_name, container, argv, stdin, false)
+}
+
+/// Like [`exec_in_pod`], with remotecommand `stdin` / `tty` flags.
+/// `tty` allocates a PTY so interactive shells get job control (without it,
+/// `bash -il` prints "Inappropriate ioctl for device" / "no job control").
+pub fn exec_in_pod_with_tty(
+    namespace: &str,
+    pod_name: &str,
+    container: Option<&str>,
+    argv: &[String],
+    stdin: &[u8],
+    tty: bool,
+) -> ExecOutput {
+    exec_in_pod_opts(namespace, pod_name, container, argv, stdin, tty, tty)
+}
+
+pub fn exec_in_pod_opts(
+    namespace: &str,
+    pod_name: &str,
+    container: Option<&str>,
+    argv: &[String],
+    stdin: &[u8],
+    tty: bool,
+    interactive: bool,
+) -> ExecOutput {
     if argv.is_empty() {
         return ExecOutput {
             stdout: Vec::new(),
@@ -1622,9 +1648,11 @@ pub fn exec_in_pod(
         };
     };
     match host.runtime {
-        Runtime::Containerd | Runtime::CriO => exec_via_crictl(&cname, argv, stdin),
-        Runtime::Docker => exec_via_engine("docker", &cname, argv, stdin),
-        Runtime::Podman => exec_via_engine("podman", &cname, argv, stdin),
+        Runtime::Containerd | Runtime::CriO => {
+            exec_via_crictl(&cname, argv, stdin, tty, interactive)
+        }
+        Runtime::Docker => exec_via_engine("docker", &cname, argv, stdin, tty, interactive),
+        Runtime::Podman => exec_via_engine("podman", &cname, argv, stdin, tty, interactive),
     }
 }
 
@@ -1643,7 +1671,13 @@ fn resolve_runtime_container_name(
     format!("k8s-{namespace}-{pod_name}")
 }
 
-fn exec_via_crictl(cname: &str, argv: &[String], stdin: &[u8]) -> ExecOutput {
+fn exec_via_crictl(
+    cname: &str,
+    argv: &[String],
+    stdin: &[u8],
+    tty: bool,
+    interactive: bool,
+) -> ExecOutput {
     let Some(id) = capture("crictl", &["ps", "-a", "--name", cname, "-q"]) else {
         return ExecOutput {
             stdout: Vec::new(),
@@ -1655,19 +1689,34 @@ fn exec_via_crictl(cname: &str, argv: &[String], stdin: &[u8]) -> ExecOutput {
     };
     let mut cmd = Command::new("crictl");
     cmd.arg("exec");
-    if !stdin.is_empty() {
+    // Interactive shells need -i even when the initial stdin body is empty;
+    // -t allocates a PTY so bash can set the process group / job control.
+    if interactive || tty || !stdin.is_empty() {
         cmd.arg("-i");
+    }
+    if tty {
+        cmd.arg("-t");
     }
     cmd.arg(&id);
     cmd.args(argv);
     run_exec_command(cmd, stdin)
 }
 
-fn exec_via_engine(bin: &str, cname: &str, argv: &[String], stdin: &[u8]) -> ExecOutput {
+fn exec_via_engine(
+    bin: &str,
+    cname: &str,
+    argv: &[String],
+    stdin: &[u8],
+    tty: bool,
+    interactive: bool,
+) -> ExecOutput {
     let mut cmd = Command::new(bin);
     cmd.arg("exec");
-    if !stdin.is_empty() {
+    if interactive || tty || !stdin.is_empty() {
         cmd.arg("-i");
+    }
+    if tty {
+        cmd.arg("-t");
     }
     cmd.arg(cname);
     cmd.args(argv);
