@@ -99,8 +99,9 @@ pub fn spawn_background_with_tcp(
         let ca_pem = config.client_ca_pem.clone();
         let ca_key_pem = config.ca_key_pem.clone();
         let shutdown_for_service = shutdown_rx.clone();
+        // Prefer HTTP/1.1 so kube-rs WebSocket exec can Upgrade (H2 cannot).
         let tcp_tls = if allow_tcp {
-            match tls_server_config(&config, vec![b"h2".to_vec(), b"http/1.1".to_vec()]) {
+            match tls_server_config(&config, vec![b"http/1.1".to_vec(), b"h2".to_vec()]) {
                 Ok(tls) => Some(tokio_rustls::TlsAcceptor::from(Arc::new(tls))),
                 Err(err) => {
                     let _ = ready_tx.send(Err(err));
@@ -1009,6 +1010,7 @@ async fn serve_h1_connection(
     let mut protocol = None;
     let mut accept = None;
     let mut connection_close = false;
+    let mut headers: Vec<(String, String)> = Vec::new();
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).await.map_err(ApiError::message)? == 0 {
@@ -1019,19 +1021,65 @@ async fn serve_h1_connection(
             break;
         }
         if let Some((k, v)) = trimmed.split_once(':') {
-            let v = v.trim();
+            let k = k.trim().to_string();
+            let v = v.trim().to_string();
             if k.eq_ignore_ascii_case("content-length") {
                 content_length = v.parse().unwrap_or(0).min(4 * 1024 * 1024);
             } else if k.eq_ignore_ascii_case("authorization") {
-                authorization = Some(v.to_string());
+                authorization = Some(v.clone());
             } else if k.eq_ignore_ascii_case(PROTOCOL_HEADER) {
-                protocol = Some(v.to_string());
+                protocol = Some(v.clone());
             } else if k.eq_ignore_ascii_case("accept") {
-                accept = Some(v.to_string());
-            } else if k.eq_ignore_ascii_case("connection") && v.eq_ignore_ascii_case("close") {
-                connection_close = true;
+                accept = Some(v.clone());
+            } else if k.eq_ignore_ascii_case("connection") {
+                if v.eq_ignore_ascii_case("close") {
+                    connection_close = true;
+                }
             }
+            headers.push((k, v));
         }
+    }
+    let lower_path = path.to_ascii_lowercase();
+    let is_exec = lower_path.ends_with("/exec") || lower_path.ends_with("/attach");
+    if is_exec && crate::gateway_ws::is_websocket_upgrade(&headers) {
+        let key = crate::gateway_ws::header_value(&headers, "sec-websocket-key")
+            .ok_or_else(|| ApiError::message("missing Sec-WebSocket-Key"))?
+            .to_string();
+        let protocols = crate::gateway_ws::header_value(&headers, "sec-websocket-protocol")
+            .unwrap_or("")
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>();
+        drop(reader);
+        let who = request_user_label(cert_user.as_ref(), authorization.as_deref(), &service);
+        eprintln!("[HTTP/1.1 TCP] WS exec {raw_target} user={who}");
+        // Drive the channel protocol in-process (no loopback QUIC / admin.conf).
+        let svc = service.clone();
+        return crate::gateway_ws::handle_exec_websocket_with_exchange(
+            move |method, full, body| {
+                let svc = svc.clone();
+                async move {
+                    let (p, q) = full.split_once('?').unwrap_or((full.as_str(), ""));
+                    let (status, _ct, resp) = handle_pod(
+                        &svc,
+                        &method,
+                        p,
+                        q,
+                        Some(exec::native_protocol()),
+                        &body,
+                    )
+                    .await;
+                    Ok((status, resp))
+                }
+            },
+            tls,
+            &path,
+            &query,
+            &key,
+            &protocols,
+        )
+        .await;
     }
     let mut body = vec![0u8; content_length];
     if content_length > 0 {
@@ -1916,8 +1964,17 @@ async fn handle_pod(
                 ],
                 exec::PodAction::Log => Vec::new(),
             };
+            // Exec/attach hold the kubelet request open for the life of the
+            // remote command (interactive shells). Logs/port-forward stay short.
+            let proxy_timeout = match action {
+                exec::PodAction::Exec | exec::PodAction::Attach => {
+                    std::time::Duration::from_secs(60 * 60)
+                }
+                exec::PodAction::PortForward => std::time::Duration::from_secs(120),
+                exec::PodAction::Log => std::time::Duration::from_secs(30),
+            };
             match tokio::time::timeout(
-                std::time::Duration::from_secs(8),
+                proxy_timeout,
                 client.exchange(method, &forwarded, stdin, &headers),
             )
             .await
@@ -2038,6 +2095,51 @@ async fn exec_stream(
             if !session.accept_stdin() {
                 return (409, "text/plain", b"stdin was already sent\n".to_vec());
             }
+            // Interactive: keep a live CRI process and stream stdin/stdout.
+            if session.interactive() && !session.command().is_empty() {
+                if session.is_live() {
+                    let body = stdin.to_vec();
+                    let wrote = session.with_live(|live| live.write_stdin(&body));
+                    return match wrote {
+                        Some(Ok(())) => (200, "application/octet-stream", Vec::new()),
+                        Some(Err(err)) => (500, "text/plain", format!("{err}\n").into_bytes()),
+                        None => (404, "text/plain", b"live exec missing\n".to_vec()),
+                    };
+                }
+                let command = session.command().to_vec();
+                let body = stdin.to_vec();
+                let ns = namespace.to_string();
+                let pod = name.to_string();
+                let container = exec::query_container(query);
+                let tty = session.tty() || exec::query_flag(query, "tty");
+                let started = match tokio::task::spawn_blocking(move || {
+                    crate::cri::start_exec_in_pod(
+                        &ns,
+                        &pod,
+                        container.as_deref(),
+                        &command,
+                        tty,
+                    )
+                })
+                .await
+                {
+                    Ok(Ok(mut live)) => {
+                        if !body.is_empty() {
+                            let _ = live.write_stdin(&body);
+                        }
+                        Ok(live)
+                    }
+                    Ok(Err(err)) => Err(err),
+                    Err(err) => Err(err.to_string()),
+                };
+                return match started {
+                    Ok(live) => {
+                        session.set_live(live);
+                        (200, "application/octet-stream", Vec::new())
+                    }
+                    Err(err) => (500, "text/plain", format!("{err}\n").into_bytes()),
+                };
+            }
             let output = if session.command().is_empty() {
                 exec::ExecOutput {
                     stdout: pod_log_bytes(service, namespace, name),
@@ -2055,7 +2157,6 @@ async fn exec_stream(
                 let tty = session.tty() || exec::query_flag(query, "tty");
                 let interactive =
                     session.stdin() || exec::query_flag(query, "stdin") || tty;
-                // Kubelet must exec into the container runtime — never the host.
                 match tokio::task::spawn_blocking(move || {
                     crate::cri::exec_in_pod_opts(
                         &ns,
@@ -2091,6 +2192,39 @@ async fn exec_stream(
         | exec::ExecChannel::Close => {
             if method != "GET" {
                 return (405, "text/plain", b"this exec stream requires GET\n".to_vec());
+            }
+            if session.is_live() {
+                if channel == exec::ExecChannel::Close {
+                    let output = match session.take_live() {
+                        Some(live) => live.finish(),
+                        None => exec::ExecOutput {
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                            message: String::new(),
+                            code: 0,
+                            resize: String::new(),
+                        },
+                    };
+                    remember_output(service, namespace, name, &output);
+                    session.finish(output.clone());
+                    service
+                        .exec_sessions
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .remove(&id);
+                    return (200, "application/octet-stream", vec![output.code]);
+                }
+                let polled = match channel {
+                    exec::ExecChannel::StdOut => session.with_live(|live| live.poll_stdout()),
+                    exec::ExecChannel::StdErr => session.with_live(|live| live.poll_stderr()),
+                    exec::ExecChannel::Error => Some(Ok((Vec::new(), false))),
+                    _ => None,
+                };
+                return match polled {
+                    Some(Ok((body, _done))) => (200, "application/octet-stream", body),
+                    Some(Err(err)) => (500, "text/plain", format!("{err}\n").into_bytes()),
+                    None => (404, "text/plain", b"live exec missing\n".to_vec()),
+                };
             }
             let output = match session.wait() {
                 Ok(output) => output,

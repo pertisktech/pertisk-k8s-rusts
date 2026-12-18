@@ -69,6 +69,8 @@ pub struct ChannelSession {
     tty: bool,
     /// From `stdin=true` on the exec open query — keep container stdin open.
     stdin: bool,
+    /// Interactive live process (WebSocket / streaming `-it`).
+    live: Mutex<Option<crate::cri::LiveExec>>,
     state: Mutex<SessionState>,
     resize: Mutex<String>,
     ready: Condvar,
@@ -77,6 +79,7 @@ pub struct ChannelSession {
 struct SessionState {
     output: Option<ExecOutput>,
     stdin_sent: bool,
+    live: bool,
 }
 
 impl ChannelSession {
@@ -85,9 +88,11 @@ impl ChannelSession {
             command,
             tty,
             stdin,
+            live: Mutex::new(None),
             state: Mutex::new(SessionState {
                 output: None,
                 stdin_sent: false,
+                live: false,
             }),
             resize: Mutex::new(String::new()),
             ready: Condvar::new(),
@@ -106,13 +111,47 @@ impl ChannelSession {
         self.stdin
     }
 
+    pub fn is_live(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .live
+    }
+
+    pub fn interactive(&self) -> bool {
+        self.tty || self.stdin
+    }
+
     pub fn accept_stdin(&self) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        if state.live {
+            return true;
+        }
         if state.stdin_sent {
             return false;
         }
         state.stdin_sent = true;
         true
+    }
+
+    pub fn set_live(&self, exec: crate::cri::LiveExec) {
+        {
+            let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+            state.live = true;
+            state.stdin_sent = true;
+        }
+        *self.live.lock().unwrap_or_else(|err| err.into_inner()) = Some(exec);
+    }
+
+    pub fn with_live<R>(&self, f: impl FnOnce(&mut crate::cri::LiveExec) -> R) -> Option<R> {
+        let mut guard = self.live.lock().unwrap_or_else(|err| err.into_inner());
+        guard.as_mut().map(f)
+    }
+
+    pub fn take_live(&self) -> Option<crate::cri::LiveExec> {
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        state.live = false;
+        self.live.lock().unwrap_or_else(|err| err.into_inner()).take()
     }
 
     pub fn finish(&self, mut output: ExecOutput) {
@@ -135,9 +174,13 @@ impl ChannelSession {
 
     pub fn wait(&self) -> Result<ExecOutput, String> {
         let state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        // Interactive shells (and slow CRI exec) can run far longer than a few
+        // seconds; the client/apiserver cancel the HTTP request when they give up.
         let (state, timeout) = self
             .ready
-            .wait_timeout_while(state, Duration::from_secs(8), |state| state.output.is_none())
+            .wait_timeout_while(state, Duration::from_secs(60 * 60), |state| {
+                state.output.is_none()
+            })
             .unwrap_or_else(|err| err.into_inner());
         if timeout.timed_out() {
             return Err("exec stream timed out waiting for the process".into());

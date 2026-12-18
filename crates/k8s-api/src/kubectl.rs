@@ -299,7 +299,8 @@ pub fn debug_node_pod(
             "containers": [{
                 "name": "debugger",
                 "image": image,
-                "command": ["sleep", "infinity"],
+                // busybox/alpine `sleep` may not accept `infinity`.
+                "command": ["sleep", "365d"],
                 "securityContext": { "privileged": privileged },
                 "volumeMounts": [{
                     "name": "host-root",
@@ -348,7 +349,14 @@ fn wait_pod_running(
     loop {
         let pod = client.get_json(&path)?;
         let phase = pod["status"]["phase"].as_str().unwrap_or("");
-        if phase == "Running" {
+        let ready = pod["status"]["containerStatuses"]
+            .as_array()
+            .map(|statuses| {
+                !statuses.is_empty()
+                    && statuses.iter().all(|status| status["ready"].as_bool() == Some(true))
+            })
+            .unwrap_or(false);
+        if phase == "Running" && ready {
             return Ok(());
         }
         if phase == "Failed" || phase == "Succeeded" {
@@ -358,7 +366,7 @@ fn wait_pod_running(
         }
         if start.elapsed() > timeout {
             return Err(ApiError::message(format!(
-                "timed out waiting for debug pod {namespace}/{name} to run (phase={phase})"
+                "timed out waiting for debug pod {namespace}/{name} to run (phase={phase}, ready={ready})"
             )));
         }
         std::thread::sleep(Duration::from_millis(400));

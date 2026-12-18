@@ -252,8 +252,10 @@ impl Client {
             .build()
             .map_err(ApiError::message)?;
         runtime.block_on(async move {
+            // Match apiserver→kubelet exec proxy budget so interactive shells
+            // are not cut off by the client first.
             tokio::time::timeout(
-                Duration::from_secs(15),
+                Duration::from_secs(60 * 60),
                 exec_channels(addr, &server_name, tls, &path, &protocol),
             )
             .await

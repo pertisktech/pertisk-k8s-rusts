@@ -8,7 +8,8 @@ SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 # Prefer fresh Linux bins from the proxmox primary build host when present.
 BIN_SRC=${BIN_SRC:-10.1.1.39}
 NODES_CP=(10.1.1.12 10.1.1.242 10.1.1.15)
-NODES_W=(10.1.1.241 10.1.1.16 10.1.1.244)
+# Workers as of cluster: worker-1=.11 worker-2=.16 worker-3=.13
+NODES_W=(10.1.1.11 10.1.1.16 10.1.1.13)
 ALL=("${NODES_CP[@]}" "${NODES_W[@]}")
 NAMES_CP=(k8s-rust-master-1 k8s-rust-master-2 k8s-rust-master-3)
 NAMES_W=(k8s-rust-worker-1 k8s-rust-worker-2 k8s-rust-worker-3)

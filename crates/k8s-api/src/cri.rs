@@ -7,9 +7,10 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -1761,6 +1762,195 @@ fn run_exec_command(mut cmd: Command, stdin: &[u8]) -> ExecOutput {
             resize: String::new(),
         },
     }
+}
+
+/// Long-lived container exec used for interactive shells (WebSocket / `-it`).
+pub struct LiveExec {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: Option<ChildStdout>,
+    stderr: Option<ChildStderr>,
+    stdout_buf: Vec<u8>,
+    stderr_buf: Vec<u8>,
+    exit_code: Option<u8>,
+}
+
+impl LiveExec {
+    pub fn write_stdin(&mut self, data: &[u8]) -> Result<(), String> {
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Ok(());
+        };
+        stdin.write_all(data).map_err(|err| err.to_string())?;
+        stdin.flush().map_err(|err| err.to_string())
+    }
+
+    pub fn close_stdin(&mut self) {
+        self.stdin.take();
+    }
+
+    /// Read any pending stdout (non-blocking). Returns whether the process has exited.
+    pub fn poll_stdout(&mut self) -> Result<(Vec<u8>, bool), String> {
+        self.pump()?;
+        let out = std::mem::take(&mut self.stdout_buf);
+        Ok((out, self.exit_code.is_some()))
+    }
+
+    pub fn poll_stderr(&mut self) -> Result<(Vec<u8>, bool), String> {
+        self.pump()?;
+        let out = std::mem::take(&mut self.stderr_buf);
+        Ok((out, self.exit_code.is_some()))
+    }
+
+    pub fn finish(mut self) -> ExecOutput {
+        let _ = self.pump();
+        if self.exit_code.is_none() {
+            let _ = self.child.kill();
+            if let Ok(status) = self.child.wait() {
+                self.exit_code = Some(u8::try_from(status.code().unwrap_or(1)).unwrap_or(1));
+            }
+        }
+        let _ = self.pump();
+        ExecOutput {
+            stdout: std::mem::take(&mut self.stdout_buf),
+            stderr: std::mem::take(&mut self.stderr_buf),
+            message: String::new(),
+            code: self.exit_code.unwrap_or(1),
+            resize: String::new(),
+        }
+    }
+
+    fn pump(&mut self) -> Result<(), String> {
+        if let Some(stdout) = self.stdout.as_mut() {
+            let _ = read_available(stdout, &mut self.stdout_buf);
+        }
+        if let Some(stderr) = self.stderr.as_mut() {
+            let _ = read_available(stderr, &mut self.stderr_buf);
+        }
+        if self.exit_code.is_none() {
+            match self.child.try_wait() {
+                Ok(Some(status)) => {
+                    self.exit_code =
+                        Some(u8::try_from(status.code().unwrap_or(1)).unwrap_or(1));
+                    // Final drain after exit.
+                    std::thread::sleep(Duration::from_millis(20));
+                    if let Some(stdout) = self.stdout.as_mut() {
+                        let _ = read_available(stdout, &mut self.stdout_buf);
+                    }
+                    if let Some(stderr) = self.stderr.as_mut() {
+                        let _ = read_available(stderr, &mut self.stderr_buf);
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => return Err(err.to_string()),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn read_available(reader: &mut impl Read, out: &mut Vec<u8>) -> std::io::Result<()> {
+    let mut buf = [0u8; 4096];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+        if out.len() > 4 * 1024 * 1024 {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Start an interactive exec that stays alive for streaming stdin/stdout.
+pub fn start_exec_in_pod(
+    namespace: &str,
+    pod_name: &str,
+    container: Option<&str>,
+    argv: &[String],
+    tty: bool,
+) -> Result<LiveExec, String> {
+    if argv.is_empty() {
+        return Err("command is required".into());
+    }
+    let cname = resolve_runtime_container_name(namespace, pod_name, container);
+    let Some(host) = host_runtime() else {
+        return Err("no container runtime on this node".into());
+    };
+    let mut cmd = match host.runtime {
+        Runtime::Containerd | Runtime::CriO => {
+            let id = capture("crictl", &["ps", "-a", "--name", &cname, "-q"])
+                .ok_or_else(|| format!("container {cname} not found"))?;
+            let mut cmd = Command::new("crictl");
+            cmd.arg("exec").arg("-i");
+            if tty {
+                cmd.arg("-t");
+            }
+            cmd.arg(&id);
+            cmd.args(argv);
+            cmd
+        }
+        Runtime::Docker | Runtime::Podman => {
+            let bin = if host.runtime == Runtime::Docker {
+                "docker"
+            } else {
+                "podman"
+            };
+            let mut cmd = Command::new(bin);
+            cmd.arg("exec").arg("-i");
+            if tty {
+                cmd.arg("-t");
+            }
+            cmd.arg(&cname);
+            cmd.args(argv);
+            cmd
+        }
+    };
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|err| format!("exec: {err}"))?;
+    // Non-blocking stdout/stderr so poll_stdout does not stall the HTTP handler.
+    if let Some(out) = child.stdout.as_mut() {
+        set_nonblocking(out)?;
+    }
+    if let Some(err) = child.stderr.as_mut() {
+        set_nonblocking(err)?;
+    }
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    Ok(LiveExec {
+        child,
+        stdin,
+        stdout,
+        stderr,
+        stdout_buf: Vec::new(),
+        stderr_buf: Vec::new(),
+        exit_code: None,
+    })
+}
+
+#[cfg(unix)]
+fn set_nonblocking<T: std::os::unix::io::AsRawFd>(io: &T) -> Result<(), String> {
+    let fd = io.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err("fcntl F_GETFL failed".into());
+    }
+    let res = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    if res < 0 {
+        return Err("fcntl F_SETFL O_NONBLOCK failed".into());
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_nonblocking<T>(_io: &T) -> Result<(), String> {
+    Ok(())
 }
 
 /// Read CRI container logs for a pod (`/var/log/pods/...` or `/tmp/pertisk-cri/...`).

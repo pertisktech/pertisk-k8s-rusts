@@ -12,6 +12,7 @@ mod etcd;
 mod exec;
 mod forward;
 mod gateway;
+mod gateway_ws;
 mod images;
 mod kubeconfig;
 mod kubelet_sync;

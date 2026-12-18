@@ -289,57 +289,49 @@ async fn serve_h1(
     mut tls: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
     peer: SocketAddr,
 ) -> Result<(), ApiError> {
-    let mut reader = BufReader::new(&mut tls);
-    let mut request_line = String::new();
-    if reader
-        .read_line(&mut request_line)
-        .await
-        .map_err(ApiError::message)?
-        == 0
-    {
-        return Ok(());
-    }
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("GET").to_string();
-    let raw_target = parts.next().unwrap_or("/").to_string();
-    let mut content_length = 0usize;
+    let (method, raw_target, headers, content_length, mut pending) =
+        read_h1_head(&mut tls).await?;
     let mut authorization = None;
     let mut content_type = None;
     let mut accept = None;
-    loop {
-        let mut line = String::new();
-        if reader
-            .read_line(&mut line)
-            .await
-            .map_err(ApiError::message)?
-            == 0
-        {
-            break;
-        }
-        let trimmed = line.trim_end();
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            let k = k.trim();
-            let v = v.trim();
-            if k.eq_ignore_ascii_case("content-length") {
-                content_length = v.parse().unwrap_or(0);
-            } else if k.eq_ignore_ascii_case("authorization") {
-                authorization = Some(v.to_string());
-            } else if k.eq_ignore_ascii_case("content-type") {
-                content_type = Some(v.to_string());
-            } else if k.eq_ignore_ascii_case("accept") {
-                accept = Some(v.to_string());
-            }
+    for (k, v) in &headers {
+        if k.eq_ignore_ascii_case("authorization") {
+            authorization = Some(v.clone());
+        } else if k.eq_ignore_ascii_case("content-type") {
+            content_type = Some(v.clone());
+        } else if k.eq_ignore_ascii_case("accept") {
+            accept = Some(v.clone());
         }
     }
     let (path, query) = match raw_target.split_once('?') {
         Some((p, q)) => (p.to_string(), q.to_string()),
         None => (raw_target.clone(), String::new()),
     };
+    let lower_path = path.to_ascii_lowercase();
+    let is_exec = lower_path.ends_with("/exec") || lower_path.ends_with("/attach");
+    if is_exec && crate::gateway_ws::is_websocket_upgrade(&headers) {
+        let key = crate::gateway_ws::header_value(&headers, "sec-websocket-key")
+            .ok_or_else(|| ApiError::message("missing Sec-WebSocket-Key"))?
+            .to_string();
+        let protocols = crate::gateway_ws::header_value(&headers, "sec-websocket-protocol")
+            .unwrap_or("")
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>();
+        eprintln!("[gateway H1] WS exec {path}?{query} from={peer}");
+        return crate::gateway_ws::handle_exec_websocket(
+            upstream,
+            tls,
+            &path,
+            &query,
+            &key,
+            &protocols,
+        )
+        .await;
+    }
     if is_streaming_upgrade(&path, &query) {
-        let body = b"gateway does not proxy exec/attach/port-forward; use HTTP/3 clients\n";
+        let body = b"gateway does not proxy exec/attach/port-forward without WebSocket; use HTTP/3 clients or WebSocket upgrade\n";
         let header = format!(
             "HTTP/1.1 501 Not Implemented\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
             body.len()
@@ -350,10 +342,15 @@ async fn serve_h1(
         tls.write_all(body).await.map_err(ApiError::message)?;
         return Ok(());
     }
-    let mut body = vec![0u8; content_length.min(4 * 1024 * 1024)];
-    if !body.is_empty() {
-        reader
-            .read_exact(&mut body)
+    let want = content_length.min(4 * 1024 * 1024);
+    let mut body = vec![0u8; want];
+    let from_pending = pending.len().min(want);
+    if from_pending > 0 {
+        body[..from_pending].copy_from_slice(&pending[..from_pending]);
+        pending.drain(..from_pending);
+    }
+    if from_pending < want {
+        tls.read_exact(&mut body[from_pending..])
             .await
             .map_err(ApiError::message)?;
     }
@@ -452,6 +449,53 @@ async fn write_h1_response(
         tls.write_all(body).await.map_err(ApiError::message)?;
     }
     Ok(())
+}
+
+async fn read_h1_head(
+    tls: &mut tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+) -> Result<(String, String, Vec<(String, String)>, usize, Vec<u8>), ApiError> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 1024];
+    loop {
+        let n = tls.read(&mut tmp).await.map_err(ApiError::message)?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 64 * 1024 {
+            break;
+        }
+    }
+    let split = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| i + 4)
+        .unwrap_or(buf.len());
+    let head = String::from_utf8_lossy(&buf[..split.min(buf.len())]);
+    let pending = if split < buf.len() {
+        buf[split..].to_vec()
+    } else {
+        Vec::new()
+    };
+    let head = head.trim_end_matches("\r\n\r\n");
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET").to_string();
+    let raw_target = parts.next().unwrap_or("/").to_string();
+    let mut content_length = 0usize;
+    let mut headers = Vec::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let k = k.trim().to_string();
+            let v = v.trim().to_string();
+            if k.eq_ignore_ascii_case("content-length") {
+                content_length = v.parse().unwrap_or(0);
+            }
+            headers.push((k, v));
+        }
+    }
+    Ok((method, raw_target, headers, content_length, pending))
 }
 
 fn watch_requested(query: &str) -> bool {
