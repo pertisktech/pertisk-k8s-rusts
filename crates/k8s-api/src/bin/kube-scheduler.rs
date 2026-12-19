@@ -26,7 +26,7 @@ fn main() {
         println!("{}", k8s_component::version_text(k8s_component::Component::KubeScheduler));
         return;
     }
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(k8s_api::filter_component_args(std::env::args()));
     if cli.once {
         match k8s_api::scheduler_sync_once(&cli.kubeconfig) {
             Ok(message) => println!("{message}"),

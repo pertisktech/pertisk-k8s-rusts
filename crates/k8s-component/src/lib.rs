@@ -29,12 +29,12 @@ impl Component {
 
     pub fn summary(self) -> &'static str {
         match self {
-            Self::KubeApiserver => "serves the Kubernetes API on HTTP/3 and proxies WebTransport streams to kubelet",
+            Self::KubeApiserver => "serves the Kubernetes API on HTTP/3 (optional TCP HTTPS) and proxies v5 channel / WebSocket exec to kubelet",
             Self::KubeControllerManager => "runs controllers against the HTTP/3 API",
             Self::KubeScheduler => "binds pods to nodes through the HTTP/3 API",
-            Self::Kubelet => "runs pods and terminates WebTransport exec, attach, log, and port-forward sessions",
+            Self::Kubelet => "runs pods and terminates HTTP/3 v5 channel exec, attach, log, and port-forward sessions",
             Self::KubeProxy => "programs service forwarding from EndpointSlice watches",
-            Self::Kubectl => "talks HTTP/3 to the API and opens WebTransport sessions for exec, attach, logs, and port-forward",
+            Self::Kubectl => "talks HTTP/3 to the API and opens v5 channel streams for exec, attach, logs, and port-forward",
             Self::Kubeadm => "bootstraps a native control plane by running ordered phases",
         }
     }

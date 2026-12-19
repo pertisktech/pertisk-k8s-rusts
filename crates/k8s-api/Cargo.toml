@@ -36,7 +36,8 @@ tokio-rustls = "0.26"
 webpki-roots = "0.26"
 x509-parser = "0.16"
 tikv-jemallocator = { version = "0.6", features = ["unprefixed_malloc_on_supported_platforms"] }
-tikv-jemalloc-ctl = "0.6"
+tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }
+tikv-jemalloc-sys = "0.6"
 
 [[bin]]
 name = "kube-apiserver"

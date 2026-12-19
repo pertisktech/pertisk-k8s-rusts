@@ -46,6 +46,44 @@ fn healthz_and_node_over_http3() {
 }
 
 #[test]
+fn finished_requests_release_their_quic_connections() {
+    let material = certs();
+    let server = k8s_api::spawn_background(ServerConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        cert_pem: material.server_cert,
+        key_pem: material.server_key,
+        client_ca_pem: material.ca_cert.clone(),
+        role: ExecRole::Terminate,
+        pod_dir: None,
+        ca_key_pem: None,
+        etcd_dir: None,
+    })
+    .unwrap();
+    let client = Client {
+        addr: server.addr,
+        server_name: "localhost".into(),
+        ca_pem: material.ca_cert,
+        cert_pem: material.client_cert,
+        key_pem: material.client_key,
+    };
+    for _ in 0..20 {
+        let (status, _) = client
+            .request("GET", "/healthz", b"", Duration::from_secs(3))
+            .unwrap();
+        assert_eq!(status, 200);
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while k8s_api::live_quic_connections() > 2 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        k8s_api::live_quic_connections() <= 2,
+        "{} QUIC connections still open after their requests finished",
+        k8s_api::live_quic_connections()
+    );
+}
+
+#[test]
 fn certificate_and_service_account_token_are_users() {
     let material = certs();
     let server = k8s_api::spawn_background(ServerConfig {

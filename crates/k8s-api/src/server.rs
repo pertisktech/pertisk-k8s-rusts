@@ -191,6 +191,7 @@ pub fn spawn_background_with_tcp(
                         tokio::time::interval(std::time::Duration::from_secs(2));
                     let mut slow =
                         tokio::time::interval(std::time::Duration::from_secs(30));
+                    let mut slow_ticks = 0u64;
                     loop {
                         tokio::select! {
                             _ = tick.tick() => {
@@ -211,8 +212,6 @@ pub fn spawn_background_with_tcp(
                                         sessions.clear();
                                     }
                                 }
-                                // jemalloc (not glibc): malloc_trim is a no-op here.
-                                jemalloc_purge_arenas();
                             }
                             _ = slow.tick() => {
                                 reap_service.store.gc_old_events();
@@ -226,7 +225,20 @@ pub fn spawn_background_with_tcp(
                                         logs.clear();
                                     }
                                 }
+                                // jemalloc (not glibc): malloc_trim is a no-op here.
                                 jemalloc_purge_arenas();
+                                slow_ticks += 1;
+                                if slow_ticks % 2 == 1 {
+                                    if let Some((allocated, resident)) = jemalloc_heap() {
+                                        eprintln!(
+                                            "[mem] allocated={}MiB resident={}MiB watchers={} {}",
+                                            allocated >> 20,
+                                            resident >> 20,
+                                            reap_service.store.watcher_count(),
+                                            LIVE.summary()
+                                        );
+                                    }
+                                }
                             }
                             changed = reap_shutdown.changed() => {
                                 if changed.is_err() || *reap_shutdown.borrow() {
@@ -311,6 +323,7 @@ async fn accept_loop(
                 let service = service.clone();
                 tokio::spawn(async move {
                 if let Ok(connection) = incoming.await {
+                    let _live = Live::new(&LIVE.quic_conns);
                     let user = cert_user(&connection);
                     let _ = serve_connection(service, connection, user).await;
                 }
@@ -325,13 +338,23 @@ async fn serve_connection(
     connection: quinn::Connection,
     user: Option<User>,
 ) -> Result<(), ApiError> {
+    let quic = connection.clone();
     let mut h3_conn = h3::server::Connection::new(h3_quinn::Connection::new(connection))
         .await
         .map_err(ApiError::message)?;
-    while let Ok(Some(resolver)) = h3_conn.accept().await {
+    loop {
+        // h3's accept does not always return once the peer has closed the QUIC
+        // connection, which left one task (and its buffers) per finished client
+        // request alive forever.
+        let next = tokio::select! {
+            next = h3_conn.accept() => next,
+            _ = quic.closed() => break,
+        };
+        let Ok(Some(resolver)) = next else { break };
         let service = service.clone();
         let user = user.clone();
         tokio::spawn(async move {
+            let _live = Live::new(&LIVE.h3_streams);
             let _ = handle_resolver(service, resolver, user).await;
         });
     }
@@ -411,7 +434,19 @@ where
             query,
             node,
             partial_meta,
-        } => serve_watch::<C>(service, stream, &path, &query, node, partial_meta).await,
+            drop_managed_fields,
+        } => {
+            serve_watch::<C>(
+                service,
+                stream,
+                &path,
+                &query,
+                node,
+                partial_meta,
+                drop_managed_fields,
+            )
+            .await
+        }
     }
 }
 
@@ -426,6 +461,7 @@ enum Dispatch {
         query: String,
         node: Option<String>,
         partial_meta: bool,
+        drop_managed_fields: bool,
     },
 }
 
@@ -434,6 +470,43 @@ fn wants_partial_object_metadata(accept: Option<&str>) -> bool {
         .unwrap_or("")
         .to_ascii_lowercase()
         .contains("partialobjectmetadata")
+}
+
+fn wants_drop_managed_fields(accept: Option<&str>) -> bool {
+    accept
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .contains("drop=metadata.managedfields")
+}
+
+fn strip_managed_fields_value(value: &mut serde_json::Value) {
+    if let Some(meta) = value.get_mut("metadata").and_then(|m| m.as_object_mut()) {
+        meta.remove("managedFields");
+    }
+    if let Some(items) = value.get_mut("items").and_then(|i| i.as_array_mut()) {
+        for item in items {
+            if let Some(meta) = item.get_mut("metadata").and_then(|m| m.as_object_mut()) {
+                meta.remove("managedFields");
+            }
+        }
+    }
+}
+
+fn strip_managed_fields(payload: &mut Vec<u8>) {
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(payload) else {
+        return;
+    };
+    strip_managed_fields_value(&mut value);
+    if let Ok(bytes) = serde_json::to_vec(&value) {
+        *payload = bytes;
+    }
+}
+
+fn maybe_drop_managed_fields(mut object: serde_json::Value, drop: bool) -> serde_json::Value {
+    if drop {
+        strip_managed_fields_value(&mut object);
+    }
+    object
 }
 
 fn to_partial_object_metadata(object: &serde_json::Value) -> serde_json::Value {
@@ -675,10 +748,11 @@ async fn dispatch(
         };
     }
     if method == "GET" && path == "/openapi/v2" {
+        let doc = crate::store::openapi_v2();
         return Dispatch::Bytes {
             status: 200,
-            content_type: "application/octet-stream",
-            body: Vec::new(),
+            content_type: "application/json",
+            body: serde_json::to_vec(&doc).unwrap_or_default(),
         };
     }
     if method == "GET" && path == "/openapi/v3" {
@@ -726,6 +800,7 @@ async fn dispatch(
             query: query.to_string(),
             node,
             partial_meta: wants_partial_object_metadata(accept),
+            drop_managed_fields: wants_drop_managed_fields(accept),
         };
     }
     let (status, content_type, payload) = if exec::pod_action(path).is_some() {
@@ -738,11 +813,14 @@ async fn dispatch(
             format!("{path}?{query}")
         };
         let (status, mut payload) = service.store.handle(method, &store_path, body);
-        if status == 200 {
+        if (200..300).contains(&status) {
             if let Some(user) = &user {
                 if let Some(node) = crate::authz::node_identity(&user.username, &user.groups) {
                     payload = crate::authz::limit_node_view(&payload, node);
                 }
+            }
+            if wants_drop_managed_fields(accept) {
+                strip_managed_fields(&mut payload);
             }
             if wants_partial_object_metadata(accept) {
                 if let Ok(list) = serde_json::from_slice::<serde_json::Value>(&payload) {
@@ -798,8 +876,10 @@ async fn tcp_accept_loop(
                         .and_then(|der| user_from_der(der.as_ref()));
                     let is_h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2".as_slice());
                     if is_h2 {
+                        let _live = Live::new(&LIVE.h2_conns);
                         let _ = serve_h2_connection(service, tls, user).await;
                     } else {
+                        let _live = Live::new(&LIVE.h1_conns);
                         let _ = serve_h1_connection(service, tls, user).await;
                     }
                 });
@@ -819,6 +899,7 @@ async fn serve_h2_connection(
         let service = service.clone();
         let cert_user = cert_user.clone();
         tokio::spawn(async move {
+            let _live = Live::new(&LIVE.h2_streams);
             let method = request.method().as_str().to_string();
             let path = request.uri().path().to_string();
             let query = request.uri().query().unwrap_or("").to_string();
@@ -869,8 +950,10 @@ async fn serve_h2_connection(
                         .header("content-type", content_type)
                         .body(()) else { return };
                     if let Ok(mut send) = respond.send_response(resp, body.is_empty()) {
-                        if !body.is_empty() {
-                            let _ = send.send_data(Bytes::from(body), true);
+                        if !body.is_empty()
+                            && h2_send(&mut send, Bytes::from(body)).await
+                        {
+                            let _ = send.send_data(Bytes::new(), true);
                         }
                     }
                 }
@@ -879,6 +962,7 @@ async fn serve_h2_connection(
                     query,
                     node,
                     partial_meta,
+                    drop_managed_fields,
                 } => {
                     let replay = watch_replay_current_objects(&query);
                     let (initial, list_rv, kind, api_version, mut updates) =
@@ -918,12 +1002,13 @@ async fn serve_h2_connection(
                             {
                                 max_rv = max_rv.max(rv);
                             }
+                            let item = maybe_drop_managed_fields(item, drop_managed_fields);
                             let obj = if partial_meta {
                                 to_partial_object_metadata(&item)
                             } else {
                                 item
                             };
-                            if send.send_data(Bytes::from(watch_line("ADDED", &obj)), false).is_err() {
+                            if !h2_send(&mut send, Bytes::from(watch_line("ADDED", &obj))).await {
                                 return;
                             }
                         }
@@ -935,18 +1020,35 @@ async fn serve_h2_connection(
                             api_version,
                             true,
                         );
-                        if send
-                            .send_data(Bytes::from(watch_line("BOOKMARK", &bookmark)), false)
-                            .is_err()
-                        {
+                        if !h2_send(&mut send, Bytes::from(watch_line("BOOKMARK", &bookmark))).await {
                             return;
                         }
                     }
                     let mut shutdown = service.shutdown.clone();
+                    let deadline = tokio::time::sleep(watch_timeout(&query));
+                    tokio::pin!(deadline);
+                    let mut keepalive =
+                        tokio::time::interval(std::time::Duration::from_secs(10));
+                    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    let _ = keepalive.tick().await;
                     loop {
                         tokio::select! {
                             changed = shutdown.changed() => {
                                 if changed.is_err() || *shutdown.borrow() { break; }
+                            }
+                            _ = &mut deadline => break,
+                            _ = keepalive.tick() => {
+                                let bookmark = watch_bookmark_object(
+                                    None,
+                                    max_rv,
+                                    partial_meta,
+                                    kind,
+                                    api_version,
+                                    false,
+                                );
+                                if !h2_send(&mut send, Bytes::from(watch_line("BOOKMARK", &bookmark))).await {
+                                    break;
+                                }
                             }
                             update = updates.recv() => {
                                 match update {
@@ -958,12 +1060,20 @@ async fn serve_h2_connection(
                                             (*change.object).clone(),
                                             api_version,
                                         );
+                                        let projected =
+                                            maybe_drop_managed_fields(projected, drop_managed_fields);
                                         let obj = if partial_meta {
                                             to_partial_object_metadata(&projected)
                                         } else {
                                             projected
                                         };
-                                        if send.send_data(Bytes::from(watch_line(change.action, &obj)), false).is_err() {
+                                        if let Some(rv) = obj["metadata"]["resourceVersion"]
+                                            .as_str()
+                                            .and_then(|s| s.parse::<u64>().ok())
+                                        {
+                                            max_rv = max_rv.max(rv);
+                                        }
+                                        if !h2_send(&mut send, Bytes::from(watch_line(change.action, &obj))).await {
                                             break;
                                         }
                                     }
@@ -978,6 +1088,37 @@ async fn serve_h2_connection(
         });
     }
     Ok(())
+}
+
+/// Send `data` on an h2 stream only as fast as the peer's flow-control window
+/// allows. `SendStream::send_data` alone queues without limit, so a slow or
+/// stalled watch client would pin every event in apiserver memory. Returns
+/// false when the stream is gone or the peer granted no window for 30s.
+async fn h2_send(send: &mut h2::SendStream<Bytes>, mut data: Bytes) -> bool {
+    const STALL: std::time::Duration = std::time::Duration::from_secs(30);
+    while !data.is_empty() {
+        send.reserve_capacity(data.len());
+        let granted = tokio::time::timeout(
+            STALL,
+            std::future::poll_fn(|cx| send.poll_capacity(cx)),
+        )
+        .await;
+        let n = match granted {
+            Ok(Some(Ok(n))) => n,
+            _ => {
+                send.send_reset(h2::Reason::CANCEL);
+                return false;
+            }
+        };
+        if n == 0 {
+            continue;
+        }
+        let chunk = data.split_to(n.min(data.len()));
+        if send.send_data(chunk, false).is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 async fn serve_h1_connection(
@@ -1128,6 +1269,7 @@ async fn serve_h1_connection(
             query,
             node,
             partial_meta,
+            drop_managed_fields,
         } => {
             let replay = watch_replay_current_objects(&query);
             let (initial, list_rv, kind, api_version, mut updates) =
@@ -1164,6 +1306,7 @@ async fn serve_h1_connection(
                     {
                         max_rv = max_rv.max(rv);
                     }
+                    let item = maybe_drop_managed_fields(item, drop_managed_fields);
                     let obj = if partial_meta {
                         to_partial_object_metadata(&item)
                     } else {
@@ -1238,10 +1381,14 @@ async fn serve_h1_connection(
                                 {
                                     max_rv = max_rv.max(rv);
                                 }
+                                let projected = maybe_drop_managed_fields(
+                                    (*change.object).clone(),
+                                    drop_managed_fields,
+                                );
                                 let obj = if partial_meta {
-                                    to_partial_object_metadata(&change.object)
+                                    to_partial_object_metadata(&projected)
                                 } else {
-                                    (*change.object).clone()
+                                    projected
                                 };
                                 let line = watch_line(change.action, &obj);
                                 let chunk = format!("{:x}\r\n", line.len());
@@ -1275,13 +1422,81 @@ fn watch_line(kind: &str, object: &serde_json::Value) -> Vec<u8> {
 
 /// Return dirty/muzzy pages to the OS. We use jemalloc; glibc `malloc_trim` is useless here
 /// and RSS was climbing past 1GiB with only ~5MiB of etcd data.
-fn jemalloc_purge_arenas() {
-    // Advance epoch so stats/purge see current state.
-    let _ = tikv_jemalloc_ctl::epoch::advance();
-    // `arenas.purge` drops unused dirty pages across all arenas.
-    unsafe {
-        let _ = tikv_jemalloc_ctl::raw::write(b"arenas.purge\0", 0);
+fn jemalloc_purge_arenas() -> bool {
+    // 4096 is MALLCTL_ARENAS_ALL. `arena.<i>.purge` takes neither an old nor a
+    // new value; passing either makes jemalloc return EINVAL without purging.
+    let rc = unsafe {
+        tikv_jemalloc_sys::mallctl(
+            b"arena.4096.purge\0".as_ptr().cast(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    rc == 0
+}
+
+/// Connection and stream tasks currently alive, logged with heap stats so a
+/// leak can be tied to the transport that holds it.
+struct LiveCounts {
+    quic_conns: std::sync::atomic::AtomicUsize,
+    h3_streams: std::sync::atomic::AtomicUsize,
+    h2_conns: std::sync::atomic::AtomicUsize,
+    h2_streams: std::sync::atomic::AtomicUsize,
+    h1_conns: std::sync::atomic::AtomicUsize,
+}
+
+static LIVE: LiveCounts = LiveCounts {
+    quic_conns: std::sync::atomic::AtomicUsize::new(0),
+    h3_streams: std::sync::atomic::AtomicUsize::new(0),
+    h2_conns: std::sync::atomic::AtomicUsize::new(0),
+    h2_streams: std::sync::atomic::AtomicUsize::new(0),
+    h1_conns: std::sync::atomic::AtomicUsize::new(0),
+};
+
+impl LiveCounts {
+    fn summary(&self) -> String {
+        use std::sync::atomic::Ordering::Relaxed;
+        format!(
+            "quic={} h3_streams={} h2={} h2_streams={} h1={}",
+            self.quic_conns.load(Relaxed),
+            self.h3_streams.load(Relaxed),
+            self.h2_conns.load(Relaxed),
+            self.h2_streams.load(Relaxed),
+            self.h1_conns.load(Relaxed),
+        )
     }
+}
+
+/// QUIC connections the apiserver is still serving, across every server in this process.
+#[doc(hidden)]
+pub fn live_quic_connections() -> usize {
+    LIVE.quic_conns.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+struct Live(&'static std::sync::atomic::AtomicUsize);
+
+impl Live {
+    fn new(counter: &'static std::sync::atomic::AtomicUsize) -> Self {
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// `(allocated, resident)` bytes as jemalloc sees them.
+fn jemalloc_heap() -> Option<(usize, usize)> {
+    tikv_jemalloc_ctl::epoch::advance().ok()?;
+    Some((
+        tikv_jemalloc_ctl::stats::allocated::read().ok()?,
+        tikv_jemalloc_ctl::stats::resident::read().ok()?,
+    ))
 }
 
 fn public_request(method: &str, path: &str) -> bool {
@@ -1657,6 +1872,7 @@ async fn serve_watch<C>(
     query: &str,
     node: Option<String>,
     partial_meta: bool,
+    drop_managed_fields: bool,
 ) -> Result<(), ApiError>
 where
     C: h3::quic::Connection<Bytes>,
@@ -1717,6 +1933,7 @@ where
             {
                 max_rv = max_rv.max(rv);
             }
+            let object = maybe_drop_managed_fields(object, drop_managed_fields);
             let object = if partial_meta {
                 to_partial_object_metadata(&object)
             } else {
@@ -1822,6 +2039,7 @@ where
                 }
                 let projected =
                     crate::store::project_event_for_api((*event.object).clone(), api_version);
+                let projected = maybe_drop_managed_fields(projected, drop_managed_fields);
                 let line = if partial_meta {
                     crate::store::Change {
                         action: event.action,
@@ -2379,6 +2597,51 @@ mod tests {
     use super::*;
     use base64::Engine;
     use std::time::Duration;
+
+    #[test]
+    fn h2_send_respects_flow_control_and_delivers_everything() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+            let payload = Bytes::from(vec![7u8; 1024 * 1024]);
+            let expected = payload.len();
+            let server = tokio::spawn(async move {
+                let mut conn = h2::server::handshake(server_io).await.unwrap();
+                let (_req, mut respond) = conn.accept().await.unwrap().unwrap();
+                let task = tokio::spawn(async move {
+                    let resp = http::Response::builder().status(200).body(()).unwrap();
+                    let mut send = respond.send_response(resp, false).unwrap();
+                    assert!(h2_send(&mut send, payload).await);
+                    send.send_data(Bytes::new(), true).unwrap();
+                });
+                while conn.accept().await.is_some() {}
+                task.await.unwrap();
+            });
+            let (mut client, conn) = h2::client::handshake(client_io).await.unwrap();
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let req = http::Request::builder().uri("https://x/").body(()).unwrap();
+            let (resp, _) = client.send_request(req, true).unwrap();
+            let mut body = resp.await.unwrap().into_body();
+            let mut got = 0usize;
+            while let Some(chunk) = body.data().await {
+                let chunk = chunk.unwrap();
+                got += chunk.len();
+                let _ = body.flow_control().release_capacity(chunk.len());
+            }
+            assert_eq!(got, expected);
+            drop(client);
+            let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+        });
+    }
+
+    #[test]
+    fn jemalloc_purge_and_heap_stats_succeed() {
+        assert!(jemalloc_purge_arenas());
+        let (allocated, resident) = jemalloc_heap().expect("jemalloc stats");
+        assert!(resident >= allocated);
+    }
 
     #[test]
     fn watch_query_helpers() {

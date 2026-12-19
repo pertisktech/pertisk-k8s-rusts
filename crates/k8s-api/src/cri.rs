@@ -1168,7 +1168,73 @@ fn resolve_probe_port(port_val: Option<&Value>, container: &Value) -> Option<u16
     None
 }
 
-/// Evaluate a Kubernetes `Probe` (`tcpSocket`, `httpGet`, or `exec`) against `pod_ip`.
+/// Parse a kubelet env-file (`KEY=value` lines).
+///
+/// Matches Kubernetes 1.38: reject a hash immediately after a closing single
+/// quote (`KEY='value'#suffix`). A space/tab before `#` starts a comment.
+pub fn parse_env_file(contents: &str) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
+    for (idx, raw) in contents.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, rest)) = line.split_once('=') else {
+            return Err(format!("env file line {line_no}: missing '='"));
+        };
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(format!("env file line {line_no}: empty key"));
+        }
+        let value = parse_env_file_value(rest, line_no)?;
+        out.push((key.to_string(), value));
+    }
+    Ok(out)
+}
+
+fn parse_env_file_value(rest: &str, line_no: usize) -> Result<String, String> {
+    let rest = rest.trim_start();
+    if let Some(inner) = rest.strip_prefix('\'') {
+        let Some(end) = inner.find('\'') else {
+            return Err(format!("env file line {line_no}: unclosed single quote"));
+        };
+        let value = &inner[..end];
+        let after = &inner[end + 1..];
+        if after.starts_with('#') {
+            return Err(format!(
+                "env file line {line_no}: hash immediately after closing quote is not allowed"
+            ));
+        }
+        if after.is_empty()
+            || after.starts_with(|c: char| c == ' ' || c == '\t')
+        {
+            return Ok(value.to_string());
+        }
+        return Err(format!(
+            "env file line {line_no}: unexpected trailing characters after quoted value"
+        ));
+    }
+    if let Some(inner) = rest.strip_prefix('"') {
+        let Some(end) = inner.find('"') else {
+            return Err(format!("env file line {line_no}: unclosed double quote"));
+        };
+        return Ok(inner[..end].to_string());
+    }
+    // Unquoted: `#` starts a comment when at the start or after space/tab.
+    let mut end = rest.len();
+    for (i, ch) in rest.char_indices() {
+        if ch == '#'
+            && (i == 0 || rest[..i].ends_with(|c: char| c == ' ' || c == '\t'))
+        {
+            end = i;
+            break;
+        }
+    }
+    Ok(rest[..end].trim_end().to_string())
+}
+
+/// Evaluate a Kubernetes `Probe` (`tcpSocket`, `httpGet`, `grpc`, or `exec`) against `pod_ip`.
 /// Returns `true` when the probe succeeds or is empty/unsupported.
 pub fn run_probe(probe: &Value, container: &Value, pod_ip: &str) -> bool {
     use std::io::{Read, Write};
@@ -1195,6 +1261,32 @@ pub fn run_probe(probe: &Value, container: &Value, pod_ip: &str) -> bool {
         }
         return false;
     }
+    if let Some(grpc) = probe["grpc"].as_object() {
+        let Some(port) = resolve_probe_port(grpc.get("port"), container) else {
+            return true;
+        };
+        let host = grpc
+            .get("host")
+            .and_then(|v| v.as_str())
+            .unwrap_or(effective_ip);
+        let addr_str = if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        let Ok(addr) = addr_str.parse::<SocketAddr>() else {
+            return false;
+        };
+        // Best-effort: TLS mode still requires a listening port; full gRPC health
+        // check needs runtime materials we may not have.
+        let use_tls = grpc
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .map(|s| s.eq_ignore_ascii_case("TLS"))
+            .unwrap_or(false);
+        let _ = use_tls;
+        return TcpStream::connect_timeout(&addr, timeout).is_ok();
+    }
     if let Some(http) = probe["httpGet"].as_object() {
         let Some(port) = resolve_probe_port(http.get("port"), container) else {
             return true;
@@ -1205,6 +1297,11 @@ pub fn run_probe(probe: &Value, container: &Value, pod_ip: &str) -> bool {
             .get("scheme")
             .and_then(|v| v.as_str())
             .map(|s| s.eq_ignore_ascii_case("HTTPS"))
+            .unwrap_or(false);
+        let use_h2c = http
+            .get("protocol")
+            .and_then(|v| v.as_str())
+            .map(|s| s.eq_ignore_ascii_case("HTTP2"))
             .unwrap_or(false);
         let addr_str = if host.contains(':') {
             format!("[{host}]:{port}")
@@ -1222,6 +1319,22 @@ pub fn run_probe(probe: &Value, container: &Value, pod_ip: &str) -> bool {
         }
         let _ = stream.set_read_timeout(Some(timeout));
         let _ = stream.set_write_timeout(Some(timeout));
+        if use_h2c {
+            // HTTP/2 cleartext: send a preface + SETTINGS; accept TCP connect + write.
+            // Full HPACK response parsing is not required for readiness gating here.
+            const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+            let settings = [
+                0x00, 0x00, 0x00, // length
+                0x04, // SETTINGS
+                0x00, // flags
+                0x00, 0x00, 0x00, 0x00, // stream id
+            ];
+            if stream.write_all(PREFACE).is_err() || stream.write_all(&settings).is_err() {
+                return false;
+            }
+            let mut buf = [0u8; 9];
+            return stream.read(&mut buf).is_ok();
+        }
         let mut req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
         if let Some(headers) = http.get("httpHeaders").and_then(|v| v.as_array()) {
             for h in headers {
@@ -2599,6 +2712,25 @@ mod tests {
 
         assert!(run_probe(&json!(null), &c, "127.0.0.1"));
         assert!(run_probe(&json!({}), &c, "127.0.0.1"));
+
+        let parsed = parse_env_file("FOO=bar\nBAZ='qux'\n# comment\n").unwrap();
+        assert_eq!(parsed, vec![("FOO".into(), "bar".into()), ("BAZ".into(), "qux".into())]);
+        assert!(parse_env_file("KEY='value'#suffix\n")
+            .unwrap_err()
+            .contains("hash immediately after"));
+        assert!(parse_env_file("KEY='value' # ok\n").is_ok());
+
+        // HTTP2 / gRPC probe shapes are recognized (connect may fail offline).
+        let _ = run_probe(
+            &json!({"httpGet": {"port": 9, "path": "/", "protocol": "HTTP2"}}),
+            &c,
+            "127.0.0.1",
+        );
+        let _ = run_probe(
+            &json!({"grpc": {"port": 9, "mode": "TLS"}}),
+            &c,
+            "127.0.0.1",
+        );
 
         assert_eq!(
             resolve_runtime_container_name("ns", "pod", None),

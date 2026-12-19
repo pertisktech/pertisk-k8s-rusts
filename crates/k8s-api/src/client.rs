@@ -799,8 +799,16 @@ async fn http_round_trip(
         Ok::<_, ApiError>((status, payload))
     };
     let (result, _) = tokio::join!(request, drive);
-    endpoint.close(0u32.into(), b"done");
+    close_endpoint(&endpoint, b"done").await;
     result
+}
+
+/// Close `endpoint` and give its driver a moment to put CONNECTION_CLOSE on the
+/// wire. Callers drop a per-request runtime right after, and without this the
+/// server never learns the connection ended and keeps it open.
+async fn close_endpoint(endpoint: &quinn::Endpoint, reason: &[u8]) {
+    endpoint.close(0u32.into(), reason);
+    let _ = tokio::time::timeout(Duration::from_millis(5), endpoint.wait_idle()).await;
 }
 
 async fn exec_channels(
@@ -840,7 +848,7 @@ async fn exec_channels(
     )
     .await?;
     if status >= 400 {
-        endpoint.close(0u32.into(), b"done");
+        close_endpoint(&endpoint, b"done").await;
         return Err(ApiError::Status {
             code: status,
             body: String::from_utf8_lossy(&body).into_owned(),
@@ -914,7 +922,7 @@ async fn exec_channels(
         &headers,
     )
     .await?;
-    endpoint.close(0u32.into(), b"done");
+    close_endpoint(&endpoint, b"done").await;
     Ok(crate::exec::ExecOutput {
         stdout,
         stderr,
@@ -1063,7 +1071,7 @@ async fn finish_readers(
     joins: Vec<tokio::task::JoinHandle<()>>,
     drive: &mut std::pin::Pin<&mut impl std::future::Future>,
 ) {
-    endpoint.close(0u32.into(), b"stop");
+    close_endpoint(endpoint, b"stop").await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     for mut join in joins {
         loop {

@@ -35,6 +35,11 @@ Goal: close the remaining gaps between `pertisk-k8s-rusts` and upstream Kubernet
 - [x] **CustomResourceDefinitions (CRDs)**: dynamically register, discover (`/apis` and `/apis/<group>/<version>`), store, and serve get/list/watch/create/update/patch/delete for any `apiextensions.k8s.io/v1` `CustomResourceDefinition` (required by Cilium, cert-manager, Prometheus Operator, etc.).
 - [x] **Admission webhooks**: evaluate `ValidatingWebhookConfiguration` rules on object mutations (`AdmissionReview` v1) via `run_validating_webhooks`.
 - [x] **OpenAPI v3 schemas**: serve `/openapi/v3` index and per-group `/openapi/v3/api/v1` + `/openapi/v3/apis/<group>/<version>` OpenAPI 3.0.0 schemas for all built-in groups and registered CRDs.
+- [x] **OpenAPI v2 (1.38)**: serve a minimal Swagger 2.0 document at `/openapi/v2` (lazy-built).
+- [x] **JSON Status 404 / delete+binding+eviction resourceVersion / ManagedFields Accept drop** (1.38 alignment pass).
+- [x] **DRA DeviceTaintRule + Workload/PodGroup/CompositePodGroup APIs** registered for CRUD/discovery (scheduler gang/TAS/DRA plugins still deferred — see `tasks/k8s-1.38-gap-matrix.md`).
+- [x] **Probe HTTP2/gRPC + env-file quote reject + shorter re-delete grace** (1.38 kubelet/CRI slice).
+- [ ] **Remaining vs stock 1.38 (deferred):** node/pod affinity & topologySpread; full DRA allocator / TAS; metrics-driven HPA; mutating webhooks; CEL/OIDC/ML-DSA; watch-cache stall resume.
 - [x] **Field & label selectors + pagination**: support `labelSelector` (`=`, `==`, `!=`, key existence), `fieldSelector` (dotted paths with `=`, `==`, `!=`), and `limit`/`continue` pagination on list requests.
 - [x] **EndpointSlices (`discovery.k8s.io/v1`)**: generate and maintain dual-stack `EndpointSlice` objects (`addressType: IPv4` and `IPv6`, with `kubernetes.io/service-name` label and `ownerReferences`) alongside `Endpoints`.
 

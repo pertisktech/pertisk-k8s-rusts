@@ -112,7 +112,7 @@ Each Kubernetes binary prints its version with `--version`. `kubeadm version` pr
 - **Garbage collection:** removes pods whose owner no longer exists.
 - **Services:** maintains `Endpoints` and `EndpointSlice` for Services with a selector.
 - **Scheduling:** binds unscheduled pods to Ready nodes, honoring node taints and pod tolerations.
-- **Autoscaling objects:** `HorizontalPodAutoscaler` (`autoscaling/v2`) objects are served. The controller manager does not scale workloads from them yet.
+- **Autoscaling objects:** `HorizontalPodAutoscaler` (`autoscaling/v2`) is served and the controller clamps replica counts to `[minReplicas, maxReplicas]` (bounds only; not metrics-driven yet).
 - **Admission:** validating webhooks run on writes. A request a webhook rejects returns `403`. Mutating webhook configurations are stored, and their webhooks are not called yet.
 
 ### Kubelet
@@ -125,7 +125,7 @@ Each Kubernetes binary prints its version with `--version`. `kubeadm version` pr
   - **Container runtime:** when a host runtime is detected, it starts containers and pod sandboxes through the CRI runtime (`crictl`). Detection checks CRI-O, containerd, Docker, and Podman in that order. `PERTISK_CRI=off` disables it, and `PERTISK_CRI=<name>` forces one runtime.
   - **Native process:** a pod with a `command` runs as a supervised process with its own network namespace (Linux `unshare`, macOS `sandbox-exec` with network denied). Each pod keeps its log in `pods/<namespace>/<name>/`.
 - Pulls container images from OCI and Docker registries (loopback and IP registries over plain HTTP, others over HTTPS). Runs the image entrypoint from the unpacked root.
-- Runs readiness probes (`tcpSocket`, `httpGet`, and `exec`) and reports each pod's `Ready` condition from them. Named probe ports are resolved.
+- Runs readiness probes (`tcpSocket`, `httpGet` including `protocol: HTTP2` / h2c, `grpc` with optional `mode: TLS`, and `exec`) and reports each pod's `Ready` condition from them. Named probe ports are resolved.
 - Skips a host-network static pod whose listen port is already bound, and writes that skip to the pod log.
 - Serves exec, attach, logs, and port-forward over HTTP/3 on its own listener, recorded on the node's `daemonEndpoints`.
 
@@ -163,13 +163,12 @@ Each Kubernetes binary prints its version with `--version`. `kubeadm version` pr
 ## Known limits
 
 - The built-in etcd is a single node with no TLS and no Raft. Use an external etcd v3 endpoint through `--etcd-servers` for multi-master clusters.
-- Exec, attach, logs, and port-forward use HTTP/3 request streams with the v5 channel names. They do not use WebTransport sessions.
-- SPDY remotecommand clients are refused.
+- Exec, attach, logs, and port-forward use HTTP/3 request streams with the v5 channel names (`v5.channel.k8s.io`). With `--allow-tcp`, kube-rs / Go clients can Upgrade to WebSocket remotecommand on the same port. They do not use WebTransport sessions.
+- SPDY remotecommand clients are refused. OpenAPI v2 is a minimal Swagger document; OpenAPI v3 schemas are stub fields only. See `tasks/k8s-1.38-gap-matrix.md`.
 - Port-forward dials `127.0.0.1` on the kubelet host.
 - Pod logs have no rotation.
 - On macOS, a pod's image runs its entrypoint only when the host can execute it, such as a shell script in the image. A Linux binary from an image does not run there.
-- The controller manager does not scale workloads from `HorizontalPodAutoscaler` objects yet.
-- Mutating webhooks are stored but not called.
+- HPA scaling is bounds-only (not metrics-driven). Mutating webhooks are stored but not called. DRA / Workload APIs are store-backed without full scheduler plugins.
 - `--cluster-ip-alias` needs root to add loopback aliases. Its alias path is checked for the non-root error path only.
 
 ## Quick Start

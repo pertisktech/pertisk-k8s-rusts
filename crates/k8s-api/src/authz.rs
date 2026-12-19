@@ -15,12 +15,14 @@ const RBAC: &str = "/apis/rbac.authorization.k8s.io/v1";
 
 /// Write the controller-manager and scheduler roles and their bindings when they are
 /// missing. An existing object is left alone, so an edit by an operator survives a restart.
+/// Clusters seeded before the scheduler needed Lease verbs get those verbs appended.
 pub fn seed_bootstrap_roles(store: &Store) {
     for (path, object) in bootstrap_objects() {
         if store.handle("GET", &path, b"").0 == 404 {
             store.handle("PUT", &path, object.to_string().as_bytes());
         }
     }
+    ensure_scheduler_lease_rule(store);
 }
 
 /// Seed `extension-apiserver-authentication` so aggregated API clients
@@ -73,6 +75,7 @@ fn bootstrap_objects() -> Vec<(String, Value)> {
             {"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "list", "watch", "update"]},
             {"apiGroups": [""], "resources": ["nodes"], "verbs": ["get", "list", "watch"]},
             {"apiGroups": [""], "resources": ["events"], "verbs": ["create", "update"]},
+            {"apiGroups": ["coordination.k8s.io"], "resources": ["leases"], "verbs": ["get", "create", "update"]},
         ]),
     ));
     // Used by aggregated API servers (metrics-server, …) to delegate authn/authz.
@@ -86,6 +89,38 @@ fn bootstrap_objects() -> Vec<(String, Value)> {
     // Drop the default User binding — callers bind ServiceAccounts explicitly.
     objects.retain(|(path, _)| path != &format!("{RBAC}/clusterrolebindings/system:auth-delegator"));
     objects
+}
+
+fn ensure_scheduler_lease_rule(store: &Store) {
+    let path = format!("{RBAC}/clusterroles/system:kube-scheduler");
+    let (code, body) = store.handle("GET", &path, b"");
+    if code != 200 {
+        return;
+    }
+    let Ok(mut role) = serde_json::from_slice::<Value>(&body) else {
+        return;
+    };
+    let Some(rules) = role.get_mut("rules").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let has_leases = rules.iter().any(|rule| {
+        rule.get("apiGroups")
+            .and_then(Value::as_array)
+            .is_some_and(|groups| groups.iter().any(|g| g.as_str() == Some("coordination.k8s.io")))
+            && rule
+                .get("resources")
+                .and_then(Value::as_array)
+                .is_some_and(|resources| resources.iter().any(|r| r.as_str() == Some("leases")))
+    });
+    if has_leases {
+        return;
+    }
+    rules.push(json!({
+        "apiGroups": ["coordination.k8s.io"],
+        "resources": ["leases"],
+        "verbs": ["get", "create", "update"]
+    }));
+    store.handle("PUT", &path, role.to_string().as_bytes());
 }
 
 fn bootstrap_role(name: &str, rules: Value) -> Vec<(String, Value)> {
@@ -760,9 +795,49 @@ mod tests {
         assert!(can(scheduler, "GET", "/api/v1/pods", "watch=1"));
         assert!(can(scheduler, "GET", "/api/v1/nodes", ""));
         assert!(can(scheduler, "PUT", "/api/v1/namespaces/default/pods/web-0", ""));
+        assert!(can(
+            scheduler,
+            "PUT",
+            "/apis/coordination.k8s.io/v1/namespaces/kube-system/leases/kube-scheduler",
+            ""
+        ));
         assert!(!can(scheduler, "PUT", "/api/v1/namespaces/default/endpoints/web", ""));
         assert!(!can(scheduler, "PUT", "/apis/apps/v1/namespaces/default/deployments/web", ""));
         assert!(!can(scheduler, "GET", "/api/v1/namespaces/default/secrets/token", ""));
+    }
+
+    #[test]
+    fn reseeding_adds_missing_scheduler_lease_verbs() {
+        let store = Store::default();
+        store.handle(
+            "PUT",
+            "/apis/rbac.authorization.k8s.io/v1/clusterroles/system:kube-scheduler",
+            br#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole","metadata":{"name":"system:kube-scheduler"},"rules":[{"apiGroups":[""],"resources":["pods"],"verbs":["get","list","watch","update"]},{"apiGroups":[""],"resources":["nodes"],"verbs":["get","list","watch"]},{"apiGroups":[""],"resources":["events"],"verbs":["create","update"]}]}"#,
+        );
+        store.handle(
+            "PUT",
+            "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/system:kube-scheduler",
+            br#"{"metadata":{"name":"system:kube-scheduler"},"subjects":[{"kind":"User","name":"system:kube-scheduler"}],"roleRef":{"kind":"ClusterRole","name":"system:kube-scheduler"}}"#,
+        );
+        assert!(!allowed(
+            &store,
+            "system:kube-scheduler",
+            &["system:authenticated".into()],
+            "PUT",
+            "/apis/coordination.k8s.io/v1/namespaces/kube-system/leases/kube-scheduler",
+            "",
+            b""
+        ));
+        seed_bootstrap_roles(&store);
+        assert!(allowed(
+            &store,
+            "system:kube-scheduler",
+            &["system:authenticated".into()],
+            "PUT",
+            "/apis/coordination.k8s.io/v1/namespaces/kube-system/leases/kube-scheduler",
+            "",
+            b""
+        ));
     }
 
     #[test]

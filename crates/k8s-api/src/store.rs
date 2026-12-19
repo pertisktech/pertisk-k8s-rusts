@@ -64,6 +64,10 @@ const RESOURCES: &[Resource] = &[
     Resource { plural: "resourceclaims", kind: "ResourceClaim", api_version: "resource.k8s.io/v1", namespaced: true },
     Resource { plural: "resourceclaimtemplates", kind: "ResourceClaimTemplate", api_version: "resource.k8s.io/v1", namespaced: true },
     Resource { plural: "resourceslices", kind: "ResourceSlice", api_version: "resource.k8s.io/v1", namespaced: false },
+    Resource { plural: "devicetaintrules", kind: "DeviceTaintRule", api_version: "resource.k8s.io/v1", namespaced: false },
+    Resource { plural: "workloads", kind: "Workload", api_version: "scheduling.k8s.io/v1", namespaced: true },
+    Resource { plural: "podgroups", kind: "PodGroup", api_version: "scheduling.k8s.io/v1", namespaced: true },
+    Resource { plural: "compositepodgroups", kind: "CompositePodGroup", api_version: "scheduling.k8s.io/v1beta1", namespaced: true },
     Resource { plural: "storagemigrations", kind: "StorageVersionMigration", api_version: "storagemigration.k8s.io/v1", namespaced: false },
     Resource {
         plural: "customresourcedefinitions",
@@ -292,6 +296,10 @@ enum Target {
     One(Resource, String, String),
     /// `/.../{plural}/{name}/status` — LB-IPAM and controllers patch status here.
     Status(Resource, String, String),
+    /// `pods/{name}/binding` — scheduler Binding subresource.
+    Binding(String, String),
+    /// `pods/{name}/eviction` — policy eviction subresource.
+    Eviction(String, String),
 }
 
 impl Store {
@@ -327,10 +335,16 @@ impl Store {
                 self.collection(method, resource, &namespace, query, body)
             }
             Target::One(resource, namespace, name) => {
-                self.object(method, resource, &namespace, &name, body)
+                self.object(method, resource, &namespace, &name, query, body)
             }
             Target::Status(resource, namespace, name) => {
                 self.status_subresource(method, resource, &namespace, &name, body)
+            }
+            Target::Binding(namespace, name) => {
+                self.pod_binding(method, &namespace, &name, body)
+            }
+            Target::Eviction(namespace, name) => {
+                self.pod_eviction(method, &namespace, &name, query, body)
             }
         }
     }
@@ -595,6 +609,7 @@ impl Store {
         resource: Resource,
         namespace: &str,
         name: &str,
+        query: &str,
         body: &[u8],
     ) -> (u16, Vec<u8>) {
         match method {
@@ -611,9 +626,144 @@ impl Store {
             },
             "PUT" | "POST" => self.insert(resource, namespace, Some(name), body, false),
             "PATCH" => self.patch(resource, namespace, name, body),
-            "DELETE" => self.delete(resource, namespace, name),
+            "DELETE" => self.delete(resource, namespace, name, query),
             _ => status(405, format!("method {method} is not allowed")),
         }
+    }
+
+    /// POST `/api/v1/namespaces/{ns}/pods/{name}/binding` — set `spec.nodeName`.
+    fn pod_binding(
+        &self,
+        method: &str,
+        namespace: &str,
+        name: &str,
+        body: &[u8],
+    ) -> (u16, Vec<u8>) {
+        if method != "POST" {
+            return status(405, format!("method {method} is not allowed"));
+        }
+        let Some(pods) = find("pods", "v1") else {
+            return status(500, "pods resource missing".into());
+        };
+        let binding: Value = match serde_json::from_slice(body).or_else(|_| serde_yaml::from_slice(body))
+        {
+            Ok(v) => v,
+            Err(err) => return status(400, format!("invalid binding body: {err}")),
+        };
+        let node = binding
+            .pointer("/target/name")
+            .and_then(|v| v.as_str())
+            .or_else(|| binding["nodeName"].as_str())
+            .unwrap_or("")
+            .to_string();
+        if node.is_empty() {
+            return status(400, "binding target.name is required".into());
+        }
+        let mut pod = match self.get(pods, namespace, name) {
+            Ok(Some(p)) => p,
+            Ok(None) => return status(404, format!("Pod {name} not found")),
+            Err(err) => return etcd_status(err),
+        };
+        if !pod["spec"]["nodeName"].as_str().unwrap_or("").is_empty() {
+            return status(409, format!("pod {name} is already assigned"));
+        }
+        pod["spec"]["nodeName"] = json!(node);
+        match self.persist_object(pods, namespace, name, pod) {
+            Ok(updated) => {
+                let rv = updated["metadata"]["resourceVersion"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                status_with_rv(201, format!("pod {name} bound to {node}"), &rv)
+            }
+            Err(err) => etcd_status(err),
+        }
+    }
+
+    /// POST `/api/v1/namespaces/{ns}/pods/{name}/eviction` — mark for deletion.
+    fn pod_eviction(
+        &self,
+        method: &str,
+        namespace: &str,
+        name: &str,
+        query: &str,
+        body: &[u8],
+    ) -> (u16, Vec<u8>) {
+        if method != "POST" {
+            return status(405, format!("method {method} is not allowed"));
+        }
+        let Some(pods) = find("pods", "v1") else {
+            return status(500, "pods resource missing".into());
+        };
+        let eviction: Value =
+            serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
+        let mut grace = eviction
+            .pointer("/deleteOptions/gracePeriodSeconds")
+            .and_then(|v| v.as_i64())
+            .or_else(|| {
+                query.split('&').find_map(|pair| {
+                    let (k, v) = pair.split_once('=')?;
+                    (k == "gracePeriodSeconds").then_some(v.parse::<i64>().ok())?
+                })
+            })
+            .unwrap_or(30);
+        if grace < 0 {
+            grace = 0;
+        }
+        let mut pod = match self.get(pods, namespace, name) {
+            Ok(Some(p)) => p,
+            Ok(None) => return status(404, format!("Pod {name} not found")),
+            Err(err) => return etcd_status(err),
+        };
+        let now = now_rfc3339();
+        // Shorter grace on re-delete: adopt the smaller remaining window.
+        if pod["metadata"]["deletionTimestamp"].as_str().is_some() {
+            let prev = pod["metadata"]["deletionGracePeriodSeconds"]
+                .as_i64()
+                .unwrap_or(30);
+            if grace < prev {
+                pod["metadata"]["deletionGracePeriodSeconds"] = json!(grace);
+            }
+        } else {
+            pod["metadata"]["deletionTimestamp"] = json!(now);
+            pod["metadata"]["deletionGracePeriodSeconds"] = json!(grace);
+        }
+        match self.persist_object(pods, namespace, name, pod) {
+            Ok(updated) => {
+                let rv = updated["metadata"]["resourceVersion"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                status_with_rv(201, format!("eviction created for pod {name}"), &rv)
+            }
+            Err(err) => etcd_status(err),
+        }
+    }
+
+    /// Persist without write-coalesce (binding/eviction/grace updates must apply).
+    fn persist_object(
+        &self,
+        resource: Resource,
+        namespace: &str,
+        name: &str,
+        mut object: Value,
+    ) -> Result<Value, String> {
+        let namespace = if resource.namespaced { namespace } else { "" };
+        if let Some(meta) = object.get_mut("metadata").and_then(|m| m.as_object_mut()) {
+            meta.insert("name".into(), json!(name));
+            if resource.namespaced && !namespace.is_empty() {
+                meta.insert("namespace".into(), json!(namespace));
+            }
+        }
+        object["apiVersion"] = json!(resource.api_version);
+        object["kind"] = json!(resource.kind);
+        let key = storage_key(resource, namespace, name);
+        let persisted = without_version(&object);
+        let bytes = serde_json::to_vec(&persisted).map_err(|e| e.to_string())?;
+        let revision = self.etcd.put(&key, &bytes)?;
+        let updated = stamp(persisted, revision);
+        self.publish("MODIFIED", &updated);
+        Ok(updated)
     }
 
     /// Handle `/.../{name}/status` so Cilium LB-IPAM can set Service external IPs.
@@ -626,7 +776,7 @@ impl Store {
         body: &[u8],
     ) -> (u16, Vec<u8>) {
         match method {
-            "GET" => self.object("GET", resource, namespace, name, body),
+            "GET" => self.object("GET", resource, namespace, name, "", body),
             "PUT" | "POST" | "PATCH" => {
                 let incoming: Value = match serde_json::from_slice(body)
                     .or_else(|_| serde_yaml::from_slice(body))
@@ -748,6 +898,9 @@ impl Store {
         };
         if !object.is_object() {
             return status(400, "object must be a JSON object".into());
+        }
+        if let Err(msg) = validate_resource_object(resource, &object, create_only) {
+            return status(422, msg);
         }
         let name = name_from_url
             .map(str::to_string)
@@ -1030,18 +1183,98 @@ impl Store {
         Ok(())
     }
 
-    fn delete(&self, resource: Resource, namespace: &str, name: &str) -> (u16, Vec<u8>) {
+    fn delete(
+        &self,
+        resource: Resource,
+        namespace: &str,
+        name: &str,
+        query: &str,
+    ) -> (u16, Vec<u8>) {
         let namespace = if resource.namespaced { namespace } else { "" };
         let key = storage_key(resource, namespace, name);
-        let object = match self.get(resource, namespace, name) {
+        let mut object = match self.get(resource, namespace, name) {
             Ok(Some(object)) => object,
             Ok(None) => return status(404, format!("{} {name} not found", resource.kind)),
             Err(err) => return etcd_status(err),
         };
+        // Pods: honor gracePeriodSeconds when set; shorter grace on re-delete (1.38).
+        // No grace query keeps hard-delete (prior behavior / test compatibility).
+        if resource.kind == "Pod" {
+            let grace_opt = query.split('&').find_map(|pair| {
+                let (k, v) = pair.split_once('=')?;
+                (k == "gracePeriodSeconds").then_some(v.parse::<i64>().ok())?
+            });
+            if object["metadata"]["deletionTimestamp"].as_str().is_some() {
+                let prev = object["metadata"]["deletionGracePeriodSeconds"]
+                    .as_i64()
+                    .unwrap_or(30);
+                let grace = grace_opt.unwrap_or(prev).max(0);
+                if grace < prev {
+                    object["metadata"]["deletionGracePeriodSeconds"] = json!(grace);
+                    match self.persist_object(resource, namespace, name, object) {
+                        Ok(updated) => {
+                            let rv = updated["metadata"]["resourceVersion"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_string();
+                            return status_with_rv(
+                                200,
+                                format!("pod {name} deletion grace shortened"),
+                                &rv,
+                            );
+                        }
+                        Err(err) => return etcd_status(err),
+                    }
+                }
+                if grace == 0 {
+                    // fall through to hard delete
+                } else {
+                    let rv = object["metadata"]["resourceVersion"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string();
+                    return status_with_rv(
+                        200,
+                        format!("{} {name} already deleting", resource.kind),
+                        &rv,
+                    );
+                }
+            } else if let Some(grace) = grace_opt {
+                let grace = grace.max(0);
+                if grace > 0 {
+                    object["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
+                    object["metadata"]["deletionGracePeriodSeconds"] = json!(grace);
+                    match self.persist_object(resource, namespace, name, object) {
+                        Ok(updated) => {
+                            let rv = updated["metadata"]["resourceVersion"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_string();
+                            return status_with_rv(
+                                200,
+                                format!("pod {name} marked for deletion"),
+                                &rv,
+                            );
+                        }
+                        Err(err) => return etcd_status(err),
+                    }
+                }
+            }
+        }
         match self.etcd.delete(&key) {
             Ok(true) => {
                 self.publish("DELETED", &object);
-                let response = project_event_for_api(object, resource.api_version);
+                let rv = object["metadata"]["resourceVersion"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                let mut response = project_event_for_api(object, resource.api_version);
+                // Ensure clients see resourceVersion on the delete payload.
+                if response["metadata"]["resourceVersion"].as_str().unwrap_or("").is_empty()
+                    && !rv.is_empty()
+                {
+                    response["metadata"]["resourceVersion"] = json!(rv);
+                }
                 json_response(200, &response)
             }
             Ok(false) => status(404, format!("{} {name} not found", resource.kind)),
@@ -1325,7 +1558,6 @@ impl Store {
         Ok(rx)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn watcher_count(&self) -> usize {
         self.watchers.lock().expect("watchers").len()
     }
@@ -1521,6 +1753,14 @@ fn route(path: &str) -> Option<Target> {
                 (*name).to_string(),
             ))
         }
+        ["api", "v1", "namespaces", namespace, "pods", name, "binding"] => Some(Target::Binding(
+            (*namespace).to_string(),
+            (*name).to_string(),
+        )),
+        ["api", "v1", "namespaces", namespace, "pods", name, "eviction"] => Some(Target::Eviction(
+            (*namespace).to_string(),
+            (*name).to_string(),
+        )),
         ["apis", group, version, rest @ ..] => {
             route_resource(&format!("{group}/{version}"), rest)
         }
@@ -1930,6 +2170,24 @@ fn api_resource_list_body(group_version: &str) -> Value {
             })
         })
         .collect();
+    if group_version == "v1" {
+        resources.push(json!({
+            "name": "pods/binding",
+            "singularName": "",
+            "namespaced": true,
+            "kind": "Binding",
+            "verbs": ["create"]
+        }));
+        resources.push(json!({
+            "name": "pods/eviction",
+            "singularName": "",
+            "namespaced": true,
+            "kind": "Eviction",
+            "group": "policy",
+            "version": "v1",
+            "verbs": ["create"]
+        }));
+    }
     for r in dynamic_crds()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -3021,17 +3279,155 @@ fn json_response(code: u16, value: &Value) -> (u16, Vec<u8>) {
     (code, serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec()))
 }
 
+/// Basic 1.38 validation for DRA / DeviceTaintRule create-or-update.
+fn validate_resource_object(
+    resource: Resource,
+    object: &Value,
+    create_only: bool,
+) -> Result<(), String> {
+    if resource.api_version.starts_with("resource.k8s.io/") {
+        // Reject qualified names with more than one slash (e.g. a/b/c).
+        if let Some(devices) = object.pointer("/spec/devices").and_then(|d| d.as_array()) {
+            for device in devices {
+                if let Some(attrs) = device.get("attributes").and_then(|a| a.as_object()) {
+                    for key in attrs.keys() {
+                        if key.matches('/').count() > 1 {
+                            return Err(format!(
+                                "device attribute key {key:?} must not contain more than one slash"
+                            ));
+                        }
+                    }
+                }
+                if let Some(caps) = device.get("capacity").and_then(|a| a.as_object()) {
+                    for key in caps.keys() {
+                        if key.matches('/').count() > 1 {
+                            return Err(format!(
+                                "device capacity key {key:?} must not contain more than one slash"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if resource.kind == "DeviceTaintRule" {
+        let selector = object.pointer("/spec/deviceSelector");
+        match selector {
+            None => {}
+            Some(Value::Object(map)) if map.is_empty() => {
+                // Empty selector matches every device — warn via rejection on create
+                // when `all` is not explicitly true (1.38 intent).
+                if create_only {
+                    return Err(
+                        "deviceSelector is present but empty; set all: true to match every device"
+                            .into(),
+                    );
+                }
+            }
+            Some(sel) => {
+                if let Some(all) = sel.get("all") {
+                    if all.as_bool() == Some(false) {
+                        return Err("deviceSelector.all cannot be false".into());
+                    }
+                    if all.as_bool() == Some(true) {
+                        let extras = ["driver", "pool", "device", "selectors"];
+                        if extras.iter().any(|k| sel.get(*k).is_some()) {
+                            return Err(
+                                "deviceSelector.all cannot be combined with other selector fields"
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn status(code: u16, message: String) -> (u16, Vec<u8>) {
     json_response(
         code,
         &json!({
             "kind": "Status",
             "apiVersion": "v1",
-            "status": "Failure",
+            "status": if code < 400 { "Success" } else { "Failure" },
             "message": message,
             "code": code
         }),
     )
+}
+
+fn status_with_rv(code: u16, message: String, resource_version: &str) -> (u16, Vec<u8>) {
+    json_response(
+        code,
+        &json!({
+            "kind": "Status",
+            "apiVersion": "v1",
+            "status": if code < 400 { "Success" } else { "Failure" },
+            "message": message,
+            "code": code,
+            "metadata": {
+                "resourceVersion": resource_version
+            }
+        }),
+    )
+}
+
+/// Minimal Swagger 2.0 document for `GET /openapi/v2` (lazy-built once).
+pub(crate) fn openapi_v2() -> Value {
+    static DOC: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    DOC.get_or_init(|| {
+        let mut paths = serde_json::Map::new();
+        for r in RESOURCES {
+            let base = if r.api_version == "v1" {
+                if r.namespaced {
+                    format!("/api/v1/namespaces/{{namespace}}/{}", r.plural)
+                } else {
+                    format!("/api/v1/{}", r.plural)
+                }
+            } else if r.namespaced {
+                format!(
+                    "/apis/{}/namespaces/{{namespace}}/{}",
+                    r.api_version, r.plural
+                )
+            } else {
+                format!("/apis/{}/{}", r.api_version, r.plural)
+            };
+            let item = json!({
+                "get": {
+                    "description": format!("list or get {}", r.kind),
+                    "produces": ["application/json"],
+                    "responses": {"200": {"description": "OK"}}
+                },
+                "post": {
+                    "description": format!("create {}", r.kind),
+                    "produces": ["application/json"],
+                    "responses": {"201": {"description": "Created"}}
+                }
+            });
+            paths.insert(base, item);
+        }
+        paths.insert(
+            "/version".into(),
+            json!({
+                "get": {
+                    "description": "get the system Kubernetes version",
+                    "produces": ["application/json"],
+                    "responses": {"200": {"description": "OK"}}
+                }
+            }),
+        );
+        json!({
+            "swagger": "2.0",
+            "info": {
+                "title": "Kubernetes",
+                "version": k8s_release::Info::get().git_version
+            },
+            "paths": paths
+        })
+    })
+    .clone()
 }
 
 pub fn object_path(object: &Value) -> Result<String, String> {
@@ -4018,5 +4414,133 @@ mod tests {
             pod["spec"]["containers"][0]["resources"]["limits"]["cpu"],
             "2.5"
         );
+    }
+
+    #[test]
+    fn openapi_v2_is_non_empty_swagger() {
+        let doc = openapi_v2();
+        assert_eq!(doc["swagger"], "2.0");
+        assert!(doc["info"]["version"].as_str().unwrap_or("").contains("1.38"));
+        assert!(doc["paths"].as_object().unwrap().len() > 10);
+    }
+
+    #[test]
+    fn unknown_apis_path_returns_status_json() {
+        let store = Store::default();
+        let (code, body) = store.handle("GET", "/apis/not.a.group/v1/things", b"");
+        assert_eq!(code, 404);
+        let status: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status["kind"], "Status");
+        assert_eq!(status["code"], 404);
+    }
+
+    #[test]
+    fn pod_binding_and_eviction_include_resource_version() {
+        let store = Store::default();
+        let (code, _) = store.handle(
+            "POST",
+            "/api/v1/namespaces/default/pods",
+            br#"{"metadata":{"name":"bind-me","namespace":"default"},"spec":{"containers":[{"name":"c","image":"busybox"}]}}"#,
+        );
+        assert_eq!(code, 201);
+        let (code, body) = store.handle(
+            "POST",
+            "/api/v1/namespaces/default/pods/bind-me/binding",
+            br#"{"target":{"name":"node-a"}}"#,
+        );
+        assert_eq!(code, 201);
+        let status: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status["kind"], "Status");
+        assert!(!status["metadata"]["resourceVersion"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty());
+        let (code, pod) = store.handle("GET", "/api/v1/namespaces/default/pods/bind-me", b"");
+        assert_eq!(code, 200);
+        let pod: Value = serde_json::from_slice(&pod).unwrap();
+        assert_eq!(pod["spec"]["nodeName"], "node-a");
+
+        let (code, body) = store.handle(
+            "POST",
+            "/api/v1/namespaces/default/pods/bind-me/eviction",
+            br#"{"deleteOptions":{"gracePeriodSeconds":5}}"#,
+        );
+        assert_eq!(code, 201);
+        let status: Value = serde_json::from_slice(&body).unwrap();
+        assert!(!status["metadata"]["resourceVersion"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty());
+        let (code, pod) = store.handle("GET", "/api/v1/namespaces/default/pods/bind-me", b"");
+        assert_eq!(code, 200);
+        let pod: Value = serde_json::from_slice(&pod).unwrap();
+        assert!(pod["metadata"]["deletionTimestamp"].as_str().is_some());
+        assert_eq!(pod["metadata"]["deletionGracePeriodSeconds"], 5);
+
+        // Shorter grace on re-delete.
+        let (code, body) = store.handle(
+            "DELETE",
+            "/api/v1/namespaces/default/pods/bind-me?gracePeriodSeconds=1",
+            b"",
+        );
+        assert_eq!(code, 200);
+        let status: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status["kind"], "Status");
+        let (code, pod) = store.handle("GET", "/api/v1/namespaces/default/pods/bind-me", b"");
+        assert_eq!(code, 200);
+        let pod: Value = serde_json::from_slice(&pod).unwrap();
+        assert_eq!(pod["metadata"]["deletionGracePeriodSeconds"], 1);
+    }
+
+    #[test]
+    fn device_taint_rule_and_workload_apis_register() {
+        let store = Store::default();
+        let (code, body) = store.handle("GET", "/apis/resource.k8s.io/v1", b"");
+        assert_eq!(code, 200);
+        let list: Value = serde_json::from_slice(&body).unwrap();
+        let names: Vec<_> = list["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["name"].as_str())
+            .collect();
+        assert!(names.contains(&"devicetaintrules"));
+
+        let (code, _) = store.handle(
+            "POST",
+            "/apis/resource.k8s.io/v1/devicetaintrules",
+            br#"{"metadata":{"name":"all-taint"},"spec":{"deviceSelector":{}}}"#,
+        );
+        assert_eq!(code, 422);
+
+        let (code, _) = store.handle(
+            "POST",
+            "/apis/resource.k8s.io/v1/devicetaintrules",
+            br#"{"metadata":{"name":"all-taint"},"spec":{"deviceSelector":{"all":true},"taint":{"key":"k","effect":"NoSchedule"}}}"#,
+        );
+        assert_eq!(code, 201);
+
+        let (code, body) = store.handle("GET", "/apis/scheduling.k8s.io/v1", b"");
+        assert_eq!(code, 200);
+        let list: Value = serde_json::from_slice(&body).unwrap();
+        let names: Vec<_> = list["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["name"].as_str())
+            .collect();
+        assert!(names.contains(&"workloads"));
+        assert!(names.contains(&"podgroups"));
+
+        let (code, body) = store.handle("GET", "/apis/scheduling.k8s.io/v1beta1", b"");
+        assert_eq!(code, 200);
+        let list: Value = serde_json::from_slice(&body).unwrap();
+        let names: Vec<_> = list["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["name"].as_str())
+            .collect();
+        assert!(names.contains(&"compositepodgroups"));
     }
 }

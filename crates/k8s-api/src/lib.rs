@@ -7,6 +7,7 @@
 mod alias;
 mod authz;
 mod client;
+mod compat_cli;
 mod cri;
 mod etcd;
 mod exec;
@@ -24,6 +25,7 @@ mod store;
 mod watch;
 
 pub use client::Client;
+pub use compat_cli::filter_component_args;
 pub use kubeconfig::Kubeconfig;
 pub use exec::{native_protocol as native_exec_protocol, ExecOutput};
 pub use forward::program as program_service_forwarding;
@@ -43,8 +45,8 @@ pub use kubectl::{
 };
 pub use gateway::{run as run_gateway, GatewayConfig};
 pub use server::{
-    config_from_root, kubelet_server_config, spawn_background, spawn_background_with_tcp, ExecRole,
-    ServerConfig, ServerHandle,
+    config_from_root, kubelet_server_config, live_quic_connections, spawn_background,
+    spawn_background_with_tcp, ExecRole, ServerConfig, ServerHandle,
 };
 pub use store::object_path;
 
