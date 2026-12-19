@@ -2,7 +2,9 @@
 
 Native Kubernetes in this repo. The Go tree at `../k8s-go-apps` is the behavior reference. Binaries do not wrap the Go `kubeadm`, `kubelet`, or `kube-apiserver`.
 
-Target release is Kubernetes 1.38. The API is HTTP/3. Exec, logs, and port-forward use the v5 and port-forward stream protocols on that connection. etcd stays gRPC when a real datastore is added. SPDY remotecommand is refused.
+Target release is Kubernetes 1.38 (see [k8s-1.38-gap-matrix.md](k8s-1.38-gap-matrix.md)). The API is HTTP/3. With `--allow-tcp`, kube-apiserver also serves HTTP/2 and HTTP/1.1 over TLS on the same port for stock clients (Cilium, cert-manager, client-go, kube-rs). Exec, logs, and port-forward use the v5 and port-forward stream protocols. SPDY remotecommand is refused.
+
+Checked against the code and the two live clusters (pertisk-vms on CRI-O, Proxmox on containerd) on 2026-12-19. `[~]` means present with a limit that is written next to it.
 
 ## 1. Foundations
 
@@ -10,6 +12,7 @@ Target release is Kubernetes 1.38. The API is HTTP/3. Exec, logs, and port-forwa
 - [x] `k8s-phase`: ordered nested workflows without cobra
 - [x] `k8s-transport`: HTTP/3, WebTransport, and v5 stream names
 - [x] Component identity for every binary
+- [x] Stock kubeadm flags (`--leader-elect=true`, `--bind-address`, `--authentication-kubeconfig`, ...) are accepted and filtered by `compat_cli`, so static pod manifests do not crash the binaries
 
 ## 2. kubeadm init and reset
 
@@ -17,37 +20,43 @@ Target release is Kubernetes 1.38. The API is HTTP/3. Exec, logs, and port-forwa
 - [x] Init writes PKI, kubeconfigs, static pod manifests, kubelet config, and the join command under `--root-dir` (default `kubernetes/`)
 - [x] Idempotent certificates and kubeconfigs; reset deletes what init wrote
 - [x] Upload config, certificates, the bootstrap token, control-plane labels, and addon manifests when kube-apiserver is listening
-- [x] Join: a worker uses the token and CA hash, then kubelet registers. `--control-plane --certificate-key` downloads the sealed certificates, writes this node's control-plane files, and marks the node
+- [~] Join: a worker uses the token and CA hash, then kubelet registers. `--control-plane --certificate-key` downloads the sealed certificates, writes this node's control-plane files, and marks the node. It records an etcd member, but there is no Raft, so a joined master does not share the first master's data (see section 7)
 - [x] Upgrade apply and upgrade node
 
 ## 3. HTTP/3 API
 
-- [x] `kube-apiserver` serves an in-memory API on HTTP/3 with client certificates
-- [x] Nodes, namespaces, pods, services, endpoints, configmaps, secrets, deployments, daemonsets
+- [x] `kube-apiserver` serves the API on HTTP/3 with client certificates
+- [x] Core, apps, batch, discovery, coordination, scheduling, storage, RBAC, admission, autoscaling, resource (DRA) groups, and CRDs
 - [x] `kubectl get` and `kubectl apply`
-- [x] Watches as long-lived HTTP/3 streams
-- [x] Replace the in-memory store with etcd over gRPC
+- [x] Watches as long-lived HTTP/3 streams, with 10s keepalive BOOKMARKs and a `timeoutSeconds` deadline
+- [x] TCP fallback (`--allow-tcp`): HTTP/2 with flow control (`h2_send`) and HTTP/1.1 keep-alive, including chunked watches
+- [~] Datastore: a built-in single-node etcd v3 server (`Range`/`Put`/`DeleteRange` over gRPC on loopback) persisted to `etcd-data/kv.json`. No Raft, no TLS, no revision history. `--etcd-servers` / `PERTISK_ETCD_SERVERS` connects only the first listed endpoint, in plaintext, and no cluster uses it
+- [x] Optimistic concurrency for `coordination.k8s.io` Leases: a PUT with a stale `resourceVersion` returns 409 Conflict, and Lease writes are never coalesced
+- [ ] Optimistic concurrency for every other resource (stale `resourceVersion` on PUT is accepted today)
 - [x] Authentication: a client certificate is the user named by its subject, and a service-account token secret is `system:serviceaccount:<namespace>:<name>`. `SelfSubjectReview` reports the caller
-- [x] Authorization: Role and ClusterRole bindings allow or deny the caller. `kubernetes-admin`, `system:masters`, and `kubeadm:cluster-admins` may do anything. The controller-manager and scheduler have bootstrap ClusterRoles that allow only what their loops use. `system:node:<name>` may change that node and the pods assigned to it, and read only the secrets and configmaps those pods name
+- [x] Authorization: Role and ClusterRole bindings allow or deny the caller. `kubernetes-admin`, `system:masters`, and `kubeadm:cluster-admins` may do anything. The controller-manager and scheduler have bootstrap ClusterRoles that allow only what their loops use (both include `get`/`create`/`update` on `leases`, re-added at startup if missing). `system:node:<name>` may change that node and the pods assigned to it, and read only the secrets and configmaps those pods name
+- [x] Memory: finished client requests close their QUIC connection; the server leaves a connection's accept loop when QUIC closes; a stalled watch stream is reset instead of left buffered; QUIC `send_window` is 4 MiB; jemalloc arenas are purged every 30s and `[mem]` (heap plus live QUIC/h3/h2/h1 counts) is logged every minute
 
 ## 4. Control plane loops
 
-- [x] Controller manager creates Deployment and DaemonSet pods and Service Endpoints
-- [x] Scheduler binds pods that have no node to a Ready node
+- [x] Controller manager: Deployment (via ReplicaSet), DaemonSet, StatefulSet, Job, CronJob, HPA, PV/PVC binding, garbage collection, Endpoints and EndpointSlices
+- [x] Scheduler binds pods that have no node to a Ready node (taints, nodeSelector, requests, priority)
 - [x] kube-proxy writes `kube-proxy-rules` from Endpoints
 - [x] Controllers, scheduler, kubelet, and kube-proxy follow watches instead of `--once`
-- [x] kube-proxy programs host forwarding, not only a rules file
+- [x] kube-proxy programs host forwarding, not only a rules file (userspace TCP/UDP; ClusterIP aliases are opt-in)
+- [x] Leader election with `--leader-elect`: holder identity is `<hostname>_<pid>`, renewal every 10s with a 15s TTL, conflicts mean "not leader", creation uses POST so two candidates cannot both create the Lease
 
 ## 5. Kubelet and node streams
 
 - [x] Kubelet registers the node, publishes static pods, and marks bound pods Running
 - [x] Kubelet listens on HTTP/3 and records that port on the node
-- [x] `kubectl exec` proxies `v5.channel.k8s.io` to kubelet
+- [x] `kubectl exec` proxies `v5.channel.k8s.io` to kubelet, plus WebSocket exec over HTTP/1.1
 - [x] `kubectl logs` and `kubectl port-forward` (`portforward.k8s.io`)
 - [x] Kubelet starts a pod `command` in `pods/<namespace>/<name>/` and stores its output
 - [x] Run that process in its own network namespace, not on the host network
 - [x] Pull a container image and run its entrypoint from the unpacked root
-- [x] Start host-network static pods (etcd, kube-apiserver, controller-manager, scheduler) without fighting a process that is already bound to the same port
+- [x] CRI runtimes: CRI-O and containerd (`PERTISK_CRI`), CNI pod networking, probes, restarts, volumes (hostPath, emptyDir, NFS, CSI, PVC)
+- [x] Start host-network static pods (etcd, kube-apiserver, controller-manager, scheduler) without fighting a process that is already bound to the same port; the "already bound" skip is written to the pod log once, not on every sync
 - [x] Attach, resize, and separate QUIC streams per channel (stdin, stdout, stderr, error, resize, close)
 
 ## 6. A cluster you can start from this checkout
@@ -58,10 +67,26 @@ The example `kubectl logs` needs files that only `kubeadm init` writes. A fresh 
 - [x] Second init (or a resume) uploads config and addons once the apiserver answers `/healthz`
 - [x] `kubelet` without `--once`, then `kubectl get pods` and `kubectl logs` against a pod that has a `command`
 
+## 7. Multi-master HA (open)
+
+Both live clusters have three masters, but only the first one serves the API. Every kubeconfig (admin, kubelet, controller-manager, scheduler) points at 10.1.1.12 on pertisk-vms and 10.1.1.39 on Proxmox. The other four kube-apiservers run with their own nearly empty `kv.json` (about 5.5 KB) and get no traffic. Controller-manager and scheduler HA works because every replica talks to that one apiserver. If the first master goes down, the cluster's API and its data are gone until it comes back.
+
+- [x] Controller-manager and scheduler leader election across masters (section 4)
+- [~] Client endpoint failover: `PERTISK_APISERVER_ENDPOINTS` makes clients probe a list of apiservers over TCP and pick the first that answers. It is not set on any node, and failing over would reach an apiserver with different data
+- [ ] Replicated datastore: Raft in the built-in etcd, or `--etcd-servers` against a real etcd cluster (all endpoints, TLS with the `etcd/` client certificates kubeadm writes)
+- [ ] A control-plane endpoint that moves between masters (VIP or load balancer) in kubeconfigs, instead of the first master's address
+- [ ] Remove the duplicate controller-manager and scheduler on masters: each master runs both a systemd unit and a kubelet static pod for each. Both now pass `--leader-elect`, so this costs processes, not correctness
+
+## 8. Verification
+
+- [x] `cargo test -p k8s-api --lib` (117 tests)
+- [ ] `cargo test -p k8s-api --test http3`: 5 tests fail on current HEAD as well as with local changes (`watch_is_a_long_lived_http3_stream`, `exec_is_proxied_to_kubelet_over_v5`, `deployment_is_scheduled_and_proxied`, `control_plane_loops_run_under_their_own_identities`, `scheduler_binds_a_pod_when_its_watch_fires`)
+- [x] `scripts/smoke-test.sh` against a live cluster
+
 ## Suggested order
 
-1. Bring up `kubernetes/` so the commands in the README run on this machine.
-2. HTTP/3 watches, then point the controller manager, scheduler, kubelet, and kube-proxy at them.
-3. Worker join.
-4. Pod network namespace and image execution.
-5. etcd, then upgrade.
+1. Fix the 5 failing `http3` integration tests so regressions show up.
+2. Replicated datastore, then a moving control-plane endpoint (section 7).
+3. `resourceVersion` conflicts for every resource, not only Leases.
+4. Drop the duplicate systemd controller-manager and scheduler on masters.
+5. Remaining 1.38 items in [k8s-1.38-gap-matrix.md](k8s-1.38-gap-matrix.md) and [no-official-k8s-plan.md](no-official-k8s-plan.md).

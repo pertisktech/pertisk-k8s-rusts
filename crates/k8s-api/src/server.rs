@@ -300,6 +300,9 @@ fn bind(config: ServerConfig) -> impl std::future::Future<Output = Result<quinn:
                 .try_into()
                 .expect("90s idle timeout fits IdleTimeout"),
         ));
+        // Default is 10 MiB of unacked data per connection; a client that stops
+        // reading its watch streams pinned that much RSS per QUIC session.
+        transport.send_window(4 * 1024 * 1024);
         server.transport_config(Arc::new(transport));
         quinn::Endpoint::server(server, config.bind).map_err(ApiError::message)
     }
@@ -1945,6 +1948,7 @@ where
             }
             .line();
             if stream.send_data(Bytes::from(line)).await.is_err() {
+                stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
                 return Ok(());
             }
         }
@@ -1993,6 +1997,7 @@ where
     let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(10));
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let _ = keepalive.tick().await; // skip immediate first tick
+    let mut abandoned = false;
     loop {
         tokio::select! {
             changed = shutdown.changed() => {
@@ -2023,7 +2028,10 @@ where
                 .await
                 {
                     Ok(Ok(())) => {}
-                    _ => break,
+                    _ => {
+                        abandoned = true;
+                        break;
+                    }
                 }
             }
             event = events.recv() => {
@@ -2060,12 +2068,22 @@ where
                 .await
                 {
                     Ok(Ok(())) => {}
-                    _ => return Ok(()),
+                    _ => {
+                        abandoned = true;
+                        break;
+                    }
                 }
             }
         }
     }
-    let _ = stream.finish().await;
+    if abandoned {
+        // Dropping or finishing a stalled stream leaves every unacked byte in
+        // quinn's send buffer until the (kept-alive) connection closes; a reset
+        // frees it now.
+        stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+    } else {
+        let _ = stream.finish().await;
+    }
     Ok(())
 }
 

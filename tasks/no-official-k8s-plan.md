@@ -18,9 +18,9 @@ Goal: close the remaining gaps between `pertisk-k8s-rusts` and upstream Kubernet
 
 ## 3. High Availability & Multi-Master etcd (Priority: High)
 
-- [x] **External / multi-master etcd support (`--etcd-servers`)**: `kube-apiserver` accepts `--etcd-servers <host:port>` (or `PERTISK_ETCD_SERVERS`) to connect multiple masters to a shared 3-node Raft etcd v3 cluster instead of local single-node etcd.
+- [ ] **External / multi-master etcd support (`--etcd-servers`)**: `kube-apiserver` accepts `--etcd-servers <host:port>` (or `PERTISK_ETCD_SERVERS`), but connects only the first endpoint, in plaintext, and no live cluster uses it. The built-in etcd has no Raft, so each master keeps its own `kv.json` (see `tasks/plan.md` section 7).
 - [x] **Leader election (`coordination.k8s.io/v1` `Lease`)**: implemented `acquire_or_renew_lease` and wired `--leader-elect` into both `kube-controller-manager` and `kube-scheduler` for HA multi-master failover.
-- [x] **Control-plane endpoint failover**: `Client::from_kubeconfig_file` probes `PERTISK_APISERVER_ENDPOINTS` (dual-stack IPv4 + IPv6) and automatically selects the first healthy apiserver endpoint.
+- [ ] **Control-plane endpoint failover**: `Client::from_kubeconfig_file` probes `PERTISK_APISERVER_ENDPOINTS` (dual-stack IPv4 + IPv6) over TCP and selects the first that answers. Not set on any node, and until the datastore is replicated a failover would reach an apiserver with different data.
 
 ## 4. Scheduler & Policy Enforcement (Priority: Medium)
 
