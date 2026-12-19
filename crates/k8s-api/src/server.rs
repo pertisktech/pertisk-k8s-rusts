@@ -303,9 +303,33 @@ fn bind(config: ServerConfig) -> impl std::future::Future<Output = Result<quinn:
         // Default is 10 MiB of unacked data per connection; a client that stops
         // reading its watch streams pinned that much RSS per QUIC session.
         transport.send_window(4 * 1024 * 1024);
+        // Clients multiplex every unary request onto one pooled connection;
+        // quinn's default of 100 open streams would queue a busy controller.
+        transport.max_concurrent_bidi_streams(1024u32.into());
         server.transport_config(Arc::new(transport));
-        quinn::Endpoint::server(server, config.bind).map_err(ApiError::message)
+        let socket = udp_socket(config.bind).map_err(ApiError::message)?;
+        let runtime = quinn::default_runtime()
+            .ok_or_else(|| ApiError::message("no async runtime for QUIC"))?;
+        quinn::Endpoint::new(quinn::EndpointConfig::default(), Some(server), socket, runtime)
+            .map_err(ApiError::message)
     }
+}
+
+/// Kernel-default UDP buffers (~208 KiB) drop datagrams when watch fan-out
+/// or a large LIST bursts; the kernel clamps the request to `net.core.{r,w}mem_max`.
+const UDP_BUFFER_BYTES: usize = 7 * 1024 * 1024;
+
+fn udp_socket(addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    if addr.is_ipv6() {
+        let _ = socket.set_only_v6(false);
+    }
+    let _ = socket.set_recv_buffer_size(UDP_BUFFER_BYTES);
+    let _ = socket.set_send_buffer_size(UDP_BUFFER_BYTES);
+    socket.bind(&addr.into())?;
+    socket.set_nonblocking(true)?;
+    Ok(socket.into())
 }
 
 async fn accept_loop(

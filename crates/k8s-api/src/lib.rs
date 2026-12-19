@@ -14,6 +14,7 @@ mod exec;
 mod forward;
 mod gateway;
 mod gateway_ws;
+mod h3pool;
 mod images;
 mod kubeconfig;
 mod kubelet_sync;

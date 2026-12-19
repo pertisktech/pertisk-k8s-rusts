@@ -11,6 +11,12 @@ use crate::ApiError;
 
 static CRYPTO: Once = Once::new();
 
+/// `PERTISK_H3_POOL=0` restores one QUIC connection per request.
+fn pool_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("PERTISK_H3_POOL").map_or(true, |v| v != "0"))
+}
+
 pub(crate) fn install_crypto() {
     CRYPTO.call_once(|| {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -166,6 +172,14 @@ impl Client {
             .iter()
             .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
             .collect();
+        if pool_enabled() {
+            let handle = crate::h3pool::runtime().spawn(async move {
+                tokio::time::timeout(timeout, client.pooled_exchange(&method, &path, &body, &headers))
+                    .await
+                    .map_err(|_| ApiError::Unreachable(format!("timed out talking to {}", client.addr)))?
+            });
+            return futures::executor::block_on(handle).map_err(ApiError::message)?;
+        }
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -182,6 +196,39 @@ impl Client {
             .await
             .map_err(|_| ApiError::Unreachable(format!("timed out talking to {}", client.addr)))?
         })
+    }
+
+    fn mtls_config(&self) -> Result<rustls::ClientConfig, ApiError> {
+        install_crypto();
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in load_certs(&self.ca_pem)? {
+            roots.add(cert).map_err(ApiError::message)?;
+        }
+        let mut tls = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(load_certs(&self.cert_pem)?, load_key(&self.key_pem)?)
+            .map_err(ApiError::message)?;
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        Ok(tls)
+    }
+
+    /// Unary request on the process-wide HTTP/3 connection pool. Must run on
+    /// the pool runtime, which owns the pooled connections' drivers.
+    async fn pooled_exchange(
+        &self,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        headers: &[(String, String)],
+    ) -> Result<(u16, Vec<u8>), ApiError> {
+        let identity = crate::h3pool::Identity {
+            addr: self.addr,
+            server_name: &self.server_name,
+            ca_pem: &self.ca_pem,
+            cert_pem: &self.cert_pem,
+            key_pem: &self.key_pem,
+        };
+        crate::h3pool::round_trip(identity, || self.mtls_config(), method, path, body, headers).await
     }
 
     pub fn exec_pod(
@@ -300,16 +347,21 @@ impl Client {
         body: &[u8],
         headers: &[(&str, &str)],
     ) -> Result<(u16, Vec<u8>), ApiError> {
-        install_crypto();
-        let mut roots = rustls::RootCertStore::empty();
-        for cert in load_certs(&self.ca_pem)? {
-            roots.add(cert).map_err(ApiError::message)?;
+        if pool_enabled() {
+            let client = self.clone();
+            let method = method.to_string();
+            let path = path.to_string();
+            let body = body.to_vec();
+            let headers: Vec<(String, String)> = headers
+                .iter()
+                .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+                .collect();
+            return crate::h3pool::runtime()
+                .spawn(async move { client.pooled_exchange(&method, &path, &body, &headers).await })
+                .await
+                .map_err(ApiError::message)?;
         }
-        let mut tls = rustls::ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_client_auth_cert(load_certs(&self.cert_pem)?, load_key(&self.key_pem)?)
-            .map_err(ApiError::message)?;
-        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let tls = self.mtls_config()?;
         http_round_trip(self.addr, &self.server_name, tls, method, path, body, headers).await
     }
 

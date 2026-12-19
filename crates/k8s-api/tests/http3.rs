@@ -72,6 +72,24 @@ fn finished_requests_release_their_quic_connections() {
             .unwrap();
         assert_eq!(status, 200);
     }
+    // Concurrent callers on a pooled connection multiplex streams instead of
+    // opening a QUIC connection each.
+    let threads: Vec<_> = (0..16)
+        .map(|_| {
+            let client = client.clone();
+            std::thread::spawn(move || {
+                for _ in 0..5 {
+                    let (status, _) = client
+                        .request("GET", "/healthz", b"", Duration::from_secs(3))
+                        .unwrap();
+                    assert_eq!(status, 200);
+                }
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().unwrap();
+    }
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while k8s_api::live_quic_connections() > 2 && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
