@@ -995,6 +995,17 @@ impl Store {
         if create_only && existing.is_some() {
             return status(409, format!("{} {name} already exists", resource.kind));
         }
+        if requires_matching_resource_version(resource) {
+            let sent = object["metadata"]["resourceVersion"].as_str().unwrap_or("");
+            let current = existing.as_ref().map(|e| e.mod_revision.to_string());
+            let stale = match &current {
+                Some(current) => !sent.is_empty() && sent != current,
+                None => !sent.is_empty() && !create_only,
+            };
+            if stale {
+                return conflict(resource, &name);
+            }
+        }
         let stored_existing = existing
             .as_ref()
             .and_then(|e| serde_json::from_slice::<Value>(&e.value).ok());
@@ -2911,8 +2922,6 @@ fn write_coalesce_ms(resource: Resource) -> u128 {
         10_000
     } else if resource.api_version == "v1" && matches!(resource.kind, "Endpoints" | "Event") {
         10_000
-    } else if resource.api_version == "coordination.k8s.io/v1" && resource.kind == "Lease" {
-        5_000
     } else if resource.api_version == "v1" && resource.kind == "Pod" {
         // Kubelet status heartbeats; short window so Ready flips stay responsive.
         2_000
@@ -2921,9 +2930,11 @@ fn write_coalesce_ms(resource: Resource) -> u128 {
     }
 }
 
+/// Leases are deliberately absent: leader election needs every renew and
+/// takeover persisted and checked against resourceVersion, and a cached 200
+/// would tell a second contender it won a write that was dropped.
 fn should_coalesce_writes(resource: Resource) -> bool {
     resource.api_version.starts_with("cilium.io/")
-        || (resource.api_version == "coordination.k8s.io/v1" && resource.kind == "Lease")
         || (resource.api_version == "v1"
             && matches!(resource.kind, "Endpoints" | "Event" | "Pod"))
         || (resource.api_version == "apps/v1" && resource.kind == "ReplicaSet")
@@ -3354,6 +3365,36 @@ fn status(code: u16, message: String) -> (u16, Vec<u8>) {
             "status": if code < 400 { "Success" } else { "Failure" },
             "message": message,
             "code": code
+        }),
+    )
+}
+
+/// Resources whose updates must carry the stored resourceVersion (when they
+/// send one) so concurrent writers get 409 instead of silently overwriting.
+fn requires_matching_resource_version(resource: Resource) -> bool {
+    resource.api_version == "coordination.k8s.io/v1" && resource.kind == "Lease"
+}
+
+/// The 409 client-go and kube-rs leader election recognise as a lost race.
+fn conflict(resource: Resource, name: &str) -> (u16, Vec<u8>) {
+    let group = resource.api_version.split_once('/').map(|(g, _)| g).unwrap_or("");
+    let qualified = if group.is_empty() {
+        resource.plural.to_string()
+    } else {
+        format!("{}.{group}", resource.plural)
+    };
+    json_response(
+        409,
+        &json!({
+            "kind": "Status",
+            "apiVersion": "v1",
+            "status": "Failure",
+            "message": format!(
+                "Operation cannot be fulfilled on {qualified} \"{name}\": the object has been modified; please apply your changes to the latest version and try again"
+            ),
+            "reason": "Conflict",
+            "details": {"name": name, "group": group, "kind": resource.plural},
+            "code": 409
         }),
     )
 }
@@ -3838,6 +3879,55 @@ fn decode_k8s_protobuf(body: &[u8]) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lease_updates_are_checked_against_resource_version_and_never_coalesced() {
+        let store = Store::default();
+        let path = "/apis/coordination.k8s.io/v1/namespaces/kube-system/leases/lock";
+        let (code, body) = store.handle(
+            "POST",
+            "/apis/coordination.k8s.io/v1/namespaces/kube-system/leases",
+            br#"{"metadata":{"name":"lock"},"spec":{"holderIdentity":"a","leaseDurationSeconds":15}}"#,
+        );
+        assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+        let created: Value = serde_json::from_slice(&body).unwrap();
+        let rv = created["metadata"]["resourceVersion"].as_str().unwrap().to_string();
+
+        let renew = |holder: &str, rv: &str, at: &str| {
+            store.handle(
+                "PUT",
+                path,
+                json!({"metadata":{"name":"lock","resourceVersion":rv},"spec":{"holderIdentity":holder,"leaseDurationSeconds":15,"renewTime":at}})
+                    .to_string()
+                    .as_bytes(),
+            )
+        };
+        let (code, body) = renew("a", &rv, "2026-12-19T00:00:01.000000Z");
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let renewed: Value = serde_json::from_slice(&body).unwrap();
+        let rv2 = renewed["metadata"]["resourceVersion"].as_str().unwrap().to_string();
+        assert_ne!(rv2, rv);
+
+        let (code, body) = renew("b", &rv, "2026-12-19T00:00:02.000000Z");
+        assert_eq!(code, 409, "{}", String::from_utf8_lossy(&body));
+        let status: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status["reason"], "Conflict");
+
+        // Back-to-back renews by the holder must each persist (no coalescing).
+        let (code, body) = renew("a", &rv2, "2026-12-19T00:00:03.000000Z");
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let renewed: Value = serde_json::from_slice(&body).unwrap();
+        let rv3 = renewed["metadata"]["resourceVersion"].as_str().unwrap().to_string();
+        let (_, body) = store.handle("GET", path, b"");
+        let stored: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(stored["spec"]["renewTime"], "2026-12-19T00:00:03.000000Z");
+
+        let (code, _) = renew("b", &rv3, "2026-12-19T00:00:04.000000Z");
+        assert_eq!(code, 200);
+        let (_, body) = store.handle("GET", path, b"");
+        let stored: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(stored["spec"]["holderIdentity"], "b");
+    }
 
     #[test]
     fn decode_owner_reference_preserves_controller_flags() {

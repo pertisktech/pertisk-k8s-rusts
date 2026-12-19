@@ -34,7 +34,7 @@ pub use kubelet_sync::sync_once_serving as kubelet_sync_serving;
 pub use runtime::supervise as supervise_pods;
 pub use alias::remove_all as remove_cluster_ip_aliases;
 pub use reconcile::{
-    acquire_or_renew_lease, controller_sync_once, mark_pods_running, proxy_sync_once,
+    acquire_or_renew_lease, leader_identity, controller_sync_once, mark_pods_running, proxy_sync_once,
     scheduler_sync_once, sync_controllers, sync_proxy, sync_scheduler, ProxyOptions,
 };
 pub use kubectl::{

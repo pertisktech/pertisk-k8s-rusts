@@ -79,7 +79,7 @@ fn start_container(
                 .map(|addr| addr.to_string())
                 .collect::<Vec<_>>()
                 .join(", ");
-            note(
+            note_once(
                 pod_dir,
                 namespace,
                 name,
@@ -155,6 +155,28 @@ fn note(pod_dir: &Path, namespace: &str, name: &str, message: &str) -> Result<()
         .map_err(ApiError::message)?;
     writeln!(file, "{message}").map_err(ApiError::message)?;
     Ok(())
+}
+
+/// Like [`note`], but skip the write when it would repeat the log's last line.
+/// Sync re-checks every few seconds, so a port that stays occupied otherwise
+/// appends the same line forever.
+fn note_once(pod_dir: &Path, namespace: &str, name: &str, message: &str) -> Result<(), ApiError> {
+    use std::io::{Read, Seek, SeekFrom};
+    let path = pod_dir.join(namespace).join(name).join("log");
+    if let Ok(mut file) = fs::File::open(&path) {
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let tail_len = (message.len() as u64 + 2).min(len);
+        let mut tail = Vec::new();
+        if file.seek(SeekFrom::Start(len - tail_len)).is_ok()
+            && file.read_to_end(&mut tail).is_ok()
+        {
+            let tail = String::from_utf8_lossy(&tail);
+            if tail.trim_end_matches('\n').rsplit('\n').next() == Some(message) {
+                return Ok(());
+            }
+        }
+    }
+    note(pod_dir, namespace, name, message)
 }
 
 fn launch(
@@ -711,6 +733,24 @@ mod tests {
             "{skip_log}"
         );
         assert!(!skip_log.contains("started"), "{skip_log}");
+        assert!(!start_container(
+            &pod_dir,
+            "kube-system",
+            "kube-apiserver",
+            "kube-apiserver",
+            &skipped,
+            "Never",
+            true,
+        )
+        .unwrap());
+        let again = fs::read_to_string(
+            pod_dir
+                .join("kube-system")
+                .join("kube-apiserver")
+                .join("log"),
+        )
+        .unwrap();
+        assert_eq!(again.matches("is already bound").count(), 1, "{again}");
         assert!(!pod_dir
             .join("kube-system")
             .join("kube-apiserver")

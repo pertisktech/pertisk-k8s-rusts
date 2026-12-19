@@ -56,7 +56,7 @@ fn main() {
         std::thread::sleep(Duration::from_secs(resync_secs));
         if let Ok(client) = k8s_api::Client::from_kubeconfig_file(&resync_kubeconfig) {
             if resync_leader {
-                let holder = std::env::var("HOSTNAME").unwrap_or_else(|_| "controller-manager".into());
+                let holder = k8s_api::leader_identity();
                 if !k8s_api::acquire_or_renew_lease(&client, "kube-system", "kube-controller-manager", &holder, 15).unwrap_or(false) {
                     continue;
                 }
@@ -70,7 +70,7 @@ fn main() {
                 eprintln!("kube-controller-manager watching the API");
                 if let Err(err) = client.follow(WATCHES, |client| {
                     if cli.leader_elect {
-                        let holder = std::env::var("HOSTNAME").unwrap_or_else(|_| "controller-manager".into());
+                        let holder = k8s_api::leader_identity();
                         if !k8s_api::acquire_or_renew_lease(client, "kube-system", "kube-controller-manager", &holder, 15)? {
                             return Ok(());
                         }

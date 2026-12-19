@@ -1391,20 +1391,29 @@ pub fn acquire_or_renew_lease(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    if let Ok(mut lease) = client.get_json(&path) {
-        let holder = lease["spec"]["holderIdentity"].as_str().unwrap_or("");
-        let renew_epoch = lease["metadata"]["annotations"]["pertisk.io/renew-epoch"]
-            .as_str()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
-        if holder != holder_id && now < renew_epoch.saturating_add(ttl_secs) {
-            return Ok(false);
+    match client.get_json(&path) {
+        Ok(mut lease) => {
+            let holder = lease["spec"]["holderIdentity"].as_str().unwrap_or("");
+            let renew_epoch = lease["metadata"]["annotations"]["pertisk.io/renew-epoch"]
+                .as_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            if holder != holder_id && now < renew_epoch.saturating_add(ttl_secs) {
+                return Ok(false);
+            }
+            lease["spec"]["holderIdentity"] = json!(holder_id);
+            lease["spec"]["leaseDurationSeconds"] = json!(ttl_secs);
+            lease["metadata"]["annotations"]["pertisk.io/renew-epoch"] = json!(now.to_string());
+            // The PUT carries the resourceVersion we read, so a contender that
+            // wrote in between makes this 409 instead of both claiming the lock.
+            return match client.put_json(&path, &lease) {
+                Ok(_) => Ok(true),
+                Err(ApiError::Status { code: 409, .. }) => Ok(false),
+                Err(err) => Err(err),
+            };
         }
-        lease["spec"]["holderIdentity"] = json!(holder_id);
-        lease["spec"]["leaseDurationSeconds"] = json!(ttl_secs);
-        lease["metadata"]["annotations"]["pertisk.io/renew-epoch"] = json!(now.to_string());
-        client.put_json(&path, &lease)?;
-        return Ok(true);
+        Err(ApiError::Status { code: 404, .. }) => {}
+        Err(err) => return Err(err),
     }
     let lease = json!({
         "apiVersion": "coordination.k8s.io/v1",
@@ -1421,8 +1430,36 @@ pub fn acquire_or_renew_lease(
             "leaseDurationSeconds": ttl_secs
         }
     });
-    client.put_json(&path, &lease)?;
-    Ok(true)
+    let collection = format!("/apis/coordination.k8s.io/v1/namespaces/{namespace}/leases");
+    let body = serde_json::to_vec(&lease).map_err(ApiError::message)?;
+    let (status, response) =
+        client.request("POST", &collection, &body, std::time::Duration::from_secs(2))?;
+    match status {
+        200..=299 => Ok(true),
+        409 => Ok(false),
+        _ => Err(ApiError::Status {
+            code: status,
+            body: String::from_utf8_lossy(&response).into_owned(),
+        }),
+    }
+}
+
+/// Holder identity for Lease leader election: `<hostname>_<pid>`, so each
+/// process on each master is distinct. `HOSTNAME` is unset under systemd and
+/// for host-process static pods, and a shared fallback name let every
+/// replica believe it held the lock.
+pub fn leader_identity() -> String {
+    let host = std::env::var("HOSTNAME")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .or_else(|| {
+            std::fs::read_to_string("/proc/sys/kernel/hostname")
+                .ok()
+                .map(|h| h.trim().to_string())
+                .filter(|h| !h.is_empty())
+        })
+        .unwrap_or_else(|| "unknown".into());
+    format!("{host}_{}", std::process::id())
 }
 
 fn emit_event(

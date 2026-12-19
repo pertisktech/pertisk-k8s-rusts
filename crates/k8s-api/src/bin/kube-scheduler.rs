@@ -56,8 +56,7 @@ fn main() {
                         }
                         if let Ok(client) = k8s_api::Client::from_kubeconfig_file(&kubeconfig) {
                             if leader_elect {
-                                let holder = std::env::var("HOSTNAME")
-                                    .unwrap_or_else(|_| "kube-scheduler".into());
+                                let holder = k8s_api::leader_identity();
                                 match k8s_api::acquire_or_renew_lease(
                                     &client,
                                     "kube-system",
@@ -80,7 +79,7 @@ fn main() {
                 });
                 let follow_err = client.follow(WATCHES, |client| {
                     if cli.leader_elect {
-                        let holder = std::env::var("HOSTNAME").unwrap_or_else(|_| "kube-scheduler".into());
+                        let holder = k8s_api::leader_identity();
                         if !k8s_api::acquire_or_renew_lease(client, "kube-system", "kube-scheduler", &holder, 15)? {
                             return Ok(());
                         }
