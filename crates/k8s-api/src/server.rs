@@ -99,9 +99,11 @@ pub fn spawn_background_with_tcp(
         let ca_pem = config.client_ca_pem.clone();
         let ca_key_pem = config.ca_key_pem.clone();
         let shutdown_for_service = shutdown_rx.clone();
-        // Prefer HTTP/1.1 so kube-rs WebSocket exec can Upgrade (H2 cannot).
+        // rustls picks by server order, so h2 must come first or every client
+        // offering both lands on HTTP/1.1. WebSocket exec clients (kube-rs,
+        // client-go) only offer http/1.1 and still get the Upgrade path.
         let tcp_tls = if allow_tcp {
-            match tls_server_config(&config, vec![b"http/1.1".to_vec(), b"h2".to_vec()]) {
+            match tls_server_config(&config, vec![b"h2".to_vec(), b"http/1.1".to_vec()]) {
                 Ok(tls) => Some(tokio_rustls::TlsAcceptor::from(Arc::new(tls))),
                 Err(err) => {
                     let _ = ready_tx.send(Err(err));
@@ -296,9 +298,9 @@ fn bind(config: ServerConfig) -> impl std::future::Future<Output = Result<quinn:
         // stream/task state) accumulate without bound under Cilium reconnects.
         transport.keep_alive_interval(Some(std::time::Duration::from_secs(20)));
         transport.max_idle_timeout(Some(
-            std::time::Duration::from_secs(90)
+            std::time::Duration::from_secs(45)
                 .try_into()
-                .expect("90s idle timeout fits IdleTimeout"),
+                .expect("45s idle timeout fits IdleTimeout"),
         ));
         // Default is 10 MiB of unacked data per connection; a client that stops
         // reading its watch streams pinned that much RSS per QUIC session.
@@ -306,6 +308,12 @@ fn bind(config: ServerConfig) -> impl std::future::Future<Output = Result<quinn:
         // Clients multiplex every unary request onto one pooled connection;
         // quinn's default of 100 open streams would queue a busy controller.
         transport.max_concurrent_bidi_streams(1024u32.into());
+        // quinn leaves the connection receive window unbounded, so 1024 streams
+        // at the 1.25 MiB stream window could buffer >1 GiB from one client.
+        transport.receive_window(quinn::VarInt::from_u32(16 * 1024 * 1024));
+        transport.max_concurrent_uni_streams(16u32.into());
+        // HTTP/3 here never uses QUIC datagrams; don't reserve a buffer for them.
+        transport.datagram_receive_buffer_size(None);
         server.transport_config(Arc::new(transport));
         let socket = udp_socket(config.bind).map_err(ApiError::message)?;
         let runtime = quinn::default_runtime()
@@ -410,24 +418,21 @@ where
     let method = request.method().as_str().to_string();
     let query = request.uri().query().unwrap_or("").to_string();
     let proto = request.version();
-    let who = cert_user
-        .as_ref()
-        .map(|u| u.username.as_str())
-        .unwrap_or("anonymous");
     let target = if query.is_empty() {
         path.clone()
     } else {
         format!("{path}?{query}")
     };
-    // Sample access logs: full logging was tens of MB/s under UI+Cilium poll.
-    if !query.contains("watch=") && should_log_access(&method) {
-        eprintln!("[{proto:?} QUIC] {method} {target} user={who}");
-    }
     let authorization = request
         .headers()
         .get("authorization")
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
+    // Sample access logs: full logging was tens of MB/s under UI+Cilium poll.
+    if !query.contains("watch=") && should_log_access(&method) {
+        let who = request_user_label(cert_user.as_ref(), authorization.as_deref(), &service);
+        eprintln!("[{proto:?} QUIC] {method} {target} user={who}");
+    }
     let protocol = request
         .headers()
         .get(PROTOCOL_HEADER)
@@ -775,6 +780,14 @@ async fn dispatch(
         };
     }
     if method == "GET" && path == "/openapi/v2" {
+        let accept = accept.unwrap_or("").to_ascii_lowercase();
+        if accept.contains("protobuf") && !accept.contains("json") {
+            return Dispatch::Bytes {
+                status: 200,
+                content_type: crate::store::OPENAPI_V2_PROTOBUF,
+                body: crate::store::openapi_v2_protobuf(),
+            };
+        }
         let doc = crate::store::openapi_v2();
         return Dispatch::Bytes {
             status: 200,

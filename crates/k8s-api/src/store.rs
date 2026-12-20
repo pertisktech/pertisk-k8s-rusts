@@ -3471,6 +3471,42 @@ pub(crate) fn openapi_v2() -> Value {
     .clone()
 }
 
+pub(crate) const OPENAPI_V2_PROTOBUF: &str =
+    "application/com.github.proto-openapi.spec.v2@v1.0+protobuf";
+
+/// `GET /openapi/v2` encoded as a gnostic `openapi_v2.Document` protobuf.
+/// client-go (kubectl/helm validation) only accepts this encoding. No
+/// definitions are emitted, so clients skip client-side schema validation and
+/// rely on the server.
+pub(crate) fn openapi_v2_protobuf() -> Vec<u8> {
+    static DOC: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    DOC.get_or_init(|| {
+        fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+            while v >= 0x80 {
+                out.push((v as u8) | 0x80);
+                v >>= 7;
+            }
+            out.push(v as u8);
+        }
+        fn put_bytes(out: &mut Vec<u8>, field: u32, bytes: &[u8]) {
+            put_varint(out, u64::from(field << 3 | 2));
+            put_varint(out, bytes.len() as u64);
+            out.extend_from_slice(bytes);
+        }
+
+        let mut info = Vec::new();
+        put_bytes(&mut info, 1, b"Kubernetes");
+        put_bytes(&mut info, 2, k8s_release::Info::get().git_version.as_bytes());
+
+        let mut doc = Vec::new();
+        put_bytes(&mut doc, 1, b"2.0");
+        put_bytes(&mut doc, 2, &info);
+        put_bytes(&mut doc, 8, &[]);
+        doc
+    })
+    .clone()
+}
+
 pub fn object_path(object: &Value) -> Result<String, String> {
     let kind = object["kind"].as_str().unwrap_or("");
     let api_version = object["apiVersion"].as_str().unwrap_or("v1");
@@ -4512,6 +4548,15 @@ mod tests {
         assert_eq!(doc["swagger"], "2.0");
         assert!(doc["info"]["version"].as_str().unwrap_or("").contains("1.38"));
         assert!(doc["paths"].as_object().unwrap().len() > 10);
+    }
+
+    #[test]
+    fn openapi_v2_protobuf_encodes_swagger_and_info() {
+        let doc = openapi_v2_protobuf();
+        assert_eq!(&doc[..5], b"\x0a\x032.0");
+        assert_eq!(doc[5], 0x12);
+        assert!(doc.windows(10).any(|w| w == b"Kubernetes"));
+        assert_eq!(&doc[doc.len() - 2..], b"\x42\x00");
     }
 
     #[test]

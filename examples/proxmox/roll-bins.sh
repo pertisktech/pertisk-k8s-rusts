@@ -5,7 +5,7 @@ set -euo pipefail
 
 ROOT=/Users/nat/projects/pertisk-tech/pertisk-k8s-rusts
 NODES_CP=(10.1.1.39 10.1.1.209 10.1.1.14)
-NODES_W=(10.1.1.122 10.1.1.111 10.1.1.142)
+NODES_W=(10.1.1.134 10.1.1.111 10.1.1.142)
 ALL=("${NODES_CP[@]}" "${NODES_W[@]}")
 PRIMARY=${NODES_CP[0]}
 SSH=(ssh -o ConnectTimeout=25 -o StrictHostKeyChecking=no -o BatchMode=yes)
