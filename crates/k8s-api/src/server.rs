@@ -51,6 +51,8 @@ struct Service {
     pod_dir: Option<std::path::PathBuf>,
     ca_pem: String,
     ca_key_pem: Option<String>,
+    /// Mints and verifies ServiceAccount tokens; only kube-apiserver holds the CA key.
+    sa_signer: Option<crate::sa_token::Signer>,
     shutdown: watch::Receiver<bool>,
 }
 
@@ -168,6 +170,7 @@ pub fn spawn_background_with_tcp(
         crate::authz::seed_extension_apiserver_authentication(&store, &ca_pem);
         let etcd_addr = store.etcd_addr();
         let _ = ready_tx.send(Ok((addr, etcd_addr)));
+        let sa_signer = ca_key_pem.as_deref().map(crate::sa_token::Signer::from_ca_key);
         let service = Arc::new(Service {
             store,
             role,
@@ -177,6 +180,7 @@ pub fn spawn_background_with_tcp(
             pod_dir,
             ca_pem,
             ca_key_pem,
+            sa_signer,
             shutdown: shutdown_for_service,
         });
         runtime.block_on(async move {
@@ -674,26 +678,6 @@ async fn dispatch(
             body: self_subject_review(&user),
         };
     }
-    if method == "POST" && path == "/apis/authentication.k8s.io/v1/tokenreviews" {
-        let username = user.as_ref().map(|u| u.username.as_str()).unwrap_or("system:anonymous");
-        let groups: Vec<&str> = user
-            .as_ref()
-            .map(|u| u.groups.iter().map(String::as_str).collect())
-            .unwrap_or_default();
-        let review = serde_json::json!({
-            "apiVersion": "authentication.k8s.io/v1",
-            "kind": "TokenReview",
-            "status": {
-                "authenticated": user.is_some(),
-                "user": { "username": username, "groups": groups }
-            }
-        });
-        return Dispatch::Bytes {
-            status: 201,
-            content_type: "application/json",
-            body: serde_json::to_vec(&review).unwrap_or_default(),
-        };
-    }
     if method == "POST"
         && (path == "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews"
             || path == "/apis/authorization.k8s.io/v1/subjectaccessreviews"
@@ -826,6 +810,24 @@ async fn dispatch(
         ) {
             return Dispatch::Bytes {
                 status: 403,
+                content_type: "application/json",
+                body,
+            };
+        }
+    }
+    if method == "POST" && path == "/apis/authentication.k8s.io/v1/tokenreviews" {
+        let (status, body) = token_review(service, body);
+        return Dispatch::Bytes {
+            status,
+            content_type: "application/json",
+            body,
+        };
+    }
+    if method == "POST" {
+        if let Some((namespace, name)) = token_request_target(path) {
+            let (status, body) = token_request(service, namespace, name);
+            return Dispatch::Bytes {
+                status,
                 content_type: "application/json",
                 body,
             };
@@ -1235,6 +1237,19 @@ async fn serve_h1_connection(
         drop(reader);
         let who = request_user_label(cert_user.as_ref(), authorization.as_deref(), &service);
         eprintln!("[HTTP/1.1 TCP] WS exec {raw_target} user={who}");
+        if let Err((status, body)) =
+            authorize_exec_upgrade(&service, cert_user.as_ref(), authorization.as_deref(), &path, &query)
+        {
+            let header = format!(
+                "HTTP/1.1 {status} {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                if status == 401 { "Unauthorized" } else { "Forbidden" },
+                body.len()
+            );
+            tls.write_all(header.as_bytes()).await.map_err(ApiError::message)?;
+            tls.write_all(&body).await.map_err(ApiError::message)?;
+            tls.flush().await.map_err(ApiError::message)?;
+            return Ok(());
+        }
         // Drive the channel protocol in-process (no loopback QUIC / admin.conf).
         let svc = service.clone();
         return crate::gateway_ws::handle_exec_websocket_with_exchange(
@@ -1603,43 +1618,117 @@ fn user_from_der(der: &[u8]) -> Option<User> {
     Some(User { username, groups })
 }
 
-/// Synthetic projected SA tokens (`pertisk-sa:ns:name` / `pertisk-sa-ns`).
-fn parse_pertisk_sa_token(token: &str) -> Option<User> {
-    if let Some(rest) = token.strip_prefix("pertisk-sa:") {
-        if let Some((namespace, name)) = rest.split_once(':') {
-            if !namespace.is_empty() && !name.is_empty() {
-                return Some(User {
-                    username: format!("system:serviceaccount:{namespace}:{name}"),
-                    groups: vec![
-                        "system:serviceaccounts".into(),
-                        format!("system:serviceaccounts:{namespace}"),
-                        "system:authenticated".into(),
-                    ],
-                });
-            }
+/// Projected SA tokens minted by `serviceaccounts/<name>/token`.
+fn parse_pertisk_sa_token(service: &Service, token: &str) -> Option<User> {
+    let (namespace, name) = if token.starts_with(crate::sa_token::PREFIX) {
+        service.sa_signer.as_ref()?.verify(token)?
+    } else if crate::sa_token::legacy_accepted() {
+        crate::sa_token::parse_legacy(token)?
+    } else {
+        return None;
+    };
+    Some(User {
+        username: format!("system:serviceaccount:{namespace}:{name}"),
+        groups: vec![
+            "system:serviceaccounts".into(),
+            format!("system:serviceaccounts:{namespace}"),
+            "system:authenticated".into(),
+        ],
+    })
+}
+
+/// The WebSocket exec/attach upgrade bypasses `dispatch`, so it authenticates
+/// and authorizes here. Upstream requires `create` on pods/exec for the upgrade GET.
+fn authorize_exec_upgrade(
+    service: &Service,
+    cert_user: Option<&User>,
+    authorization: Option<&str>,
+    path: &str,
+    query: &str,
+) -> Result<(), (u16, Vec<u8>)> {
+    let user = match cert_user {
+        Some(user) => Some(user.clone()),
+        None => bearer(authorization).and_then(|token| service_account_user(service, token)),
+    };
+    let Some(user) = user else {
+        return Err(status_bytes(401, "authentication required"));
+    };
+    crate::authz::authorize(&service.store, &user.username, &user.groups, "POST", path, query, b"")
+        .map_err(|body| (403, body))
+}
+
+/// `(namespace, name)` for `/api/v1/namespaces/<ns>/serviceaccounts/<name>/token`.
+fn token_request_target(path: &str) -> Option<(&str, &str)> {
+    let rest = path.strip_prefix("/api/v1/namespaces/")?;
+    let (namespace, rest) = rest.split_once("/serviceaccounts/")?;
+    let name = rest.strip_suffix("/token")?;
+    (!namespace.is_empty() && !namespace.contains('/') && !name.is_empty() && !name.contains('/'))
+        .then_some((namespace, name))
+}
+
+fn token_request(service: &Service, namespace: &str, name: &str) -> (u16, Vec<u8>) {
+    let Some(signer) = &service.sa_signer else {
+        return status_bytes(503, "this server cannot sign ServiceAccount tokens");
+    };
+    // Tokens carry no expiry; report a year so clients that refresh early still do.
+    let expires = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+        + 365 * 24 * 3600;
+    let review = serde_json::json!({
+        "apiVersion": "authentication.k8s.io/v1",
+        "kind": "TokenRequest",
+        "metadata": { "name": name, "namespace": namespace },
+        "spec": { "audiences": [] },
+        "status": {
+            "token": signer.mint(namespace, name),
+            "expirationTimestamp": crate::store::unix_secs_rfc3339(expires),
         }
-    }
-    if let Some(namespace) = token.strip_prefix("pertisk-sa-") {
-        if !namespace.is_empty() {
-            return Some(User {
-                username: format!("system:serviceaccount:{namespace}:default"),
-                groups: vec![
-                    "system:serviceaccounts".into(),
-                    format!("system:serviceaccounts:{namespace}"),
-                    "system:authenticated".into(),
-                ],
-            });
-        }
-    }
-    None
+    });
+    (201, serde_json::to_vec(&review).unwrap_or_default())
+}
+
+/// Authenticate `spec.token` (not the caller) as upstream TokenReview does.
+fn token_review(service: &Service, body: &[u8]) -> (u16, Vec<u8>) {
+    let Ok(review) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return status_bytes(400, "TokenReview body must be JSON");
+    };
+    let token = review["spec"]["token"].as_str().unwrap_or("").trim();
+    let user = (!token.is_empty())
+        .then(|| service_account_user(service, token))
+        .flatten();
+    let status = match &user {
+        Some(user) => serde_json::json!({
+            "authenticated": true,
+            "user": { "username": user.username, "groups": user.groups },
+            "audiences": review["spec"]["audiences"].clone(),
+        }),
+        None => serde_json::json!({
+            "authenticated": false,
+            "user": {},
+            "error": "invalid bearer token",
+        }),
+    };
+    let out = serde_json::json!({
+        "apiVersion": "authentication.k8s.io/v1",
+        "kind": "TokenReview",
+        "metadata": { "creationTimestamp": null },
+        "spec": review["spec"].clone(),
+        "status": status,
+    });
+    (201, serde_json::to_vec(&out).unwrap_or_default())
 }
 
 fn service_account_user(service: &Service, token: &str) -> Option<User> {
-    // Prefer synthetic pertisk projected tokens. Do this before scanning Secrets so a
+    // Prefer projected tokens. Do this before scanning Secrets so a
     // single malformed kubernetes.io/service-account-token Secret cannot `?`-abort the
     // whole lookup (that returned 401 invalid bearer token for every pod SA).
-    if let Some(user) = parse_pertisk_sa_token(token) {
+    if let Some(user) = parse_pertisk_sa_token(service, token) {
         return Some(user);
+    }
+    if token.starts_with("pertisk-sa") {
+        return None;
     }
     let (status, body) = service.store.handle("GET", "/api/v1/secrets", b"");
     if status != 200 {
@@ -2847,21 +2936,88 @@ mod tests {
     }
 
     #[test]
-    fn pertisk_sa_token_forms() {
-        let user = parse_pertisk_sa_token("pertisk-sa:kube-system:cilium").unwrap();
+    fn only_signed_sa_tokens_authenticate() {
+        let service = test_service(None);
+        let token = service.sa_signer.as_ref().unwrap().mint("kube-system", "cilium");
+        let user = parse_pertisk_sa_token(&service, &token).unwrap();
         assert_eq!(user.username, "system:serviceaccount:kube-system:cilium");
         assert!(user
             .groups
             .contains(&"system:serviceaccounts:kube-system".into()));
 
-        let user = parse_pertisk_sa_token("pertisk-sa-default").unwrap();
-        assert_eq!(user.username, "system:serviceaccount:default:default");
+        let other_cluster = crate::sa_token::Signer::from_ca_key("other-ca").mint("kube-system", "cilium");
+        assert!(parse_pertisk_sa_token(&service, &other_cluster).is_none());
+        assert!(service_account_user(&service, "pertisk-sa:kube-system:cilium").is_none());
+        assert!(service_account_user(&service, "pertisk-sa-default").is_none());
+        assert!(parse_pertisk_sa_token(&service, "plain-token").is_none());
+    }
 
-        assert!(parse_pertisk_sa_token("pertisk-sa:").is_none());
-        assert!(parse_pertisk_sa_token("pertisk-sa::name").is_none());
-        assert!(parse_pertisk_sa_token("pertisk-sa:ns:").is_none());
-        assert!(parse_pertisk_sa_token("pertisk-sa-").is_none());
-        assert!(parse_pertisk_sa_token("plain-token").is_none());
+    #[test]
+    fn token_review_checks_the_submitted_token() {
+        let service = test_service(None);
+        let token = service.sa_signer.as_ref().unwrap().mint("monitoring", "prometheus");
+        let review = |token: &str| {
+            let body = serde_json::json!({"spec": {"token": token}}).to_string();
+            let (status, out) = token_review(&service, body.as_bytes());
+            assert_eq!(status, 201);
+            serde_json::from_slice::<serde_json::Value>(&out).unwrap()
+        };
+        let ok = review(&token);
+        assert_eq!(ok["status"]["authenticated"], true);
+        assert_eq!(
+            ok["status"]["user"]["username"],
+            "system:serviceaccount:monitoring:prometheus"
+        );
+        assert_eq!(review("pertisk-sa:kube-system:admin")["status"]["authenticated"], false);
+        assert_eq!(review("")["status"]["authenticated"], false);
+    }
+
+    #[test]
+    fn token_request_mints_a_token_that_authenticates() {
+        assert_eq!(
+            token_request_target("/api/v1/namespaces/ns/serviceaccounts/sa/token"),
+            Some(("ns", "sa"))
+        );
+        assert_eq!(token_request_target("/api/v1/namespaces/ns/serviceaccounts/sa"), None);
+        assert_eq!(token_request_target("/api/v1/namespaces/ns/serviceaccounts/a/b/token"), None);
+
+        let service = test_service(None);
+        let (status, body) = token_request(&service, "ns", "sa");
+        assert_eq!(status, 201);
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let token = body["status"]["token"].as_str().unwrap();
+        assert_eq!(
+            service_account_user(&service, token).unwrap().username,
+            "system:serviceaccount:ns:sa"
+        );
+    }
+
+    #[test]
+    fn websocket_exec_needs_an_authorized_user() {
+        let service = test_service(None);
+        let path = "/api/v1/namespaces/default/pods/web/exec";
+        assert_eq!(
+            authorize_exec_upgrade(&service, None, None, path, "command=sh").unwrap_err().0,
+            401
+        );
+        assert_eq!(
+            authorize_exec_upgrade(&service, None, Some("Bearer pertisk-sa:kube-system:admin"), path, "")
+                .unwrap_err()
+                .0,
+            401
+        );
+        let token = service.sa_signer.as_ref().unwrap().mint("default", "nobody");
+        assert_eq!(
+            authorize_exec_upgrade(&service, None, Some(&format!("Bearer {token}")), path, "")
+                .unwrap_err()
+                .0,
+            403
+        );
+        let admin = User {
+            username: "kubernetes-admin".into(),
+            groups: vec!["system:masters".into()],
+        };
+        assert!(authorize_exec_upgrade(&service, Some(&admin), None, path, "").is_ok());
     }
 
     #[test]
@@ -2983,6 +3139,7 @@ mod tests {
             pod_dir,
             ca_pem: String::new(),
             ca_key_pem: None,
+            sa_signer: Some(crate::sa_token::Signer::from_ca_key("test-ca-key")),
             shutdown: rx,
         }
     }
@@ -3115,8 +3272,9 @@ mod tests {
             }), None, &service),
             "cert-user"
         );
+        let sa_token = service.sa_signer.as_ref().unwrap().mint("ns", "sa");
         assert_eq!(
-            request_user_label(None, Some("Bearer pertisk-sa:ns:sa"), &service),
+            request_user_label(None, Some(&format!("Bearer {sa_token}")), &service),
             "system:serviceaccount:ns:sa"
         );
         assert_eq!(

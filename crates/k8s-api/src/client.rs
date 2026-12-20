@@ -328,8 +328,21 @@ impl Client {
     }
 
     pub fn put_json(&self, path: &str, value: &serde_json::Value) -> Result<(u16, serde_json::Value), ApiError> {
+        self.write_json("PUT", path, value)
+    }
+
+    pub fn post_json(&self, path: &str, value: &serde_json::Value) -> Result<(u16, serde_json::Value), ApiError> {
+        self.write_json("POST", path, value)
+    }
+
+    fn write_json(
+        &self,
+        method: &str,
+        path: &str,
+        value: &serde_json::Value,
+    ) -> Result<(u16, serde_json::Value), ApiError> {
         let body = serde_json::to_vec(value).map_err(ApiError::message)?;
-        let (status, response) = self.request("PUT", path, &body, Duration::from_secs(2))?;
+        let (status, response) = self.request(method, path, &body, Duration::from_secs(2))?;
         if status >= 400 {
             return Err(ApiError::Status {
                 code: status,

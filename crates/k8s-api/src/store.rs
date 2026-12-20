@@ -2571,7 +2571,7 @@ pub(crate) fn now_rfc3339() -> String {
     unix_secs_rfc3339(secs as i64)
 }
 
-fn unix_secs_rfc3339(secs: i64) -> String {
+pub(crate) fn unix_secs_rfc3339(secs: i64) -> String {
     unix_secs_rfc3339_frac(secs, false)
 }
 

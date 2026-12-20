@@ -240,6 +240,9 @@ fn node_builtin(store: &Store, node: &str, attrs: &Attrs, path: &str, body: &[u8
         ("", "secrets" | "configmaps", "get") => {
             node_uses(store, node, &attrs.namespace, &attrs.resource, &attrs.name)
         }
+        ("", "serviceaccounts/token", "create") => {
+            node_uses(store, node, &attrs.namespace, "serviceaccounts", &attrs.name)
+        }
         // Volume plugin: resolve PVC → PV for pods scheduled here.
         ("", "persistentvolumeclaims", "get") => {
             node_uses_pvc(store, node, &attrs.namespace, &attrs.name)
@@ -335,10 +338,18 @@ fn node_uses(store: &Store, node: &str, namespace: &str, resource: &str, name: &
     })
 }
 
-/// Whether a pod names this secret or configmap in a volume, an env var, an
-/// envFrom source, or an imagePullSecrets entry.
+/// Whether a pod runs as this ServiceAccount, or names this secret or configmap
+/// in a volume, an env var, an envFrom source, or an imagePullSecrets entry.
 fn pod_references(pod: &Value, resource: &str, name: &str) -> bool {
     let spec = &pod["spec"];
+    if resource == "serviceaccounts" {
+        let account = spec["serviceAccountName"]
+            .as_str()
+            .or_else(|| spec["serviceAccount"].as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+        return account == name;
+    }
     let secret = resource == "secrets";
     let volume_hit = spec["volumes"].as_array().is_some_and(|volumes| {
         volumes.iter().any(|volume| {
@@ -553,6 +564,17 @@ fn rule_matches(rule: &Value, attrs: &Attrs) -> bool {
     covers(rule["verbs"].as_array(), &attrs.verb)
         && covers(rule["resources"].as_array(), &attrs.resource)
         && covers(rule["apiGroups"].as_array(), &attrs.group)
+        && names_cover(rule["resourceNames"].as_array(), &attrs.name)
+}
+
+/// An empty or absent `resourceNames` allows every name; otherwise the request
+/// must target one of them exactly (no wildcards, never a collection).
+fn names_cover(names: Option<&Vec<Value>>, want: &str) -> bool {
+    match names {
+        None => true,
+        Some(names) if names.is_empty() => true,
+        Some(names) => !want.is_empty() && names.iter().any(|name| name.as_str() == Some(want)),
+    }
 }
 
 fn covers(values: Option<&Vec<Value>>, want: &str) -> bool {
@@ -1118,5 +1140,79 @@ mod tests {
         assert!(resource_wildcard("nodes/*", "nodes/status"));
         assert!(resource_wildcard("nodes/*", "nodes"));
         assert!(!resource_wildcard("nodes/*", "pods"));
+    }
+
+    #[test]
+    fn resource_names_limit_a_rule_to_those_objects() {
+        let store = Store::default();
+        let groups = vec!["system:authenticated".into()];
+        let user = "system:serviceaccount:default:rn-locker";
+        store.handle(
+            "PUT",
+            "/apis/rbac.authorization.k8s.io/v1/clusterroles/rn-lock",
+            br#"{"metadata":{"name":"rn-lock"},"rules":[{"apiGroups":["coordination.k8s.io"],"resources":["leases"],"resourceNames":["rn-mine"],"verbs":["get","update","list","create"]}]}"#,
+        );
+        store.handle(
+            "PUT",
+            "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/rn-lock",
+            br#"{"metadata":{"name":"rn-lock"},"subjects":[{"kind":"ServiceAccount","name":"rn-locker","namespace":"default"}],"roleRef":{"kind":"ClusterRole","name":"rn-lock"}}"#,
+        );
+        let leases = "/apis/coordination.k8s.io/v1/namespaces/default/leases";
+        let can = |method: &str, path: &str| allowed(&store, user, &groups, method, path, "", b"");
+        assert!(can("GET", &format!("{leases}/rn-mine")));
+        assert!(can("PUT", &format!("{leases}/rn-mine")));
+        assert!(!can("GET", &format!("{leases}/rn-other")));
+        assert!(!can("PUT", &format!("{leases}/rn-other")));
+        assert!(!can("GET", leases));
+        assert!(!can("POST", leases));
+
+        assert!(names_cover(None, ""));
+        assert!(names_cover(Some(&vec![]), ""));
+        assert!(!names_cover(Some(&vec![json!("*")]), "x"));
+    }
+
+    #[test]
+    fn a_kubelet_requests_tokens_only_for_its_pods_service_accounts() {
+        let store = Store::default();
+        let groups = vec!["system:nodes".into(), "system:authenticated".into()];
+        let worker = "system:node:worker";
+        store.handle(
+            "PUT",
+            "/api/v1/namespaces/tok/pods/tok-app",
+            br#"{"metadata":{"name":"tok-app","namespace":"tok"},"spec":{"nodeName":"worker","serviceAccountName":"tok-runner"}}"#,
+        );
+        store.handle(
+            "PUT",
+            "/api/v1/namespaces/tok/pods/tok-plain",
+            br#"{"metadata":{"name":"tok-plain","namespace":"tok"},"spec":{"nodeName":"worker"}}"#,
+        );
+        store.handle(
+            "PUT",
+            "/api/v1/namespaces/tok/pods/tok-edge",
+            br#"{"metadata":{"name":"tok-edge","namespace":"tok"},"spec":{"nodeName":"edge","serviceAccountName":"tok-admin"}}"#,
+        );
+        let token = |name: &str| {
+            allowed(
+                &store,
+                worker,
+                &groups,
+                "POST",
+                &format!("/api/v1/namespaces/tok/serviceaccounts/{name}/token"),
+                "",
+                b"{}",
+            )
+        };
+        assert!(token("tok-runner"));
+        assert!(token("default"));
+        assert!(!token("tok-admin"));
+        assert!(!allowed(
+            &store,
+            worker,
+            &groups,
+            "POST",
+            "/api/v1/namespaces/kube-system/serviceaccounts/tok-runner/token",
+            "",
+            b"{}",
+        ));
     }
 }

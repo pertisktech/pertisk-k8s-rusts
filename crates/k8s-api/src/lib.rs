@@ -21,6 +21,7 @@ mod kubelet_sync;
 mod kubectl;
 mod reconcile;
 mod runtime;
+mod sa_token;
 mod server;
 mod store;
 mod watch;

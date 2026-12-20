@@ -369,6 +369,9 @@ pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiE
         // Only "already" when CRI still shows the container running (or the
         // process is host-managed). Exited containers must restart (Always).
         let already = phase_running && (cri_running || host_managed);
+        if already && !host_managed {
+            crate::cri::refresh_service_account_token(&ns, &name, &pod);
+        }
         let host_network = pod["spec"]["hostNetwork"].as_bool().unwrap_or(false);
         // Prefer live CNI addresses; never invent a second dual-stack pair.
         let (mut ip, mut ipv6) = if host_network {

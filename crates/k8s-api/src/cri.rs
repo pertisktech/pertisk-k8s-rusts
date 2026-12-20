@@ -649,29 +649,52 @@ fn prepare_pod_mounts(dir: &Path, namespace: &str, pod: &Value) -> Vec<Value> {
     mounts
 }
 
-/// Materialize host paths for every pod volume (emptyDir, hostPath, …) once so
-/// init and app containers share the same directories.
-fn prepare_volume_roots(dir: &Path, namespace: &str, pod: &Value) -> HashMap<String, PathBuf> {
-    let mut roots = HashMap::new();
-    let sa_dir = dir.join("serviceaccount");
-    if fs::create_dir_all(&sa_dir).is_ok() {
-        let _ = fs::write(sa_dir.join("namespace"), namespace);
-        if let Ok(ca) = fs::read("/etc/kubernetes/pki/ca.crt") {
-            let _ = fs::write(sa_dir.join("ca.crt"), ca);
-        } else if let Some(ca_pem) = extract_kubelet_ca_pem() {
-            let _ = fs::write(sa_dir.join("ca.crt"), ca_pem);
+fn pod_service_account(pod: &Value) -> &str {
+    pod["spec"]["serviceAccountName"]
+        .as_str()
+        .or_else(|| pod["spec"]["serviceAccount"].as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default")
+}
+
+/// Signed token for the pod's ServiceAccount from kube-apiserver (TokenRequest).
+fn request_service_account_token(namespace: &str, account: &str) -> Result<String, String> {
+    let client = kube_local_client().ok_or("no kubelet kubeconfig")?;
+    let (_, response) = client
+        .post_json(
+            &format!("/api/v1/namespaces/{namespace}/serviceaccounts/{account}/token"),
+            &json!({
+                "apiVersion": "authentication.k8s.io/v1",
+                "kind": "TokenRequest",
+                "spec": {}
+            }),
+        )
+        .map_err(|err| err.to_string())?;
+    response["status"]["token"]
+        .as_str()
+        .filter(|token| token.starts_with(crate::sa_token::PREFIX))
+        .map(str::to_string)
+        .ok_or_else(|| "TokenRequest returned no signed token".to_string())
+}
+
+/// Write `token` (and a kubeconfig using it) into the projected SA directory.
+/// Falls back to the legacy unsigned form when the apiserver cannot be asked,
+/// which it accepts only with PERTISK_ACCEPT_LEGACY_SA_TOKENS.
+fn write_service_account_token(sa_dir: &Path, namespace: &str, pod: &Value) -> bool {
+    let account = pod_service_account(pod);
+    let (token, signed) = match request_service_account_token(namespace, account) {
+        Ok(token) => (token, true),
+        Err(err) => {
+            eprintln!("serviceaccount token for {namespace}/{account}: {err}");
+            (format!("pertisk-sa:{namespace}:{account}"), false)
         }
-        let sa_name = pod["spec"]["serviceAccountName"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("default");
-        let token = format!("pertisk-sa:{namespace}:{sa_name}");
-        let _ = fs::write(sa_dir.join("token"), &token);
-        // Helm / some clients ignore in-cluster env and require a kubeconfig file
-        // (Config::infer falls back to ~/.kube/config and errors if neither works).
-        if let Some((host, port)) = detect_apiserver_endpoint() {
-            let kubeconfig = format!(
-                r#"apiVersion: v1
+    };
+    let _ = fs::write(sa_dir.join("token"), &token);
+    // Helm / some clients ignore in-cluster env and require a kubeconfig file
+    // (Config::infer falls back to ~/.kube/config and errors if neither works).
+    if let Some((host, port)) = detect_apiserver_endpoint() {
+        let kubeconfig = format!(
+            r#"apiVersion: v1
 kind: Config
 clusters:
 - cluster:
@@ -689,9 +712,43 @@ users:
   user:
     token: {token}
 "#
-            );
-            let _ = fs::write(sa_dir.join("kubeconfig"), kubeconfig);
+        );
+        let _ = fs::write(sa_dir.join("kubeconfig"), kubeconfig);
+    }
+    signed
+}
+
+/// Replace a running pod's unsigned token in place; the directory is
+/// bind-mounted, so the container sees the new file without a restart.
+pub fn refresh_service_account_token(namespace: &str, pod_name: &str, pod: &Value) {
+    let sa_dir = std::env::temp_dir()
+        .join("pertisk-cri")
+        .join(format!("{namespace}-{pod_name}"))
+        .join("serviceaccount");
+    let Ok(current) = fs::read_to_string(sa_dir.join("token")) else {
+        return;
+    };
+    if current.starts_with(crate::sa_token::PREFIX) {
+        return;
+    }
+    if write_service_account_token(&sa_dir, namespace, pod) {
+        eprintln!("serviceaccount token for {namespace}/{pod_name} replaced with a signed token");
+    }
+}
+
+/// Materialize host paths for every pod volume (emptyDir, hostPath, …) once so
+/// init and app containers share the same directories.
+fn prepare_volume_roots(dir: &Path, namespace: &str, pod: &Value) -> HashMap<String, PathBuf> {
+    let mut roots = HashMap::new();
+    let sa_dir = dir.join("serviceaccount");
+    if fs::create_dir_all(&sa_dir).is_ok() {
+        let _ = fs::write(sa_dir.join("namespace"), namespace);
+        if let Ok(ca) = fs::read("/etc/kubernetes/pki/ca.crt") {
+            let _ = fs::write(sa_dir.join("ca.crt"), ca);
+        } else if let Some(ca_pem) = extract_kubelet_ca_pem() {
+            let _ = fs::write(sa_dir.join("ca.crt"), ca_pem);
         }
+        write_service_account_token(&sa_dir, namespace, pod);
         // Containers often run non-root; projected SA files must be readable.
         // Use shared MCS level s0 (not a private :Z category) so every sandbox
         // can read the token — private labels cause "permission denied".
