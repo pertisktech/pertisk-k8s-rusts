@@ -55,10 +55,12 @@ for ip in "${ALL[@]}"; do
       rm -f /tmp/$b.new
     done
     sudo systemctl disable --now kube-api-gateway 2>/dev/null || true
-    if systemctl list-unit-files | grep -q "^kube-apiserver.service"; then
+    if systemctl is-enabled --quiet kube-apiserver 2>/dev/null; then
       sudo systemctl restart kube-apiserver
       sleep 2
-      systemctl is-active kube-apiserver
+      # Workers carry a kube-apiserver unit that never starts; under set -e a
+      # non-zero is-active would skip the kubelet restart below.
+      systemctl is-active kube-apiserver || true
       curl -sk --max-time 5 https://127.0.0.1:6443/healthz || true
       echo
     fi
