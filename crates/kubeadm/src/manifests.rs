@@ -1,5 +1,5 @@
 use crate::layout::{
-    image_tag, kubernetes_service_ip, write_text, EtcdBackend, RunOptions, ETCD_VERSION,
+    cluster_dns_ip, image_tag, write_text, EtcdBackend, RunOptions, ETCD_VERSION,
     SLATEDB_ETCD_IMAGE,
 };
 use k8s_phase::PhaseError;
@@ -296,7 +296,7 @@ pub fn scheduler(options: &RunOptions) -> Result<(), PhaseError> {
 }
 
 pub fn kubelet_config(options: &RunOptions, rotate_certificates: bool) -> Result<(), PhaseError> {
-    let dns = kubernetes_service_ip(&options.service_cidr);
+    let dns = cluster_dns_ip(&options.service_cidr);
     let yaml = document(&[
         "apiVersion: kubelet.config.k8s.io/v1beta1".into(),
         "kind: KubeletConfiguration".into(),
@@ -355,29 +355,179 @@ pub fn cluster_configuration(options: &RunOptions) -> Result<(), PhaseError> {
     write_text(&options.root.join("kubeadm-config.yaml"), &document(&lines), false)
 }
 
+/// Upstream kubeadm's CoreDNS addon: RBAC, Corefile, Deployment and the `kube-dns`
+/// Service on the address the kubelet hands pods as `clusterDNS`.
+const COREDNS_ADDON: &str = r#"apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: coredns
+  namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: system:coredns
+rules:
+- apiGroups: [""]
+  resources: [endpoints, services, pods, namespaces]
+  verbs: [list, watch]
+- apiGroups: [discovery.k8s.io]
+  resources: [endpointslices]
+  verbs: [list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: system:coredns
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:coredns
+subjects:
+- kind: ServiceAccount
+  name: coredns
+  namespace: kube-system
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: coredns
+  namespace: kube-system
+data:
+  Corefile: |
+    .:53 {
+        errors
+        health {
+           lameduck 5s
+        }
+        ready
+        kubernetes __DOMAIN__ in-addr.arpa ip6.arpa {
+           pods insecure
+           fallthrough in-addr.arpa ip6.arpa
+           ttl 30
+        }
+        prometheus :9153
+        forward . /etc/resolv.conf {
+           max_concurrent 1000
+        }
+        cache 30
+        loop
+        reload
+        loadbalance
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: coredns
+  namespace: kube-system
+  labels:
+    k8s-app: kube-dns
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  selector:
+    matchLabels:
+      k8s-app: kube-dns
+  template:
+    metadata:
+      labels:
+        k8s-app: kube-dns
+    spec:
+      priorityClassName: system-cluster-critical
+      serviceAccountName: coredns
+      tolerations:
+      - key: CriticalAddonsOnly
+        operator: Exists
+      - key: node-role.kubernetes.io/control-plane
+        effect: NoSchedule
+      nodeSelector:
+        kubernetes.io/os: linux
+      containers:
+      - name: coredns
+        image: __IMAGE__
+        imagePullPolicy: IfNotPresent
+        args: [-conf, /etc/coredns/Corefile]
+        resources:
+          limits:
+            memory: 170Mi
+          requests:
+            cpu: 100m
+            memory: 70Mi
+        volumeMounts:
+        - name: config-volume
+          mountPath: /etc/coredns
+          readOnly: true
+        ports:
+        - containerPort: 53
+          name: dns
+          protocol: UDP
+        - containerPort: 53
+          name: dns-tcp
+          protocol: TCP
+        - containerPort: 9153
+          name: metrics
+          protocol: TCP
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8080
+          initialDelaySeconds: 60
+          timeoutSeconds: 5
+          failureThreshold: 5
+        readinessProbe:
+          httpGet:
+            path: /ready
+            port: 8181
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            add: [NET_BIND_SERVICE]
+            drop: [ALL]
+          readOnlyRootFilesystem: true
+      dnsPolicy: Default
+      volumes:
+      - name: config-volume
+        configMap:
+          name: coredns
+          items:
+          - key: Corefile
+            path: Corefile
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kube-dns
+  namespace: kube-system
+  labels:
+    k8s-app: kube-dns
+    kubernetes.io/cluster-service: "true"
+    kubernetes.io/name: CoreDNS
+spec:
+  selector:
+    k8s-app: kube-dns
+  clusterIP: __DNS_IP__
+  ports:
+  - name: dns
+    port: 53
+    protocol: UDP
+  - name: dns-tcp
+    port: 53
+    protocol: TCP
+  - name: metrics
+    port: 9153
+    protocol: TCP
+"#;
+
 pub fn coredns(options: &RunOptions) -> Result<(), PhaseError> {
     let image = options.image("coredns/coredns", "v1.12.0");
-    let yaml = document(&[
-        "apiVersion: apps/v1".into(),
-        "kind: Deployment".into(),
-        "metadata:".into(),
-        "  name: coredns".into(),
-        "  namespace: kube-system".into(),
-        "  labels:".into(),
-        "    k8s-app: kube-dns".into(),
-        "spec:".into(),
-        "  selector:".into(),
-        "    matchLabels:".into(),
-        "      k8s-app: kube-dns".into(),
-        "  template:".into(),
-        "    metadata:".into(),
-        "      labels:".into(),
-        "        k8s-app: kube-dns".into(),
-        "    spec:".into(),
-        "      containers:".into(),
-        "      - name: coredns".into(),
-        format!("        image: {image}"),
-    ]);
+    let yaml = COREDNS_ADDON
+        .replace("__IMAGE__", &image)
+        .replace("__DNS_IP__", &cluster_dns_ip(&options.service_cidr))
+        .replace("__DOMAIN__", "cluster.local");
     write_text(&options.root.join("addons").join("coredns.yaml"), &yaml, false)
 }
 

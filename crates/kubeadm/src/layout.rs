@@ -158,21 +158,25 @@ pub fn image_tag(version: &str) -> String {
 /// First usable address of an IPv4 service CIDR. `10.96.0.0/12` becomes `10.96.0.1`.
 /// Dual-stack lists (`v4,v6`) use the first (IPv4) CIDR.
 pub fn kubernetes_service_ip(cidr: &str) -> String {
+    service_ip_at(cidr, 1)
+}
+
+/// Cluster DNS (`kube-dns`) address: the tenth IPv4 service address, as upstream
+/// kubeadm. `10.96.0.0/12` becomes `10.96.0.10`.
+pub fn cluster_dns_ip(cidr: &str) -> String {
+    service_ip_at(cidr, 10)
+}
+
+fn service_ip_at(cidr: &str, offset: u32) -> String {
+    let fallback = std::net::Ipv4Addr::from(u32::from(std::net::Ipv4Addr::new(10, 96, 0, 0)) + offset);
     let cidr = cidr.split(',').next().unwrap_or(cidr).trim();
     let Some((address, _)) = cidr.split_once('/') else {
-        return "10.96.0.1".to_string();
+        return fallback.to_string();
     };
     let Ok(ip) = address.parse::<std::net::Ipv4Addr>() else {
-        return "10.96.0.1".to_string();
+        return fallback.to_string();
     };
-    let octets = ip.octets();
-    format!(
-        "{}.{}.{}.{}",
-        octets[0],
-        octets[1],
-        octets[2],
-        octets[3].saturating_add(1)
-    )
+    std::net::Ipv4Addr::from(u32::from(ip).saturating_add(offset)).to_string()
 }
 
 pub fn ensure_safe_root(root: &Path) -> Result<(), PhaseError> {
@@ -309,6 +313,9 @@ mod tests {
         assert_eq!(kubernetes_service_ip("10.96.0.0/12,fd00::/108"), "10.96.0.1");
         assert_eq!(kubernetes_service_ip("not-a-cidr"), "10.96.0.1");
         assert_eq!(kubernetes_service_ip("fd00::/108"), "10.96.0.1");
+        assert_eq!(cluster_dns_ip("10.96.0.0/12"), "10.96.0.10");
+        assert_eq!(cluster_dns_ip("172.20.0.0/16,fd00::/108"), "172.20.0.10");
+        assert_eq!(cluster_dns_ip("fd00::/108"), "10.96.0.10");
     }
 
     #[test]

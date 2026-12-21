@@ -1922,6 +1922,7 @@ fn status_bytes(code: u16, message: &str) -> (u16, Vec<u8>) {
         "apiVersion": "v1",
         "status": "Failure",
         "message": message,
+        "reason": crate::store::status_reason(code, message),
         "code": code
     });
     (

@@ -15,6 +15,7 @@ k8s-component = { path = "../k8s-component" }
 k8s-phase = { path = "../k8s-phase" }
 k8s-release = { path = "../k8s-release" }
 rcgen = { version = "0.13", features = ["pem", "x509-parser"] }
+serde = "1"
 serde_json = "1"
 serde_yaml = "0.9"
 sha2 = "0.10"

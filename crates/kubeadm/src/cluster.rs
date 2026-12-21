@@ -414,13 +414,19 @@ fn load_or_empty_node(
 pub fn apply_addon(options: &RunOptions, file_name: &str) -> Result<(), PhaseError> {
     let path = options.root.join("addons").join(file_name);
     let text = read_to_string(&path)?;
-    let object: serde_json::Value = serde_yaml::from_str(&text).map_err(|err| {
-        PhaseError::new(format!("parse {}: {err}", path.display()))
-    })?;
-    let api_path = k8s_api::object_path(&object).map_err(PhaseError::new)?;
-    admin_client(options)?
-        .put_json(&api_path, &object)
-        .map_err(phase)?;
+    let mut objects = Vec::new();
+    for document in serde_yaml::Deserializer::from_str(&text) {
+        let object = <serde_json::Value as serde::Deserialize>::deserialize(document)
+            .map_err(|err| PhaseError::new(format!("parse {}: {err}", path.display())))?;
+        if !object.is_null() {
+            objects.push(object);
+        }
+    }
+    let client = admin_client(options)?;
+    for object in &objects {
+        let api_path = k8s_api::object_path(object).map_err(PhaseError::new)?;
+        client.put_json(&api_path, object).map_err(phase)?;
+    }
     Ok(())
 }
 

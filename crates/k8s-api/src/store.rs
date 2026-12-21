@@ -3712,17 +3712,42 @@ fn validate_resource_object(
     Ok(())
 }
 
+/// Upstream `metav1.StatusReason` for a failure code. Clients branch on it, not on
+/// the code: kube-rs `get_opt` only maps 404 to `None` when the reason is `NotFound`.
+pub(crate) fn status_reason(code: u16, message: &str) -> &'static str {
+    match code {
+        400 => "BadRequest",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "NotFound",
+        405 => "MethodNotAllowed",
+        406 => "NotAcceptable",
+        409 if message.contains("already exists") => "AlreadyExists",
+        409 => "Conflict",
+        410 => "Expired",
+        413 => "RequestEntityTooLarge",
+        415 => "UnsupportedMediaType",
+        422 => "Invalid",
+        429 => "TooManyRequests",
+        503 => "ServiceUnavailable",
+        504 => "Timeout",
+        c if c >= 500 => "InternalError",
+        _ => "",
+    }
+}
+
 fn status(code: u16, message: String) -> (u16, Vec<u8>) {
-    json_response(
-        code,
-        &json!({
-            "kind": "Status",
-            "apiVersion": "v1",
-            "status": if code < 400 { "Success" } else { "Failure" },
-            "message": message,
-            "code": code
-        }),
-    )
+    let mut body = json!({
+        "kind": "Status",
+        "apiVersion": "v1",
+        "status": if code < 400 { "Success" } else { "Failure" },
+        "message": message,
+        "code": code
+    });
+    if code >= 400 {
+        body["reason"] = json!(status_reason(code, &message));
+    }
+    json_response(code, &body)
 }
 
 /// The 409 client-go and kube-rs leader election recognise as a lost race.
@@ -3750,19 +3775,20 @@ fn conflict(resource: Resource, name: &str) -> (u16, Vec<u8>) {
 }
 
 fn status_with_rv(code: u16, message: String, resource_version: &str) -> (u16, Vec<u8>) {
-    json_response(
-        code,
-        &json!({
-            "kind": "Status",
-            "apiVersion": "v1",
-            "status": if code < 400 { "Success" } else { "Failure" },
-            "message": message,
-            "code": code,
-            "metadata": {
-                "resourceVersion": resource_version
-            }
-        }),
-    )
+    let mut body = json!({
+        "kind": "Status",
+        "apiVersion": "v1",
+        "status": if code < 400 { "Success" } else { "Failure" },
+        "message": message,
+        "code": code,
+        "metadata": {
+            "resourceVersion": resource_version
+        }
+    });
+    if code >= 400 {
+        body["reason"] = json!(status_reason(code, &message));
+    }
+    json_response(code, &body)
 }
 
 /// Minimal Swagger 2.0 document for `GET /openapi/v2` (lazy-built once).
@@ -4268,6 +4294,18 @@ fn decode_k8s_protobuf(body: &[u8]) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failure_statuses_carry_upstream_reasons() {
+        let (code, body) = status(404, "leases \"x\" not found".into());
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!((code, body["reason"].as_str()), (404, Some("NotFound")));
+        assert_eq!(status_reason(409, "Lease x already exists"), "AlreadyExists");
+        assert_eq!(status_reason(409, "modified"), "Conflict");
+        let (_, ok) = status(200, "ok".into());
+        let ok: Value = serde_json::from_slice(&ok).unwrap();
+        assert!(ok.get("reason").is_none());
+    }
 
     #[test]
     fn discovery_publishes_builtin_short_names() {
