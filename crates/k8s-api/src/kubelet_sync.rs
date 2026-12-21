@@ -6,6 +6,20 @@ use crate::store::object_path;
 use crate::Client;
 use crate::ApiError;
 
+/// GOARCH spelling used by `kubernetes.io/arch` and `nodeInfo.architecture`
+/// (charts select on `amd64`/`arm64`, not Rust's `x86_64`/`aarch64`).
+fn go_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        "x86" => "386",
+        "powerpc64" => "ppc64le",
+        "s390x" => "s390x",
+        "riscv64" => "riscv64",
+        other => other,
+    }
+}
+
 /// Register this node and publish the static pod manifests under `root/manifests`.
 pub fn sync_once(root: &Path) -> Result<String, ApiError> {
     sync_inner(root, None)
@@ -57,6 +71,9 @@ fn upsert_node(client: &Client, name: &str, kubelet_port: Option<u16>) -> Result
     if labels.get("kubernetes.io/os").is_none() {
         labels["kubernetes.io/os"] = json!(std::env::consts::OS);
     }
+    if labels.get("kubernetes.io/arch").is_none() {
+        labels["kubernetes.io/arch"] = json!(go_arch());
+    }
     node["metadata"]["name"] = json!(name);
     node["metadata"]["labels"] = labels;
     let mut annotations = node["metadata"]["annotations"]
@@ -101,7 +118,7 @@ fn upsert_node(client: &Client, name: &str, kubelet_port: Option<u16>) -> Result
         "kubeletVersion": k8s_release::Info::get().git_version,
         "kubeProxyVersion": k8s_release::Info::get().git_version,
         "operatingSystem": std::env::consts::OS,
-        "architecture": std::env::consts::ARCH,
+        "architecture": go_arch(),
         "osImage": detect_os_image(),
         "kernelVersion": detect_kernel_version(),
         "containerRuntimeVersion": crate::cri::node_runtime_version(),
