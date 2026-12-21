@@ -437,7 +437,9 @@ fn percent_decode(value: &str) -> String {
                 continue;
             }
         }
-        out.push(bytes[index]);
+        // Form encoding (Go url.Values, used by kubectl): `+` is a space, a
+        // literal plus arrives as %2B.
+        out.push(if bytes[index] == b'+' { b' ' } else { bytes[index] });
         index += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
@@ -450,6 +452,14 @@ pub fn native_protocol() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commands_decode_go_form_encoding() {
+        assert_eq!(
+            commands_from_query("command=sh&command=-c&command=set+-eux%3B+echo+a%2Bb&stdout=true"),
+            ["sh", "-c", "set -eux; echo a+b"]
+        );
+    }
 
     #[test]
     fn echo_splits_stdout_from_stderr() {
