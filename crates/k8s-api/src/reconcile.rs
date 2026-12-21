@@ -633,6 +633,52 @@ pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiE
     Ok(running)
 }
 
+/// `spec.strategy.rollingUpdate.maxUnavailable` as a pod count (upstream default 25%,
+/// percentages round down; `Recreate` tolerates none).
+fn deployment_max_unavailable(deployment: &Value, replicas: u64) -> u64 {
+    let strategy = &deployment["spec"]["strategy"];
+    if strategy["type"].as_str() == Some("Recreate") {
+        return 0;
+    }
+    match &strategy["rollingUpdate"]["maxUnavailable"] {
+        Value::Number(n) => n.as_u64().unwrap_or(0),
+        Value::String(s) => s
+            .strip_suffix('%')
+            .and_then(|p| p.trim().parse::<u64>().ok())
+            .map(|pct| replicas * pct / 100)
+            .unwrap_or(0),
+        _ => replicas * 25 / 100,
+    }
+}
+
+/// One Deployment condition; keeps the previous timestamps while the status is unchanged
+/// so the controller does not rewrite the object every pass.
+fn deployment_condition(old_status: &Value, kind: &str, ok: bool, reason: &str, message: &str) -> Value {
+    let status = if ok { "True" } else { "False" };
+    let previous = old_status["conditions"]
+        .as_array()
+        .and_then(|c| c.iter().find(|c| c["type"] == kind));
+    let now = crate::store::now_rfc3339();
+    let transition = previous
+        .filter(|c| c["status"] == status)
+        .and_then(|c| c["lastTransitionTime"].as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| now.clone());
+    let update = previous
+        .filter(|c| c["status"] == status && c["reason"] == reason)
+        .and_then(|c| c["lastUpdateTime"].as_str())
+        .map(str::to_string)
+        .unwrap_or(now);
+    json!({
+        "type": kind,
+        "status": status,
+        "reason": reason,
+        "message": message,
+        "lastTransitionTime": transition,
+        "lastUpdateTime": update,
+    })
+}
+
 fn ensure_deployment_pods(client: &Client, deployment: &Value) -> Result<usize, ApiError> {
     let replicas = number(&deployment["spec"]["replicas"]).unwrap_or(1);
     let namespace = namespace_of(deployment);
@@ -702,12 +748,37 @@ fn ensure_deployment_pods(client: &Client, deployment: &Value) -> Result<usize, 
         current += 1;
         updated += 1;
     }
-    let desired_status = json!({
+    let mut desired_status = json!({
         "replicas": current,
         "updatedReplicas": updated,
         "readyReplicas": ready,
         "availableReplicas": ready
     });
+    if let Some(generation) = deployment["metadata"]["generation"].as_u64() {
+        desired_status["observedGeneration"] = json!(generation);
+    }
+    let min_available = replicas.saturating_sub(deployment_max_unavailable(deployment, replicas));
+    let rolled_out = updated >= replicas && ready >= replicas;
+    desired_status["conditions"] = json!([
+        deployment_condition(
+            &deployment["status"],
+            "Available",
+            ready >= min_available,
+            if ready >= min_available { "MinimumReplicasAvailable" } else { "MinimumReplicasUnavailable" },
+            if ready >= min_available {
+                "Deployment has minimum availability."
+            } else {
+                "Deployment does not have minimum availability."
+            },
+        ),
+        deployment_condition(
+            &deployment["status"],
+            "Progressing",
+            true,
+            if rolled_out { "NewReplicaSetAvailable" } else { "ReplicaSetUpdated" },
+            &format!("ReplicaSet \"{name}-rs\" {}.", if rolled_out { "has successfully progressed" } else { "is progressing" }),
+        ),
+    ]);
     if deployment["status"] != desired_status {
         let mut updated_obj = deployment.clone();
         updated_obj["status"] = desired_status.clone();
