@@ -3389,20 +3389,49 @@ fn validating_webhook_configs(store: &Store) -> Vec<Value> {
     items
 }
 
+/// `labelSelector` / `fieldSelector` from a list or watch query string.
+#[derive(Debug, Default)]
+pub(crate) struct Selectors {
+    label: Option<String>,
+    field: Option<String>,
+}
+
+impl Selectors {
+    pub(crate) fn from_query(query: &str) -> Self {
+        let mut out = Self::default();
+        for pair in query.split('&') {
+            let Some((k, v)) = pair.split_once('=') else { continue };
+            let val = percent_decode(v);
+            match k {
+                "labelSelector" if !val.is_empty() => out.label = Some(val),
+                "fieldSelector" if !val.is_empty() => out.field = Some(val),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.label.is_none() && self.field.is_none()
+    }
+
+    pub(crate) fn matches(&self, item: &Value) -> bool {
+        self.label.as_deref().is_none_or(|s| matches_label_selector(item, s))
+            && self.field.as_deref().is_none_or(|s| matches_field_selector(item, s))
+    }
+}
+
 fn apply_list_query(list: &mut Value, query: &str) {
     if query.is_empty() {
         return;
     }
-    let mut label_sel = None;
-    let mut field_sel = None;
+    let selectors = Selectors::from_query(query);
     let mut limit: Option<usize> = None;
     let mut cont: usize = 0;
     for pair in query.split('&') {
         let Some((k, v)) = pair.split_once('=') else { continue };
         let val = percent_decode(v);
         match k {
-            "labelSelector" if !val.is_empty() => label_sel = Some(val),
-            "fieldSelector" if !val.is_empty() => field_sel = Some(val),
             "limit" => limit = val.parse::<usize>().ok(),
             "continue" => cont = val.parse::<usize>().unwrap_or(0),
             _ => {}
@@ -3413,17 +3442,7 @@ fn apply_list_query(list: &mut Value, query: &str) {
     };
     let mut filtered: Vec<Value> = items
         .into_iter()
-        .filter(|item| {
-            let ok_label = label_sel
-                .as_deref()
-                .map(|s| matches_label_selector(item, s))
-                .unwrap_or(true);
-            let ok_field = field_sel
-                .as_deref()
-                .map(|s| matches_field_selector(item, s))
-                .unwrap_or(true);
-            ok_label && ok_field
-        })
+        .filter(|item| selectors.matches(item))
         .collect();
     let total = filtered.len();
     if cont > 0 {
@@ -5144,6 +5163,11 @@ mod tests {
             &json!({"metadata":{"name":"x"},"status":{"phase":"Running"}}),
             "metadata.name=x,status.phase!=Pending"
         ));
+        let watch = Selectors::from_query("watch=true&fieldSelector=metadata.name%3Dpertisk-os-1");
+        assert!(!watch.is_empty());
+        assert!(watch.matches(&json!({"metadata":{"name":"pertisk-os-1"}})));
+        assert!(!watch.matches(&json!({"metadata":{"name":"etcd-cp-1"}})));
+        assert!(Selectors::from_query("watch=true").is_empty());
 
         write_coalesce_mark("test-key", b"{}".to_vec(), 60_000);
         assert!(write_coalesce_cached_response("test-key").is_some());

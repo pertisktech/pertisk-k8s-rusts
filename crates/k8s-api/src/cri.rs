@@ -290,10 +290,11 @@ fn start_cri(namespace: &str, pod_name: &str, pod: &Value, image: &str, cname: &
         return StartOutcome::CreateError(format!("create log dir: {err}"));
     }
     let sandbox_path = dir.join("sandbox.json");
-    if let Err(err) = write_json(
-        &sandbox_path,
-        &sandbox_config_for(namespace, pod_name, uid, &log_dir, use_cni, privileged_sandbox),
-    ) {
+    let mut sandbox = sandbox_config_for(namespace, pod_name, uid, &log_dir, use_cni, privileged_sandbox);
+    if host_pid(pod) {
+        sandbox["linux"]["security_context"]["namespace_options"]["pid"] = json!(NAMESPACE_MODE_NODE);
+    }
+    if let Err(err) = write_json(&sandbox_path, &sandbox) {
         return StartOutcome::CreateError(format!("write sandbox config: {err}"));
     }
 
@@ -2524,10 +2525,17 @@ fn build_linux_container(container: &Value, pod: &Value) -> Value {
             security.insert("selinux_options".into(), Value::Object(opts));
         }
     }
+    if host_pid(pod) {
+        security.insert("namespace_options".into(), json!({"pid": NAMESPACE_MODE_NODE}));
+    }
     if !security.is_empty() {
         linux.insert("security_context".into(), Value::Object(security));
     }
     Value::Object(linux)
+}
+
+fn host_pid(pod: &Value) -> bool {
+    pod["spec"]["hostPID"].as_bool().unwrap_or(false)
 }
 
 pub(crate) fn parse_cpu_milli(raw: &str) -> Option<u64> {
@@ -2660,6 +2668,16 @@ fn capture_err(bin: &str, args: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_pid_sets_node_pid_namespace() {
+        let container = json!({"name": "c", "image": "busybox"});
+        let pod = json!({"spec": {"hostPID": true, "containers": [container.clone()]}});
+        let linux = build_linux_container(&container, &pod);
+        assert_eq!(linux["security_context"]["namespace_options"]["pid"], 2);
+        let plain = json!({"spec": {"containers": [container.clone()]}});
+        assert!(build_linux_container(&container, &plain)["security_context"]["namespace_options"].is_null());
+    }
 
     #[test]
     fn host_aliases_become_hosts_entries() {

@@ -2032,6 +2032,7 @@ where
 {
     let mut shutdown = service.shutdown.clone();
     let replay = watch_replay_current_objects(query);
+    let selectors = crate::store::Selectors::from_query(query);
     // Subscribe first without materializing items — load the snapshot only while
     // holding a replay permit so dozens of WatchLists cannot pin GB of JSON.
     let opened = service.store.open_watch_with_items(path, false);
@@ -2078,6 +2079,9 @@ where
         sample = items.first().cloned();
         for object in items {
             if node.as_deref().is_some_and(|name| !crate::authz::node_sees(&object, name)) {
+                continue;
+            }
+            if !selectors.matches(&object) {
                 continue;
             }
             if let Some(rv) = object["metadata"]["resourceVersion"]
@@ -2193,6 +2197,9 @@ where
                     .as_deref()
                     .is_some_and(|name| !crate::authz::node_sees(&event.object, name))
                 {
+                    continue;
+                }
+                if !selectors.is_empty() && !selectors.matches(&event.object) {
                     continue;
                 }
                 let projected =
@@ -2478,6 +2485,12 @@ async fn exec_stream(
             if method != "POST" {
                 return (405, "text/plain", b"stdin requires POST\n".to_vec());
             }
+            if exec::query_flag(query, "eof") && session.is_live() {
+                return match session.with_live(|live| live.close_stdin()) {
+                    Some(()) => (200, "application/octet-stream", Vec::new()),
+                    None => (404, "text/plain", b"live exec missing\n".to_vec()),
+                };
+            }
             if !session.accept_stdin() {
                 return (409, "text/plain", b"stdin was already sent\n".to_vec());
             }
@@ -2607,6 +2620,8 @@ async fn exec_stream(
                     _ => None,
                 };
                 return match polled {
+                    // 204: the process exited and its output is drained.
+                    Some(Ok((body, true))) if body.is_empty() => (204, "application/octet-stream", body),
                     Some(Ok((body, _done))) => (200, "application/octet-stream", body),
                     Some(Err(err)) => (500, "text/plain", format!("{err}\n").into_bytes()),
                     None => (404, "text/plain", b"live exec missing\n".to_vec()),

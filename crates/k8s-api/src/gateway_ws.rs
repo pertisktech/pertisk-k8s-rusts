@@ -84,22 +84,12 @@ where
 
     let mut ws = WebSocketStream::from_raw_socket(tls, Role::Server, None).await;
 
-    // Ensure interactive flags so the kubelet keeps a live CRI process.
-    let mut q = query.to_string();
-    if !q.contains("stdin=") {
-        if !q.is_empty() {
-            q.push('&');
-        }
-        q.push_str("stdin=true");
-    }
-    if !q.contains("tty=") {
-        if !q.is_empty() {
-            q.push('&');
-        }
-        q.push_str("tty=true");
-    }
+    let interactive = exec::query_flag(query, "stdin") || exec::query_flag(query, "tty");
+    let v4_status = subprotocol
+        .as_deref()
+        .is_some_and(|p| p.starts_with("v4.") || p.starts_with("v5."));
 
-    let open_path = format!("{path}?{q}&stream=open");
+    let open_path = format!("{path}?{query}&stream=open");
     let (status, session_body) = exchange("POST".into(), open_path, Vec::new()).await?;
     if status >= 400 {
         let msg = String::from_utf8_lossy(&session_body);
@@ -110,7 +100,7 @@ where
         return Ok(());
     }
     let session = String::from_utf8_lossy(&session_body).trim().to_string();
-    let base = format!("{path}?{q}&session={session}");
+    let base = format!("{path}?{query}&session={session}");
 
     let stdin_id = CommandStream::StdIn.id();
     let stdout_id = CommandStream::StdOut.id();
@@ -118,13 +108,10 @@ where
     let error_id = CommandStream::Error.id();
     let close_id = CommandStream::Close.id();
     let resize_id = CommandStream::Resize.id();
+    let stream_url = |id: u8| format!("{base}&stream={id}");
 
-    let (status, body) = exchange(
-        "POST".into(),
-        format!("{base}&stream={stdin_id}"),
-        Vec::new(),
-    )
-    .await?;
+    // Starts the process: live for stdin/tty sessions, run-to-completion otherwise.
+    let (status, body) = exchange("POST".into(), stream_url(stdin_id), Vec::new()).await?;
     if status >= 400 {
         let mut frame = vec![error_id];
         frame.extend_from_slice(&body);
@@ -133,67 +120,101 @@ where
         return Ok(());
     }
 
-    let mut done = false;
-    while !done {
-        tokio::select! {
-            msg = ws.next() => {
-                match msg {
-                    Some(Ok(Message::Binary(data))) if !data.is_empty() => {
-                        let stream = data[0];
-                        let payload = data[1..].to_vec();
-                        if stream == stdin_id {
-                            let _ = exchange(
-                                "POST".into(),
-                                format!("{base}&stream={stdin_id}"),
-                                payload,
-                            )
-                            .await;
-                        } else if stream == resize_id {
-                            let _ = exchange(
-                                "POST".into(),
-                                format!("{base}&stream={resize_id}"),
-                                payload,
-                            )
-                            .await;
-                        } else if stream == close_id {
-                            done = true;
+    if interactive {
+        let mut stdin_open = true;
+        let mut eof_deadline: Option<tokio::time::Instant> = None;
+        let mut exited = false;
+        loop {
+            if eof_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                break;
+            }
+            tokio::select! {
+                msg = ws.next(), if stdin_open => {
+                    match msg {
+                        Some(Ok(Message::Binary(data))) if !data.is_empty() => {
+                            let stream = data[0];
+                            let payload = data[1..].to_vec();
+                            if stream == stdin_id {
+                                let _ = exchange("POST".into(), stream_url(stdin_id), payload).await;
+                            } else if stream == resize_id {
+                                let _ = exchange("POST".into(), stream_url(resize_id), payload).await;
+                            } else if stream == close_id && payload.first() == Some(&stdin_id) {
+                                // v5: the client closed its stdin; let the process see EOF.
+                                let _ = exchange("POST".into(), format!("{}&eof=true", stream_url(stdin_id)), Vec::new()).await;
+                                stdin_open = false;
+                                eof_deadline = Some(tokio::time::Instant::now() + EXIT_AFTER_EOF);
+                            }
+                        }
+                        Some(Ok(Message::Ping(p))) => {
+                            let _ = ws.send(Message::Pong(p)).await;
+                        }
+                        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                        Some(Ok(_)) => {}
+                    }
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(40)) => {
+                    for id in [stderr_id, stdout_id] {
+                        match exchange("GET".into(), stream_url(id), Vec::new()).await {
+                            Ok((200, body)) if !body.is_empty() => {
+                                let mut frame = Vec::with_capacity(1 + body.len());
+                                frame.push(id);
+                                frame.extend_from_slice(&body);
+                                if ws.send(Message::Binary(frame.into())).await.is_err() {
+                                    return Ok(());
+                                }
+                            }
+                            // 204: exited and drained; 404: the session is gone.
+                            Ok((204 | 404, _)) if id == stdout_id => exited = true,
+                            _ => {}
                         }
                     }
-                    Some(Ok(Message::Close(_))) | None => done = true,
-                    Some(Ok(Message::Ping(p))) => {
-                        let _ = ws.send(Message::Pong(p)).await;
+                    if exited {
+                        break;
                     }
-                    Some(Ok(_)) => {}
-                    Some(Err(_)) => done = true,
                 }
             }
-            _ = tokio::time::sleep(std::time::Duration::from_millis(40)) => {
-                match exchange(
-                    "GET".into(),
-                    format!("{base}&stream={stdout_id}"),
-                    Vec::new(),
-                )
-                .await
-                {
-                    Ok((status, body)) if status < 400 && !body.is_empty() => {
-                        let mut frame = Vec::with_capacity(1 + body.len());
-                        frame.push(stdout_id);
-                        frame.extend_from_slice(&body);
-                        if ws.send(Message::Binary(frame.into())).await.is_err() {
-                            done = true;
-                        }
-                    }
-                    Ok((status, _)) if status == 404 => done = true,
-                    _ => {}
+        }
+    } else {
+        for id in [stdout_id, stderr_id] {
+            if let Ok((status, body)) = exchange("GET".into(), stream_url(id), Vec::new()).await {
+                if status < 400 && !body.is_empty() {
+                    let mut frame = Vec::with_capacity(1 + body.len());
+                    frame.push(id);
+                    frame.extend_from_slice(&body);
+                    let _ = ws.send(Message::Binary(frame.into())).await;
                 }
             }
         }
     }
 
-    let _ = exchange("GET".into(), format!("{base}&stream={close_id}"), Vec::new()).await;
+    let code = match exchange("GET".into(), stream_url(close_id), Vec::new()).await {
+        Ok((status, body)) if status < 400 => body.first().copied().unwrap_or(0),
+        _ => 1,
+    };
+    if v4_status {
+        let mut frame = vec![error_id];
+        frame.extend_from_slice(exit_status(code).to_string().as_bytes());
+        let _ = ws.send(Message::Binary(frame.into())).await;
+    }
     let _ = ws.send(Message::Close(None)).await;
-    let _ = stderr_id;
     Ok(())
+}
+
+/// How long a process gets to exit once its stdin is closed.
+const EXIT_AFTER_EOF: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// remotecommand v4+ exit status on the error channel.
+fn exit_status(code: u8) -> serde_json::Value {
+    if code == 0 {
+        return serde_json::json!({"metadata": {}, "status": "Success"});
+    }
+    serde_json::json!({
+        "metadata": {},
+        "status": "Failure",
+        "message": format!("command terminated with non-zero exit code: {code}"),
+        "reason": "NonZeroExitCode",
+        "details": {"causes": [{"reason": "ExitCode", "message": code.to_string()}]}
+    })
 }
 
 fn pick_subprotocol(requested: &[String]) -> Option<String> {
@@ -243,4 +264,18 @@ pub fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(name))
         .map(|(_, v)| v.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exit_status_matches_remotecommand_v4() {
+        assert_eq!(exit_status(0)["status"], "Success");
+        let failed = exit_status(2);
+        assert_eq!(failed["status"], "Failure");
+        assert_eq!(failed["reason"], "NonZeroExitCode");
+        assert_eq!(failed["details"]["causes"][0]["message"], "2");
+    }
 }
