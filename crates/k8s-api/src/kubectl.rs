@@ -545,16 +545,26 @@ pub fn config_cmd(kubeconfig: &Path, sub: &str) -> Result<String, ApiError> {
     }
 }
 
-/// Metrics API quantities are nanocores (`123n`); kubectl prints millicores (`123m`).
-fn format_cpu(raw: &str) -> String {
-    let nano = raw
-        .strip_suffix('n')
+fn cpu_nano(raw: &str) -> Option<u64> {
+    raw.strip_suffix('n')
         .and_then(|v| v.parse::<u64>().ok())
         .or_else(|| raw.strip_suffix('m').and_then(|v| v.parse::<u64>().ok()).map(|m| m * 1_000_000))
-        .or_else(|| raw.parse::<u64>().ok().map(|c| c * 1_000_000_000));
-    match nano {
+        .or_else(|| raw.parse::<u64>().ok().map(|c| c * 1_000_000_000))
+}
+
+/// Metrics API quantities are nanocores (`123n`); kubectl prints millicores (`123m`).
+fn format_cpu(raw: &str) -> String {
+    match cpu_nano(raw) {
         Some(n) => format!("{}m", n / 1_000_000),
         None => raw.to_string(),
+    }
+}
+
+/// Usage as a whole percent of `allocatable`, like upstream `kubectl top nodes`.
+fn percent_of(used: Option<u64>, allocatable: Option<u64>) -> String {
+    match (used, allocatable) {
+        (Some(used), Some(total)) if total > 0 => format!("{}%", used * 100 / total),
+        _ => "<unknown>".into(),
     }
 }
 
@@ -575,12 +585,34 @@ pub fn top(
     match resource {
         "nodes" | "node" | "no" => {
             let list = client.get_json("/apis/metrics.k8s.io/v1beta1/nodes")?;
-            let mut lines = vec!["NAME\tCPU(cores)\tMEMORY(bytes)".to_string()];
+            let nodes = client.get_json("/api/v1/nodes")?;
+            let allocatable = |name: &str| {
+                nodes["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|n| n["metadata"]["name"].as_str() == Some(name))
+                    .map(|n| n["status"]["allocatable"].clone())
+                    .unwrap_or(Value::Null)
+            };
+            let mut lines =
+                vec!["NAME\tCPU(cores)\tCPU(%)\tMEMORY(bytes)\tMEMORY(%)".to_string()];
             for item in list["items"].as_array().into_iter().flatten() {
                 let name = item["metadata"]["name"].as_str().unwrap_or("");
-                let cpu = format_cpu(item["usage"]["cpu"].as_str().unwrap_or("0"));
-                let mem = format_memory(item["usage"]["memory"].as_str().unwrap_or("0"));
-                lines.push(format!("{name}\t{cpu}\t{mem}"));
+                let cpu_raw = item["usage"]["cpu"].as_str().unwrap_or("0");
+                let mem_raw = item["usage"]["memory"].as_str().unwrap_or("0");
+                let alloc = allocatable(name);
+                let cpu_pct = percent_of(
+                    cpu_nano(cpu_raw).map(|n| n / 1_000_000),
+                    alloc["cpu"].as_str().and_then(crate::cri::parse_cpu_milli),
+                );
+                let mem_pct = percent_of(
+                    crate::cri::parse_mem_bytes(mem_raw),
+                    alloc["memory"].as_str().and_then(crate::cri::parse_mem_bytes),
+                );
+                let cpu = format_cpu(cpu_raw);
+                let mem = format_memory(mem_raw);
+                lines.push(format!("{name}\t{cpu}\t{cpu_pct}\t{mem}\t{mem_pct}"));
             }
             Ok(align_columns(&lines))
         }
@@ -1394,6 +1426,21 @@ fn node_roles(node: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn top_percent_of_allocatable() {
+        assert_eq!(format_cpu("403514538n"), "403m");
+        let milli = cpu_nano("403514538n").map(|n| n / 1_000_000);
+        assert_eq!(percent_of(milli, crate::cri::parse_cpu_milli("2")), "20%");
+        assert_eq!(
+            percent_of(
+                crate::cri::parse_mem_bytes("1467392Ki"),
+                crate::cri::parse_mem_bytes("3952536Ki")
+            ),
+            "37%"
+        );
+        assert_eq!(percent_of(Some(1), None), "<unknown>");
+    }
 
     #[test]
     fn resolve_resource_aliases() {
