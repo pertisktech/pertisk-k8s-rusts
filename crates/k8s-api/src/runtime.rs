@@ -265,7 +265,32 @@ fn spawn_on_host_network(
 /// Do NOT treat ordinary hostNetwork workloads (Grafana, etc.) as managed
 /// just because a listen port is listed — that returned `NoRuntime` and the
 /// kubelet still marked the pod Running with no container.
+///
+/// Only the control-plane components the node supervises natively count;
+/// other static pods (kube-vip) run through CRI like any workload.
 pub(crate) fn host_process_managed(pod: &Value) -> bool {
+    is_static_pod(pod)
+        && pod["spec"]["containers"]
+            .as_array()
+            .and_then(|c| c.first())
+            .is_some_and(|c| {
+                let name = c["name"].as_str().unwrap_or("");
+                let image = c["image"].as_str().unwrap_or("");
+                let base = image.rsplit('/').next().unwrap_or("");
+                let base = base.split([':', '@']).next().unwrap_or("");
+                HOST_COMPONENTS.contains(&name) || HOST_COMPONENTS.contains(&base)
+            })
+}
+
+const HOST_COMPONENTS: &[&str] = &[
+    "etcd",
+    "kube-apiserver",
+    "kube-controller-manager",
+    "kube-scheduler",
+];
+
+/// Static (manifest file) pod or its API mirror.
+pub(crate) fn is_static_pod(pod: &Value) -> bool {
     let ann = &pod["metadata"]["annotations"];
     ann["kubernetes.io/config.source"].as_str() == Some("file")
         || ann["kubernetes.io/config.mirror"].is_string()
@@ -685,6 +710,15 @@ mod tests {
             }
         });
         assert!(!host_process_managed(&workload));
+        let kube_vip = serde_json::json!({
+            "metadata": {"annotations": {"kubernetes.io/config.source": "file"}},
+            "spec": {
+                "hostNetwork": true,
+                "containers": [{"name": "kube-vip", "image": "ghcr.io/kube-vip/kube-vip:v0.8.9"}]
+            }
+        });
+        assert!(is_static_pod(&kube_vip));
+        assert!(!host_process_managed(&kube_vip));
     }
 
     #[test]

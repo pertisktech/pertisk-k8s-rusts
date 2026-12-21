@@ -281,25 +281,13 @@ fn node_pod_cidrs(name: &str) -> (String, String) {
     (format!("10.244.{idx}.0/24"), format!("fd00:10:244:{idx:x}::/64"))
 }
 
-fn publish_static_pods(client: &Client, root: &Path, node_name: &str) -> Result<Vec<String>, ApiError> {
-    let manifests = root.join("manifests");
-    let entries = match std::fs::read_dir(&manifests) {
+/// Pods from `root/manifests`, named and annotated like their mirror pods.
+fn load_static_pods(root: &Path, node_name: &str) -> Result<Vec<Value>, ApiError> {
+    let entries = match std::fs::read_dir(root.join("manifests")) {
         Ok(entries) => entries,
         Err(_) => return Ok(Vec::new()),
     };
-    let node_uid = client
-        .get_json(&format!("/api/v1/nodes/{node_name}"))
-        .ok()
-        .and_then(|n| n["metadata"]["uid"].as_str().map(str::to_string))
-        .unwrap_or_default();
-    let node_owner = json!([{
-        "apiVersion": "v1",
-        "kind": "Node",
-        "name": node_name,
-        "uid": node_uid,
-        "controller": true
-    }]);
-    let mut names = Vec::new();
+    let mut pods = Vec::new();
     for entry in entries {
         let entry = entry.map_err(ApiError::message)?;
         let path = entry.path();
@@ -315,7 +303,6 @@ fn publish_static_pods(client: &Client, root: &Path, node_name: &str) -> Result<
             object["metadata"]["namespace"] = json!("kube-system");
         }
         object["spec"]["nodeName"] = json!(node_name);
-        object["metadata"]["ownerReferences"] = node_owner.clone();
         object["metadata"]["annotations"]["kubernetes.io/config.source"] = json!("file");
         object["metadata"]["annotations"]["kubernetes.io/config.mirror"] = json!("static");
         // Mirror naming: etcd -> etcd-<node>. Shared names collide across HA
@@ -330,6 +317,65 @@ fn publish_static_pods(client: &Client, root: &Path, node_name: &str) -> Result<
             format!("{base}-{node_name}")
         };
         object["metadata"]["name"] = json!(name);
+        pods.push(object);
+    }
+    Ok(pods)
+}
+
+/// Run container static pods (kube-vip) straight from the manifests, without
+/// the API: on HA control planes the API endpoint is a VIP that only exists
+/// once kube-vip runs.
+pub fn start_static_pods(root: &Path) -> Result<Vec<String>, ApiError> {
+    if crate::cri::host_runtime().is_none() {
+        return Ok(Vec::new());
+    }
+    let kubeconfig = root.join("kubelet.conf");
+    let config = crate::kubeconfig::Kubeconfig::parse(&std::fs::read_to_string(&kubeconfig).map_err(|err| {
+        ApiError::message(format!("read {}: {err}", kubeconfig.display()))
+    })?)?;
+    let node_name = config
+        .node_name()
+        .ok_or_else(|| ApiError::message("kubelet.conf user is not system:node:<name>"))?;
+    let mut started = Vec::new();
+    for pod in load_static_pods(root, &node_name)? {
+        if crate::runtime::host_process_managed(&pod) {
+            continue;
+        }
+        let ns = pod["metadata"]["namespace"].as_str().unwrap_or("kube-system").to_string();
+        let name = pod["metadata"]["name"].as_str().unwrap_or("").to_string();
+        match crate::cri::inspect_app_container(&ns, &name) {
+            Some(state) if state.running => continue,
+            Some(_) => crate::cri::stop_pod(&ns, &name),
+            None => {}
+        }
+        match crate::cri::start_container(&ns, &name, &pod) {
+            crate::cri::StartOutcome::Started { .. } => started.push(format!("{ns}/{name}")),
+            crate::cri::StartOutcome::NoRuntime => {}
+            crate::cri::StartOutcome::ImagePullError(msg) | crate::cri::StartOutcome::CreateError(msg) => {
+                return Err(ApiError::message(format!("static pod {ns}/{name}: {msg}")));
+            }
+        }
+    }
+    Ok(started)
+}
+
+fn publish_static_pods(client: &Client, root: &Path, node_name: &str) -> Result<Vec<String>, ApiError> {
+    let node_uid = client
+        .get_json(&format!("/api/v1/nodes/{node_name}"))
+        .ok()
+        .and_then(|n| n["metadata"]["uid"].as_str().map(str::to_string))
+        .unwrap_or_default();
+    let node_owner = json!([{
+        "apiVersion": "v1",
+        "kind": "Node",
+        "name": node_name,
+        "uid": node_uid,
+        "controller": true
+    }]);
+    let mut names = Vec::new();
+    for mut object in load_static_pods(root, node_name)? {
+        let name = object["metadata"]["name"].as_str().unwrap_or("").to_string();
+        object["metadata"]["ownerReferences"] = node_owner.clone();
         let api_path = object_path(&object).map_err(ApiError::message)?;
         match client.get_json(&api_path) {
             Ok(existing)

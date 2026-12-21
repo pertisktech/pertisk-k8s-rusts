@@ -354,7 +354,11 @@ fn start_cri(namespace: &str, pod_name: &str, pod: &Value, image: &str, cname: &
         // Drop leftovers from prior sandboxes before create.
         remove_containers_named(&cri_name);
         let init_image = init["image"].as_str().unwrap_or(image);
-        let mounts = with_serviceaccount_mount(mounts_for_container(init, &volume_roots), &volume_roots);
+        let mounts = with_hosts_mount(
+            with_serviceaccount_mount(mounts_for_container(init, &volume_roots), &volume_roots),
+            &dir,
+            pod,
+        );
         let container_path = dir.join(format!("init-{idx}.json"));
         if let Err(err) = write_json(
             &container_path,
@@ -386,11 +390,15 @@ fn start_cri(namespace: &str, pod_name: &str, pod: &Value, image: &str, cname: &
 
     remove_containers_named(cname);
     let first = pod["spec"]["containers"].as_array().and_then(|c| c.first());
-    let mounts = with_serviceaccount_mount(
-        first
-            .map(|c| mounts_for_container(c, &volume_roots))
-            .unwrap_or_else(|| prepare_pod_mounts(&dir, namespace, pod)),
-        &volume_roots,
+    let mounts = with_hosts_mount(
+        with_serviceaccount_mount(
+            first
+                .map(|c| mounts_for_container(c, &volume_roots))
+                .unwrap_or_else(|| prepare_pod_mounts(&dir, namespace, pod)),
+            &volume_roots,
+        ),
+        &dir,
+        pod,
     );
     let container_path = dir.join("container.json");
     let cfg = match first {
@@ -993,6 +1001,56 @@ fn copy_dir_contents(src: &Path, dst: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// `/etc/hosts` for pods with `spec.hostAliases`: the host's (hostNetwork) or a
+/// localhost-only base, plus the alias lines.
+fn hosts_file_contents(pod: &Value) -> Option<String> {
+    let aliases = pod["spec"]["hostAliases"].as_array().filter(|a| !a.is_empty())?;
+    let mut out = if pod["spec"]["hostNetwork"].as_bool().unwrap_or(false) {
+        fs::read_to_string("/etc/hosts").unwrap_or_default()
+    } else {
+        String::new()
+    };
+    if out.is_empty() {
+        out.push_str("127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n");
+    }
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str("# Entries added by HostAliases.\n");
+    for alias in aliases {
+        let Some(ip) = alias["ip"].as_str() else {
+            continue;
+        };
+        let names: Vec<&str> = alias["hostnames"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|h| h.as_str())
+            .collect();
+        if !names.is_empty() {
+            out.push_str(&format!("{ip}\t{}\n", names.join("\t")));
+        }
+    }
+    Some(out)
+}
+
+fn with_hosts_mount(mut mounts: Vec<Value>, dir: &Path, pod: &Value) -> Vec<Value> {
+    let Some(contents) = hosts_file_contents(pod) else {
+        return mounts;
+    };
+    let path = dir.join("etc-hosts");
+    if fs::write(&path, contents).is_err() || mounts.iter().any(|m| m["container_path"] == "/etc/hosts") {
+        return mounts;
+    }
+    mounts.push(json!({
+        "container_path": "/etc/hosts",
+        "host_path": path.to_string_lossy(),
+        "readonly": false,
+        "selinux_relabel": false
+    }));
+    mounts
 }
 
 fn with_serviceaccount_mount(
@@ -2602,6 +2660,17 @@ fn capture_err(bin: &str, args: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_aliases_become_hosts_entries() {
+        assert!(hosts_file_contents(&json!({"spec": {}})).is_none());
+        let pod = json!({"spec": {
+            "hostAliases": [{"ip": "127.0.0.1", "hostnames": ["kubernetes", "api"]}]
+        }});
+        let hosts = hosts_file_contents(&pod).unwrap();
+        assert!(hosts.starts_with("127.0.0.1\tlocalhost\n"));
+        assert!(hosts.ends_with("127.0.0.1\tkubernetes\tapi\n"));
+    }
 
     #[test]
     fn projected_keys_follow_items_and_stay_in_the_volume() {

@@ -35,6 +35,7 @@ pub use exec::{native_protocol as native_exec_protocol, ExecOutput};
 pub use forward::program as program_service_forwarding;
 pub use kubelet_sync::sync_once as kubelet_sync_once;
 pub use kubelet_sync::sync_once_serving as kubelet_sync_serving;
+pub use kubelet_sync::start_static_pods as kubelet_start_static_pods;
 pub use runtime::supervise as supervise_pods;
 pub use alias::remove_all as remove_cluster_ip_aliases;
 pub use reconcile::{

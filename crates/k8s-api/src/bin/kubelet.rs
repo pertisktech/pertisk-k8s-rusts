@@ -60,6 +60,11 @@ fn run(cli: Cli) -> Result<(), i32> {
     // Sync on a single timer loop (10s minimum) to keep CPU metrics deltas
     // accurate and avoid concurrent syncs or self-triggering watch loops.
     loop {
+        match k8s_api::kubelet_start_static_pods(&cli.root_dir) {
+            Ok(started) if !started.is_empty() => println!("static pods started: {}", started.join(", ")),
+            Ok(_) => {}
+            Err(err) => eprintln!("kubelet: {err}"),
+        }
         match sync(&cli.root_dir, port) {
             Ok(message) => println!("{message}"),
             Err(err) => eprintln!("kubelet: {err}"),

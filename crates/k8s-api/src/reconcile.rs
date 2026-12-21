@@ -371,7 +371,10 @@ pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiE
         let cri_running = runtime_state.as_ref().is_some_and(|s| s.running);
         // Only "already" when CRI still shows the container running (or the
         // process is host-managed). Exited containers must restart (Always).
-        let already = phase_running && (cri_running || host_managed);
+        // Static pods may already run from the manifest (started before the API
+        // was reachable); adopt them instead of recreating the container.
+        let already = (phase_running || crate::runtime::is_static_pod(&pod))
+            && (cri_running || host_managed);
         if already && !host_managed {
             crate::cri::refresh_service_account_token(&ns, &name, &pod);
         }
