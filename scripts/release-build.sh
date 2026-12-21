@@ -19,6 +19,7 @@ OUT="${K8S_RELEASE_OUT:-$ROOT/dist/$ARCH}"
 BINS=(
   kubeadm
   kube-apiserver
+  kube-api-gateway
   kube-controller-manager
   kube-scheduler
   kubelet
