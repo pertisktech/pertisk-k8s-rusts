@@ -134,9 +134,14 @@ pub struct Store {
     /// Serializes mutations; concurrent GETs share a read lock so UI/list
     /// fan-out does not queue behind a single global Mutex.
     gate: RwLock<()>,
-    watchers: Mutex<Vec<(String, String, Sender<Change>)>>,
+    watchers: Watchers,
     endpoint: std::net::SocketAddr,
+    /// With an external etcd, every change (from any apiserver) reaches
+    /// watchers through this feed instead of from the local write path.
+    feed: Option<crate::etcd::WatchFeed>,
 }
+
+type Watchers = std::sync::Arc<Mutex<Vec<(String, String, Sender<Change>)>>>;
 
 impl Default for Store {
     fn default() -> Self {
@@ -156,8 +161,9 @@ impl Store {
             etcd,
             server: Some(server),
             gate: RwLock::new(()),
-            watchers: Mutex::new(Vec::new()),
+            watchers: Watchers::default(),
             endpoint,
+            feed: None,
         };
         store.backfill_namespace_timestamps();
         store.compact_heavy_etcd_values();
@@ -252,15 +258,36 @@ impl Store {
         target: crate::etcd::Target,
         endpoint: std::net::SocketAddr,
     ) -> Result<Self, crate::ApiError> {
-        let etcd = EtcdClient::connect_target(target)?;
-        let store = Self {
+        let etcd = EtcdClient::connect_target(target.clone())?;
+        let mut store = Self {
             etcd,
             server: None,
             gate: RwLock::new(()),
-            watchers: Mutex::new(Vec::new()),
+            watchers: Watchers::default(),
             endpoint,
+            feed: None,
         };
         store.reload_crds_from_store();
+        let revision = store.etcd.revision().map_err(crate::ApiError::message)?;
+        let watchers = store.watchers.clone();
+        store.feed = Some(crate::etcd::WatchFeed::start(
+            target,
+            "/registry/",
+            revision + 1,
+            move |item| match item {
+                crate::etcd::FeedItem::Event(event) => {
+                    if let Some((action, object)) = feed_change(event) {
+                        fan_out(&watchers, action, &object);
+                    }
+                }
+                crate::etcd::FeedItem::Gap => {
+                    // Closing every watch makes clients re-list and re-watch.
+                    let mut watchers = watchers.lock().expect("watchers");
+                    eprintln!("[watch] etcd watch gap; closing {} watchers", watchers.len());
+                    watchers.clear();
+                }
+            },
+        )?);
         Ok(store)
     }
 
@@ -271,8 +298,9 @@ impl Store {
             etcd,
             server: Some(server),
             gate: RwLock::new(()),
-            watchers: Mutex::new(Vec::new()),
+            watchers: Watchers::default(),
             endpoint,
+            feed: None,
         };
         store.reload_crds_from_store();
         Ok(store)
@@ -1736,60 +1764,84 @@ impl Store {
     }
 
     fn publish(&self, action: &'static str, object: &Value) {
-        let obj_kind = object["kind"].as_str().unwrap_or("");
-        let obj_ns = object["metadata"]["namespace"].as_str().unwrap_or("");
-        // Never fan-out raw Helm release Secret payloads (500KB–1MB × N watchers).
-        let mut thin = object.clone();
-        redact_heavy_secret(&mut thin);
-        redact_crd_schema(&mut thin);
-        // Arc so fan-out clones are cheap; slow watchers are dropped (not retained on Full).
-        let change = Change {
-            action,
-            object: std::sync::Arc::new(thin),
-        };
-        let mut watchers = self.watchers.lock().expect("watchers");
-        let before = watchers.len();
-        watchers.retain(|(kind, ns, tx)| {
-            if tx.is_closed() {
-                return false;
-            }
-            if kind != obj_kind || (!ns.is_empty() && ns != obj_ns) {
-                return true;
-            }
-            match tx.try_send(change.clone()) {
-                Ok(()) => true,
-                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                    // Throttle: Cilium storms previously logged every drop.
-                    static LAST_DROP_LOG: std::sync::atomic::AtomicU64 =
-                        std::sync::atomic::AtomicU64::new(0);
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    let prev = LAST_DROP_LOG.load(std::sync::atomic::Ordering::Relaxed);
-                    if now.saturating_sub(prev) >= 5
-                        && LAST_DROP_LOG
-                            .compare_exchange(
-                                prev,
-                                now,
-                                std::sync::atomic::Ordering::Relaxed,
-                                std::sync::atomic::Ordering::Relaxed,
-                            )
-                            .is_ok()
-                    {
-                        eprintln!(
-                            "[watch] dropping slow watcher kind={kind} ns={ns} action={action}"
-                        );
-                    }
-                    false
-                }
-                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
-            }
-        });
-        let after = watchers.len();
-        if before > after && (after == 0 || after % 25 == 0 || before - after >= 10) {
-            eprintln!("[watch] watchers={after} (dropped {})", before - after);
+        if self.feed.is_none() {
+            fan_out(&self.watchers, action, object);
         }
+    }
+}
+
+/// The watch event an etcd change becomes: the same stamped object the local
+/// write path publishes.
+fn feed_change(event: crate::etcd::WatchEvent) -> Option<(&'static str, Value)> {
+    if event.deleted {
+        let (value, revision) = event.prev?;
+        let object = serde_json::from_slice(&value).ok()?;
+        Some(("DELETED", stamp(object, revision)))
+    } else {
+        let object = serde_json::from_slice(&event.value).ok()?;
+        let action = if event.create_revision == event.mod_revision {
+            "ADDED"
+        } else {
+            "MODIFIED"
+        };
+        Some((action, stamp(object, event.mod_revision)))
+    }
+}
+
+fn fan_out(watchers: &Mutex<Vec<(String, String, Sender<Change>)>>, action: &'static str, object: &Value) {
+    let obj_kind = object["kind"].as_str().unwrap_or("");
+    let obj_ns = object["metadata"]["namespace"].as_str().unwrap_or("");
+    // Never fan-out raw Helm release Secret payloads (500KB–1MB × N watchers).
+    let mut thin = object.clone();
+    redact_heavy_secret(&mut thin);
+    redact_crd_schema(&mut thin);
+    // Arc so fan-out clones are cheap; slow watchers are dropped (not retained on Full).
+    let change = Change {
+        action,
+        object: std::sync::Arc::new(thin),
+    };
+    let mut watchers = watchers.lock().expect("watchers");
+    let before = watchers.len();
+    watchers.retain(|(kind, ns, tx)| {
+        if tx.is_closed() {
+            return false;
+        }
+        if kind != obj_kind || (!ns.is_empty() && ns != obj_ns) {
+            return true;
+        }
+        match tx.try_send(change.clone()) {
+            Ok(()) => true,
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                // Throttle: Cilium storms previously logged every drop.
+                static LAST_DROP_LOG: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let prev = LAST_DROP_LOG.load(std::sync::atomic::Ordering::Relaxed);
+                if now.saturating_sub(prev) >= 5
+                    && LAST_DROP_LOG
+                        .compare_exchange(
+                            prev,
+                            now,
+                            std::sync::atomic::Ordering::Relaxed,
+                            std::sync::atomic::Ordering::Relaxed,
+                        )
+                        .is_ok()
+                {
+                    eprintln!(
+                        "[watch] dropping slow watcher kind={kind} ns={ns} action={action}"
+                    );
+                }
+                false
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    });
+    let after = watchers.len();
+    if before > after && (after == 0 || after % 25 == 0 || before - after >= 10) {
+        eprintln!("[watch] watchers={after} (dropped {})", before - after);
     }
 }
 
@@ -4555,6 +4607,58 @@ mod tests {
         drop(store);
         drop(server);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn next_change(rx: &mut Receiver<Change>) -> Option<Change> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match rx.try_recv() {
+                Ok(change) => return Some(change),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                    if std::time::Instant::now() > deadline {
+                        return None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
+    #[test]
+    fn apiservers_sharing_etcd_see_each_others_writes_once() {
+        let (server, _local) = crate::etcd::ephemeral().unwrap();
+        let a = Store::connect(server.addr()).unwrap();
+        let b = Store::connect(server.addr()).unwrap();
+        let mut rx = b.subscribe("ConfigMap", "default").unwrap();
+
+        let (code, _) = a.handle(
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            br#"{"metadata":{"name":"cm"},"data":{"k":"1"}}"#,
+        );
+        assert_eq!(code, 201);
+        let added = next_change(&mut rx).expect("write through A reaches B's watcher");
+        assert_eq!(added.action, "ADDED");
+        assert_eq!(added.object["metadata"]["name"], "cm");
+
+        let (code, _) = b.handle(
+            "PUT",
+            "/api/v1/namespaces/default/configmaps/cm",
+            br#"{"metadata":{"name":"cm"},"data":{"k":"2"}}"#,
+        );
+        assert_eq!(code, 200);
+        let modified = next_change(&mut rx).expect("B's own write");
+        assert_eq!(modified.action, "MODIFIED");
+        assert_eq!(modified.object["data"]["k"], "2");
+
+        let (code, _) = a.handle("DELETE", "/api/v1/namespaces/default/configmaps/cm", b"");
+        assert_eq!(code, 200);
+        let deleted = next_change(&mut rx).expect("delete through A");
+        assert_eq!(deleted.action, "DELETED");
+        assert_eq!(deleted.object["data"]["k"], "2");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(rx.try_recv().is_err(), "each change is delivered once");
     }
 
     #[test]

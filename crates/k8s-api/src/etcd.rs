@@ -814,6 +814,9 @@ async fn serve_rpc(
     db: std::sync::Arc<std::sync::Mutex<Db>>,
 ) -> Result<(), String> {
     let path = request.uri().path().to_string();
+    if path == WATCH_PATH {
+        return serve_watch(request, respond, db).await;
+    }
     let (parts, mut body) = request.into_parts();
     let _ = parts;
     let mut raw = Vec::new();
@@ -859,7 +862,13 @@ struct Db {
     revision: u64,
     keys: BTreeMap<String, Record>,
     dirty: bool,
+    /// Recent changes, so a watch can resume from a revision it already saw.
+    history: std::collections::VecDeque<std::sync::Arc<WatchEvent>>,
+    events: tokio::sync::broadcast::Sender<std::sync::Arc<WatchEvent>>,
 }
+
+const WATCH_HISTORY: usize = 4096;
+const WATCH_CHANNEL: usize = 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Record {
@@ -878,12 +887,7 @@ impl Db {
     fn open(dir: &Path) -> Result<Self, String> {
         let path = dir.join("kv.json");
         if !path.exists() {
-            return Ok(Self {
-                path,
-                revision: 0,
-                keys: BTreeMap::new(),
-                dirty: false,
-            });
+            return Ok(Self::with(path, 0, BTreeMap::new()));
         }
         let bytes = fs::read(&path).map_err(|err| format!("read {}: {err}", path.display()))?;
         // Empty/truncated file after an unclean reboot — start fresh instead of crash-looping.
@@ -892,21 +896,32 @@ impl Db {
                 "[etcd] {} is empty; starting with an empty store",
                 path.display()
             );
-            return Ok(Self {
-                path,
-                revision: 0,
-                keys: BTreeMap::new(),
-                dirty: false,
-            });
+            return Ok(Self::with(path, 0, BTreeMap::new()));
         }
         let snapshot: Snapshot = serde_json::from_slice(&bytes)
             .map_err(|err| format!("parse {}: {err}", path.display()))?;
-        Ok(Self {
+        Ok(Self::with(path, snapshot.revision, snapshot.keys))
+    }
+
+    fn with(path: PathBuf, revision: u64, keys: BTreeMap<String, Record>) -> Self {
+        let (events, _) = tokio::sync::broadcast::channel(WATCH_CHANNEL);
+        Self {
             path,
-            revision: snapshot.revision,
-            keys: snapshot.keys,
+            revision,
+            keys,
             dirty: false,
-        })
+            history: std::collections::VecDeque::new(),
+            events,
+        }
+    }
+
+    fn record(&mut self, event: WatchEvent) {
+        let event = std::sync::Arc::new(event);
+        if self.history.len() >= WATCH_HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back(event.clone());
+        let _ = self.events.send(event);
     }
 
     /// If dirty, clone the map and clear dirty. JSON encode + disk write happen
@@ -924,20 +939,28 @@ impl Db {
         let value = String::from_utf8(value).map_err(|_| "etcd value is not utf-8".to_string())?;
         self.revision += 1;
         let revision = self.revision;
-        let create_revision = self
-            .keys
-            .get(&key)
+        let previous = self.keys.get(&key).cloned();
+        let create_revision = previous
+            .as_ref()
             .map(|record| record.create_revision)
             .unwrap_or(revision);
         self.keys.insert(
-            key,
+            key.clone(),
             Record {
                 mod_revision: revision,
                 create_revision,
-                value,
+                value: value.clone(),
             },
         );
         self.dirty = true;
+        self.record(WatchEvent {
+            deleted: false,
+            key,
+            value: value.into_bytes(),
+            create_revision,
+            mod_revision: revision,
+            prev: previous.map(|record| (record.value.into_bytes(), record.mod_revision)),
+        });
         Ok(encode_header_message(revision))
     }
 
@@ -971,11 +994,24 @@ impl Db {
 
     fn delete(&mut self, message: &[u8]) -> Result<Vec<u8>, String> {
         let key = delete_key(message)?;
-        let removed = self.keys.remove(&key).is_some();
-        if removed {
-            self.revision += 1;
-            self.dirty = true;
-        }
+        let removed = self.keys.remove(&key);
+        let removed = match removed {
+            Some(record) => {
+                self.revision += 1;
+                self.dirty = true;
+                let revision = self.revision;
+                self.record(WatchEvent {
+                    deleted: true,
+                    key,
+                    value: Vec::new(),
+                    create_revision: 0,
+                    mod_revision: revision,
+                    prev: Some((record.value.into_bytes(), record.mod_revision)),
+                });
+                true
+            }
+            None => false,
+        };
         let mut out = encode_header_message(self.revision);
         append_varint(&mut out, 2, u64::from(removed));
         Ok(out)
@@ -992,6 +1028,503 @@ impl Drop for Db {
             }
         }
     }
+}
+
+const WATCH_PATH: &str = "/etcdserverpb.Watch/Watch";
+
+/// One etcd `mvccpb.Event`. `prev` is `(value, mod_revision)` of the key
+/// before this change (`prev_kv`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WatchEvent {
+    pub deleted: bool,
+    pub key: String,
+    pub value: Vec<u8>,
+    pub create_revision: u64,
+    pub mod_revision: u64,
+    pub prev: Option<(Vec<u8>, u64)>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct WatchCreate {
+    key: String,
+    range_end: String,
+    start_revision: u64,
+    prev_kv: bool,
+}
+
+#[derive(Debug, Default)]
+struct WatchResponse {
+    revision: u64,
+    created: bool,
+    canceled: bool,
+    compact_revision: u64,
+    cancel_reason: String,
+    events: Vec<WatchEvent>,
+}
+
+fn in_range(key: &str, start: &str, range_end: &str) -> bool {
+    if range_end.is_empty() {
+        key == start
+    } else if range_end == "\0" {
+        key >= start
+    } else {
+        key >= start && key < range_end
+    }
+}
+
+/// `WatchRequest { create_request: WatchCreateRequest }`.
+fn encode_watch_create(create: &WatchCreate) -> Vec<u8> {
+    let mut inner = Vec::new();
+    append_bytes(&mut inner, 1, create.key.as_bytes());
+    if !create.range_end.is_empty() {
+        append_bytes(&mut inner, 2, create.range_end.as_bytes());
+    }
+    if create.start_revision > 0 {
+        append_varint(&mut inner, 3, create.start_revision);
+    }
+    if create.prev_kv {
+        append_varint(&mut inner, 6, 1);
+    }
+    let mut out = Vec::new();
+    append_bytes(&mut out, 1, &inner);
+    out
+}
+
+/// `None` for a cancel/progress request (anything but `create_request`).
+fn decode_watch_create(message: &[u8]) -> Result<Option<WatchCreate>, String> {
+    for (field, value) in read_fields(message)? {
+        if field != 1 {
+            continue;
+        }
+        let Field::Bytes(inner) = value else { continue };
+        let mut create = WatchCreate::default();
+        for (f, v) in read_fields(&inner)? {
+            match (f, v) {
+                (1, Field::Bytes(b)) => create.key = String::from_utf8(b).map_err(|_| "watch key is not utf-8")?,
+                (2, Field::Bytes(b)) => {
+                    create.range_end = String::from_utf8(b).map_err(|_| "watch range end is not utf-8")?
+                }
+                (3, Field::Varint(v)) => create.start_revision = v,
+                (6, Field::Varint(v)) => create.prev_kv = v != 0,
+                _ => {}
+            }
+        }
+        return Ok(Some(create));
+    }
+    Ok(None)
+}
+
+fn encode_kv_full(key: &str, value: &[u8], create_revision: u64, mod_revision: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    append_bytes(&mut out, 1, key.as_bytes());
+    if create_revision > 0 {
+        append_varint(&mut out, 2, create_revision);
+    }
+    append_varint(&mut out, 3, mod_revision);
+    append_bytes(&mut out, 5, value);
+    out
+}
+
+fn encode_watch_response(response: &WatchResponse, prev_kv: bool) -> Vec<u8> {
+    let mut header = Vec::new();
+    append_varint(&mut header, 3, response.revision);
+    let mut out = Vec::new();
+    append_bytes(&mut out, 1, &header);
+    if response.created {
+        append_varint(&mut out, 3, 1);
+    }
+    if response.canceled {
+        append_varint(&mut out, 4, 1);
+    }
+    if response.compact_revision > 0 {
+        append_varint(&mut out, 5, response.compact_revision);
+    }
+    if !response.cancel_reason.is_empty() {
+        append_bytes(&mut out, 6, response.cancel_reason.as_bytes());
+    }
+    for event in &response.events {
+        let mut ev = Vec::new();
+        if event.deleted {
+            append_varint(&mut ev, 1, 1);
+        }
+        append_bytes(
+            &mut ev,
+            2,
+            &encode_kv_full(&event.key, &event.value, event.create_revision, event.mod_revision),
+        );
+        if prev_kv {
+            if let Some((value, revision)) = &event.prev {
+                append_bytes(&mut ev, 3, &encode_kv_full(&event.key, value, 0, *revision));
+            }
+        }
+        append_bytes(&mut out, 11, &ev);
+    }
+    out
+}
+
+fn decode_kv(message: &[u8]) -> Result<(String, Vec<u8>, u64, u64), String> {
+    let mut key = Vec::new();
+    let mut value = Vec::new();
+    let mut create_revision = 0;
+    let mut mod_revision = 0;
+    for (field, part) in read_fields(message)? {
+        match (field, part) {
+            (1, Field::Bytes(b)) => key = b,
+            (2, Field::Varint(v)) => create_revision = v,
+            (3, Field::Varint(v)) => mod_revision = v,
+            (5, Field::Bytes(b)) => value = b,
+            _ => {}
+        }
+    }
+    let key = String::from_utf8(key).map_err(|_| "watch event key is not utf-8".to_string())?;
+    Ok((key, value, create_revision, mod_revision))
+}
+
+fn decode_watch_response(message: &[u8]) -> Result<WatchResponse, String> {
+    let mut response = WatchResponse::default();
+    for (field, part) in read_fields(message)? {
+        match (field, part) {
+            (1, Field::Bytes(header)) => {
+                for (f, v) in read_fields(&header)? {
+                    if let (3, Field::Varint(revision)) = (f, v) {
+                        response.revision = revision;
+                    }
+                }
+            }
+            (3, Field::Varint(v)) => response.created = v != 0,
+            (4, Field::Varint(v)) => response.canceled = v != 0,
+            (5, Field::Varint(v)) => response.compact_revision = v,
+            (6, Field::Bytes(b)) => response.cancel_reason = String::from_utf8_lossy(&b).into_owned(),
+            (11, Field::Bytes(ev)) => {
+                let mut deleted = false;
+                let mut kv = None;
+                let mut prev = None;
+                for (f, v) in read_fields(&ev)? {
+                    match (f, v) {
+                        (1, Field::Varint(kind)) => deleted = kind == 1,
+                        (2, Field::Bytes(b)) => kv = Some(decode_kv(&b)?),
+                        (3, Field::Bytes(b)) => {
+                            let (_, value, _, revision) = decode_kv(&b)?;
+                            prev = Some((value, revision));
+                        }
+                        _ => {}
+                    }
+                }
+                let Some((key, value, create_revision, mod_revision)) = kv else { continue };
+                response.events.push(WatchEvent {
+                    deleted,
+                    key,
+                    value,
+                    create_revision,
+                    mod_revision,
+                    prev,
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(response)
+}
+
+/// Pop one complete gRPC message off the front of a streaming buffer.
+fn take_frame(buf: &mut Vec<u8>) -> Result<Option<Vec<u8>>, String> {
+    if buf.len() < 5 {
+        return Ok(None);
+    }
+    if buf[0] != 0 {
+        return Err("compressed grpc frames are not supported".into());
+    }
+    let len = u32::from_be_bytes(buf[1..5].try_into().expect("4 bytes")) as usize;
+    if buf.len() < 5 + len {
+        return Ok(None);
+    }
+    let message = buf[5..5 + len].to_vec();
+    buf.drain(..5 + len);
+    Ok(Some(message))
+}
+
+/// Embedded `Watch`: one watcher per stream, replayed from `start_revision`
+/// out of the in-memory history, then live. A start older than the history
+/// (or a watcher that falls behind) is canceled with `compact_revision`, as
+/// etcd does after compaction.
+async fn serve_watch(
+    request: http::Request<h2::RecvStream>,
+    mut respond: h2::server::SendResponse<Bytes>,
+    db: std::sync::Arc<std::sync::Mutex<Db>>,
+) -> Result<(), String> {
+    let mut body = request.into_body();
+    let mut buf = Vec::new();
+    let create = loop {
+        if let Some(message) = take_frame(&mut buf)? {
+            match decode_watch_create(&message)? {
+                Some(create) => break create,
+                None => continue,
+            }
+        }
+        match body.data().await {
+            Some(Ok(chunk)) => {
+                let _ = body.flow_control().release_capacity(chunk.len());
+                buf.extend_from_slice(&chunk);
+            }
+            _ => return Ok(()),
+        }
+    };
+    let (mut live, backlog, current, compacted) = {
+        let db = db.lock().map_err(|e| e.to_string())?;
+        let live = db.events.subscribe();
+        let oldest = db.history.front().map(|e| e.mod_revision).unwrap_or(db.revision + 1);
+        let start = create.start_revision;
+        let compacted = start > 0 && start < oldest && start <= db.revision;
+        let backlog: Vec<WatchEvent> = if start > 0 && !compacted {
+            db.history
+                .iter()
+                .filter(|e| e.mod_revision >= start && in_range(&e.key, &create.key, &create.range_end))
+                .map(|e| (**e).clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (live, backlog, db.revision, compacted.then_some(oldest))
+    };
+    let mut stream = respond
+        .send_response(grpc_ok_response(), false)
+        .map_err(|err| err.to_string())?;
+    let send = |stream: &mut h2::SendStream<Bytes>, response: &WatchResponse| {
+        stream
+            .send_data(Bytes::from(grpc_frame(&encode_watch_response(response, create.prev_kv))), false)
+            .map_err(|err| err.to_string())
+    };
+    send(
+        &mut stream,
+        &WatchResponse {
+            revision: current,
+            created: true,
+            ..Default::default()
+        },
+    )?;
+    if let Some(oldest) = compacted {
+        send(
+            &mut stream,
+            &WatchResponse {
+                revision: current,
+                canceled: true,
+                compact_revision: oldest,
+                cancel_reason: "mvcc: required revision has been compacted".into(),
+                ..Default::default()
+            },
+        )?;
+        let _ = stream.send_trailers(grpc_trailers());
+        return Ok(());
+    }
+    if !backlog.is_empty() {
+        send(
+            &mut stream,
+            &WatchResponse {
+                revision: current,
+                events: backlog,
+                ..Default::default()
+            },
+        )?;
+    }
+    loop {
+        tokio::select! {
+            event = live.recv() => match event {
+                Ok(event) => {
+                    if event.mod_revision <= current
+                        || !in_range(&event.key, &create.key, &create.range_end)
+                    {
+                        continue;
+                    }
+                    send(&mut stream, &WatchResponse {
+                        revision: event.mod_revision,
+                        events: vec![(*event).clone()],
+                        ..Default::default()
+                    })?;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    let (revision, oldest) = db
+                        .lock()
+                        .map(|db| (db.revision, db.history.front().map(|e| e.mod_revision).unwrap_or(db.revision + 1)))
+                        .unwrap_or((current, current + 1));
+                    send(&mut stream, &WatchResponse {
+                        revision,
+                        canceled: true,
+                        compact_revision: oldest,
+                        cancel_reason: "watcher fell behind".into(),
+                        ..Default::default()
+                    })?;
+                    let _ = stream.send_trailers(grpc_trailers());
+                    return Ok(());
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
+            },
+            chunk = body.data() => match chunk {
+                Some(Ok(chunk)) => {
+                    let _ = body.flow_control().release_capacity(chunk.len());
+                }
+                _ => return Ok(()),
+            },
+        }
+    }
+}
+
+fn grpc_trailers() -> http::HeaderMap {
+    let mut trailers = http::HeaderMap::new();
+    trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+    trailers
+}
+
+/// What a [`WatchFeed`] reports.
+pub(crate) enum FeedItem {
+    Event(WatchEvent),
+    /// Events were lost (compaction, a lagging stream). Consumers must resync.
+    Gap,
+}
+
+/// Follows every change under a prefix across reconnects and member
+/// failover, resuming after the last revision it delivered.
+pub(crate) struct WatchFeed {
+    shutdown: Option<watch::Sender<bool>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+const FEED_RETRY: Duration = Duration::from_secs(1);
+
+impl WatchFeed {
+    pub(crate) fn start(
+        target: Target,
+        prefix: &str,
+        start_revision: u64,
+        on_item: impl Fn(FeedItem) + Send + 'static,
+    ) -> Result<Self, ApiError> {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let prefix = prefix.to_string();
+        let thread = std::thread::Builder::new()
+            .name("etcd-watch".into())
+            .spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                    Ok(runtime) => runtime,
+                    Err(err) => {
+                        eprintln!("[etcd] watch runtime: {err}");
+                        return;
+                    }
+                };
+                runtime.block_on(run_feed(target, prefix, start_revision, on_item, shutdown_rx));
+            })
+            .map_err(ApiError::message)?;
+        Ok(Self {
+            shutdown: Some(shutdown_tx),
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for WatchFeed {
+    fn drop(&mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(true);
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+async fn run_feed(
+    target: Target,
+    prefix: String,
+    mut next_revision: u64,
+    on_item: impl Fn(FeedItem),
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut endpoint = 0;
+    loop {
+        let result = tokio::select! {
+            result = follow(&target, &mut endpoint, &prefix, &mut next_revision, &on_item) => result,
+            _ = shutdown.changed() => return,
+        };
+        match result {
+            Ok(()) => {}
+            Err(err) => eprintln!("[etcd] watch {prefix}: {err}; reconnecting"),
+        }
+        endpoint = (endpoint + 1) % target.endpoints.len();
+        tokio::select! {
+            _ = tokio::time::sleep(FEED_RETRY) => {}
+            _ = shutdown.changed() => return,
+        }
+    }
+}
+
+/// One watch stream. Returns when it ends; `next_revision` tracks progress.
+async fn follow(
+    target: &Target,
+    endpoint: &mut usize,
+    prefix: &str,
+    next_revision: &mut u64,
+    on_item: &impl Fn(FeedItem),
+) -> Result<(), String> {
+    let conn = dial_any(target, endpoint).await?;
+    let mut send = conn.send.ready().await.map_err(|err| format!("ready: {err}"))?;
+    let request = http::Request::builder()
+        .method("POST")
+        .version(http::Version::HTTP_2)
+        .uri(format!("{}{WATCH_PATH}", conn.base))
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .body(())
+        .map_err(|err| err.to_string())?;
+    let (response, mut outbound) = send.send_request(request, false).map_err(|err| err.to_string())?;
+    let create = WatchCreate {
+        key: prefix.to_string(),
+        range_end: prefix_end(prefix),
+        start_revision: *next_revision,
+        prev_kv: true,
+    };
+    outbound
+        .send_data(Bytes::from(grpc_frame(&encode_watch_create(&create))), false)
+        .map_err(|err| err.to_string())?;
+    let response = tokio::time::timeout(CALL_TIMEOUT, response)
+        .await
+        .map_err(|_| "watch response timed out".to_string())?
+        .map_err(|err| err.to_string())?;
+    let (parts, mut body) = response.into_parts();
+    if let Some(err) = grpc_error(&parts.headers) {
+        return Err(err);
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.map_err(|err| err.to_string())?;
+        let _ = body.flow_control().release_capacity(chunk.len());
+        buf.extend_from_slice(&chunk);
+        while let Some(message) = take_frame(&mut buf)? {
+            let response = decode_watch_response(&message)?;
+            if response.canceled {
+                // Compacted past `next_revision`: consumers resync, and the
+                // feed resumes at the oldest revision still available so
+                // nothing after their re-list is missed.
+                on_item(FeedItem::Gap);
+                *next_revision = response.compact_revision;
+                return Err(format!(
+                    "watch canceled ({}), compact_revision={}",
+                    response.cancel_reason, response.compact_revision
+                ));
+            }
+            if response.created && *next_revision == 0 {
+                *next_revision = response.revision + 1;
+            }
+            for event in response.events {
+                *next_revision = event.mod_revision + 1;
+                on_item(FeedItem::Event(event));
+            }
+        }
+    }
+    drop(outbound);
+    if let Ok(Some(trailers)) = body.trailers().await {
+        if let Some(err) = grpc_error(&trailers) {
+            return Err(err);
+        }
+    }
+    Ok(())
 }
 
 fn encode_put(key: &str, value: &[u8]) -> Vec<u8> {
@@ -1359,6 +1892,135 @@ mod tests {
         let mut anonymous = files.clone();
         anonymous.cert = dir.join("missing.crt");
         assert!(Target::parse(&format!("https://{addr}"), Some(&anonymous)).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watch_messages_round_trip() {
+        let create = WatchCreate {
+            key: "/registry/".into(),
+            range_end: prefix_end("/registry/"),
+            start_revision: 42,
+            prev_kv: true,
+        };
+        assert_eq!(decode_watch_create(&encode_watch_create(&create)).unwrap(), Some(create));
+        // WatchRequest.cancel_request (field 2) is not a create.
+        let mut cancel = Vec::new();
+        append_bytes(&mut cancel, 2, &[]);
+        assert_eq!(decode_watch_create(&cancel).unwrap(), None);
+
+        let response = WatchResponse {
+            revision: 9,
+            events: vec![
+                WatchEvent {
+                    deleted: false,
+                    key: "/a".into(),
+                    value: b"1".to_vec(),
+                    create_revision: 8,
+                    mod_revision: 8,
+                    prev: None,
+                },
+                WatchEvent {
+                    deleted: true,
+                    key: "/a".into(),
+                    value: Vec::new(),
+                    create_revision: 0,
+                    mod_revision: 9,
+                    prev: Some((b"1".to_vec(), 8)),
+                },
+            ],
+            ..Default::default()
+        };
+        let decoded = decode_watch_response(&encode_watch_response(&response, true)).unwrap();
+        assert_eq!(decoded.revision, 9);
+        assert_eq!(decoded.events, response.events);
+        let without_prev = decode_watch_response(&encode_watch_response(&response, false)).unwrap();
+        assert_eq!(without_prev.events[1].prev, None);
+    }
+
+    #[test]
+    fn take_frame_waits_for_whole_messages() {
+        let mut buf = grpc_frame(b"one");
+        buf.extend(grpc_frame(b"two"));
+        let tail = buf.split_off(buf.len() - 2);
+        assert_eq!(take_frame(&mut buf).unwrap(), Some(b"one".to_vec()));
+        assert_eq!(take_frame(&mut buf).unwrap(), None);
+        buf.extend(tail);
+        assert_eq!(take_frame(&mut buf).unwrap(), Some(b"two".to_vec()));
+        assert!(buf.is_empty());
+    }
+
+    fn collect_feed(
+        target: Target,
+        prefix: &str,
+        start: u64,
+    ) -> (WatchFeed, std::sync::Arc<std::sync::Mutex<Vec<Option<WatchEvent>>>>) {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let feed = WatchFeed::start(target, prefix, start, move |item| {
+            sink.lock().unwrap().push(match item {
+                FeedItem::Event(event) => Some(event),
+                FeedItem::Gap => None,
+            });
+        })
+        .unwrap();
+        (feed, seen)
+    }
+
+    fn wait_for<T>(seen: &std::sync::Mutex<Vec<T>>, count: usize) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while seen.lock().unwrap().len() < count {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for {count} feed items");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn feed_replays_from_start_revision_then_follows_live_changes() {
+        let (server, client) = ephemeral().unwrap();
+        let first = client.put("/w/a", b"1").unwrap();
+        client.put("/other", b"x").unwrap();
+        let (_feed, seen) = collect_feed(Target::plain(server.addr()), "/w/", first);
+        client.put("/w/a", b"2").unwrap();
+        client.delete("/w/a").unwrap();
+        wait_for(&seen, 3);
+        let seen = seen.lock().unwrap();
+        let events: Vec<&WatchEvent> = seen.iter().map(|e| e.as_ref().expect("no gap")).collect();
+        assert_eq!(events.len(), 3, "/other is outside the prefix");
+        assert!(!events[0].deleted && events[0].create_revision == events[0].mod_revision);
+        assert_eq!(events[1].value, b"2");
+        assert_ne!(events[1].create_revision, events[1].mod_revision);
+        assert!(events[2].deleted);
+        assert_eq!(events[2].prev, Some((b"2".to_vec(), events[1].mod_revision)));
+    }
+
+    #[test]
+    fn feed_reports_a_gap_when_history_is_gone_and_keeps_following() {
+        let dir = std::env::temp_dir().join(format!("etcd-gap-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = fs::remove_dir_all(&dir);
+        {
+            let server = Server::start(&dir).unwrap();
+            let client = server.local_client();
+            client.put("/w/a", b"1").unwrap();
+            client.put("/w/a", b"2").unwrap();
+        }
+        // A restarted server has no history for revisions 1..=2.
+        let server = Server::start(&dir).unwrap();
+        let (_feed, seen) = collect_feed(Target::plain(server.addr()), "/w/", 1);
+        wait_for(&seen, 1);
+        assert!(seen.lock().unwrap()[0].is_none(), "first item is the gap");
+        let client = server.local_client();
+        // The feed reconnects after FEED_RETRY; keep writing until it sees one.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            client.put("/w/b", b"3").unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            if seen.lock().unwrap().iter().flatten().any(|e| e.key == "/w/b") {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "feed did not resume");
+        }
+        drop(server);
         let _ = fs::remove_dir_all(&dir);
     }
 
