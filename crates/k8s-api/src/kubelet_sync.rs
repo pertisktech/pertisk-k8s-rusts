@@ -145,17 +145,8 @@ fn detect_capacity() -> Value {
                 .and_then(|val| val.parse::<u64>().ok())
         })
         .unwrap_or(4 * 1024 * 1024);
-    let fs_ki = std::process::Command::new("df")
-        .args(["-k", "/"])
-        .output()
-        .ok()
-        .and_then(|out| {
-            let text = String::from_utf8_lossy(&out.stdout);
-            text.lines()
-                .nth(1)
-                .and_then(|line| line.split_whitespace().nth(1))
-                .and_then(|val| val.parse::<u64>().ok())
-        })
+    let fs_ki = node_fs_bytes()
+        .map(|(cap, _, _)| cap / 1024)
         .unwrap_or(20 * 1024 * 1024);
     json!({
         "cpu": cpus,
@@ -485,23 +476,34 @@ fn detect_host_metrics() -> (u64, u64, u64, u64, u64, u64) {
         }
     }
     let used_ki = total_ki.saturating_sub(avail_ki);
-    let mut fs = (50 * 1024 * 1024 * 1024u64, 10 * 1024 * 1024 * 1024u64, 40 * 1024 * 1024 * 1024u64);
-    if let Ok(out) = std::process::Command::new("df").args(["-k", "/"]).output() {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            if let Some(line) = text.lines().nth(1) {
-                let cols: Vec<&str> = line.split_whitespace().collect();
-                if cols.len() >= 4 {
-                    if let (Ok(cap), Ok(used), Ok(avail)) = (
-                        cols[1].parse::<u64>(),
-                        cols[2].parse::<u64>(),
-                        cols[3].parse::<u64>(),
-                    ) {
-                        fs = (cap * 1024, used * 1024, avail * 1024);
-                    }
-                }
-            }
-        }
-    }
+    let fs = node_fs_bytes().unwrap_or((
+        50 * 1024 * 1024 * 1024u64,
+        10 * 1024 * 1024 * 1024u64,
+        40 * 1024 * 1024 * 1024u64,
+    ));
     (cpu_nano, used_ki, avail_ki, fs.0, fs.1, fs.2)
+}
+
+/// `(capacity, used, available)` bytes of the node filesystem: the one holding
+/// kubelet and container data, as upstream's nodefs. `/` is not it on hosts
+/// that run from RAM and mount the data disk over `/var` (Pertisk KOS).
+pub(crate) fn node_fs_bytes() -> Option<(u64, u64, u64)> {
+    ["/var/lib/kubelet", "/var/lib/containerd", "/var", "/"]
+        .iter()
+        .find_map(|path| fs_bytes(path))
+}
+
+fn fs_bytes(path: &str) -> Option<(u64, u64, u64)> {
+    let c_path = std::ffi::CString::new(path).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    let frsize = st.f_frsize as u64;
+    let cap = st.f_blocks as u64 * frsize;
+    if cap == 0 {
+        return None;
+    }
+    let used = (st.f_blocks as u64).saturating_sub(st.f_bfree as u64) * frsize;
+    Some((cap, used, st.f_bavail as u64 * frsize))
 }

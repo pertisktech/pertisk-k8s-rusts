@@ -2756,27 +2756,11 @@ fn lookup_process_usage(container_name: &str, pod_name: &str) -> Option<(u64, u6
 }
 
 fn host_disk_bytes() -> (u64, u64, u64) {
-    if let Ok(out) = std::process::Command::new("df")
-        .args(["-k", "/"])
-        .output()
-    {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            if let Some(line) = text.lines().nth(1) {
-                let cols: Vec<&str> = line.split_whitespace().collect();
-                if cols.len() >= 4 {
-                    if let (Ok(cap), Ok(used), Ok(avail)) = (
-                        cols[1].parse::<u64>(),
-                        cols[2].parse::<u64>(),
-                        cols[3].parse::<u64>(),
-                    ) {
-                        return (cap * 1024, used * 1024, avail * 1024);
-                    }
-                }
-            }
-        }
-    }
-    (20 * 1024 * 1024 * 1024, 4 * 1024 * 1024 * 1024, 16 * 1024 * 1024 * 1024)
+    crate::kubelet_sync::node_fs_bytes().unwrap_or((
+        20 * 1024 * 1024 * 1024,
+        4 * 1024 * 1024 * 1024,
+        16 * 1024 * 1024 * 1024,
+    ))
 }
 
 fn deterministic_uid(key: &str) -> String {
