@@ -1,0 +1,14 @@
+{
+  "kind": "Lease",
+  "apiVersion": "coordination.k8s.io/v1",
+  "metadata": {
+    "name": "lock",
+    "namespace": "kube-system"
+  },
+  "spec": {
+    "holderIdentity": "node-1",
+    "leaseDurationSeconds": 15,
+    "renewTime": "2026-12-21T03:35:01.123456Z",
+    "leaseTransitions": 2
+  }
+}

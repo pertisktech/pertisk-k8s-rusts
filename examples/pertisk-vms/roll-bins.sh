@@ -63,6 +63,11 @@ for ip in "${ALL[@]}"; do
       systemctl is-active kube-apiserver || true
       curl -sk --max-time 5 https://127.0.0.1:6443/healthz || true
       echo
+      for unit in kube-controller-manager kube-scheduler; do
+        if systemctl is-enabled --quiet "$unit" 2>/dev/null; then
+          sudo systemctl restart "$unit" || true
+        fi
+      done
     fi
     sudo systemctl restart kubelet || true
     sleep 2

@@ -353,10 +353,13 @@ fn pod_references(pod: &Value, resource: &str, name: &str) -> bool {
     let secret = resource == "secrets";
     let volume_hit = spec["volumes"].as_array().is_some_and(|volumes| {
         volumes.iter().any(|volume| {
+            let projected = volume["projected"]["sources"].as_array().into_iter().flatten();
             if secret {
                 volume["secret"]["secretName"].as_str() == Some(name)
+                    || projected.into_iter().any(|source| source["secret"]["name"].as_str() == Some(name))
             } else {
                 volume["configMap"]["name"].as_str() == Some(name)
+                    || projected.into_iter().any(|source| source["configMap"]["name"].as_str() == Some(name))
             }
         })
     });
@@ -1169,6 +1172,22 @@ mod tests {
         assert!(names_cover(None, ""));
         assert!(names_cover(Some(&vec![]), ""));
         assert!(!names_cover(Some(&vec![json!("*")]), "x"));
+    }
+
+    #[test]
+    fn a_kubelet_reads_projected_volume_sources_of_its_pods() {
+        let store = Store::default();
+        let groups = vec!["system:nodes".into(), "system:authenticated".into()];
+        store.handle(
+            "PUT",
+            "/api/v1/namespaces/proj/pods/scan",
+            br#"{"metadata":{"name":"scan","namespace":"proj"},"spec":{"nodeName":"worker","volumes":[{"name":"config","projected":{"sources":[{"configMap":{"name":"inventory"}},{"secret":{"name":"client"}}]}}]}}"#,
+        );
+        let get = |path: &str| allowed(&store, "system:node:worker", &groups, "GET", path, "", b"");
+        assert!(get("/api/v1/namespaces/proj/configmaps/inventory"));
+        assert!(get("/api/v1/namespaces/proj/secrets/client"));
+        assert!(!get("/api/v1/namespaces/proj/secrets/inventory"));
+        assert!(!get("/api/v1/namespaces/proj/secrets/other"));
     }
 
     #[test]

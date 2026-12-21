@@ -1,0 +1,91 @@
+{
+  "kind": "CronJob",
+  "apiVersion": "batch/v1",
+  "metadata": {
+    "name": "mondoo-k8s-scan",
+    "namespace": "mondoo-operator",
+    "labels": {
+      "app": "mondoo-k8s-scan"
+    },
+    "ownerReferences": [
+      {
+        "apiVersion": "k8s.mondoo.com/v1alpha2",
+        "kind": "MondooAuditConfig",
+        "name": "mondoo-client",
+        "uid": "0b6c-uid",
+        "controller": true,
+        "blockOwnerDeletion": true
+      }
+    ]
+  },
+  "spec": {
+    "schedule": "41 * * * *",
+    "concurrencyPolicy": "Forbid",
+    "jobTemplate": {
+      "metadata": {},
+      "spec": {
+        "backoffLimit": 0,
+        "template": {
+          "metadata": {
+            "labels": {
+              "app": "scan"
+            }
+          },
+          "spec": {
+            "containers": [
+              {
+                "name": "mondoo-k8s-scan",
+                "image": "ghcr.io/mondoohq/mondoo-operator:v14.0.1",
+                "command": [
+                  "/mondoo-operator",
+                  "k8s-scan"
+                ],
+                "args": [
+                  "--timeout",
+                  "25"
+                ],
+                "ports": [
+                  {
+                    "name": "http",
+                    "containerPort": 8080,
+                    "protocol": "TCP"
+                  }
+                ],
+                "env": [
+                  {
+                    "name": "DEBUG",
+                    "value": "false"
+                  }
+                ],
+                "resources": {
+                  "limits": {
+                    "memory": "200Mi"
+                  },
+                  "requests": {
+                    "cpu": "50m"
+                  }
+                },
+                "readinessProbe": {
+                  "httpGet": {
+                    "path": "/healthz",
+                    "port": "http"
+                  }
+                },
+                "securityContext": {
+                  "runAsNonRoot": true,
+                  "readOnlyRootFilesystem": true,
+                  "allowPrivilegeEscalation": false
+                }
+              }
+            ],
+            "restartPolicy": "OnFailure",
+            "serviceAccountName": "mondoo-operator-k8s-resources-scanning"
+          }
+        }
+      }
+    },
+    "successfulJobsHistoryLimit": 1,
+    "failedJobsHistoryLimit": 1
+  },
+  "status": {}
+}

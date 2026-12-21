@@ -1,0 +1,82 @@
+{
+  "kind": "Deployment",
+  "apiVersion": "apps/v1",
+  "metadata": {
+    "name": "web",
+    "namespace": "default",
+    "creationTimestamp": "2026-12-21T03:35:00Z"
+  },
+  "spec": {
+    "replicas": 0,
+    "selector": {
+      "matchLabels": {
+        "app": "scan"
+      }
+    },
+    "template": {
+      "metadata": {
+        "labels": {
+          "app": "scan"
+        }
+      },
+      "spec": {
+        "containers": [
+          {
+            "name": "mondoo-k8s-scan",
+            "image": "ghcr.io/mondoohq/mondoo-operator:v14.0.1",
+            "command": [
+              "/mondoo-operator",
+              "k8s-scan"
+            ],
+            "args": [
+              "--timeout",
+              "25"
+            ],
+            "ports": [
+              {
+                "name": "http",
+                "containerPort": 8080,
+                "protocol": "TCP"
+              }
+            ],
+            "env": [
+              {
+                "name": "DEBUG",
+                "value": "false"
+              }
+            ],
+            "resources": {
+              "limits": {
+                "memory": "200Mi"
+              },
+              "requests": {
+                "cpu": "50m"
+              }
+            },
+            "readinessProbe": {
+              "httpGet": {
+                "path": "/healthz",
+                "port": "http"
+              }
+            },
+            "securityContext": {
+              "runAsNonRoot": true,
+              "readOnlyRootFilesystem": true,
+              "allowPrivilegeEscalation": false
+            }
+          }
+        ],
+        "restartPolicy": "OnFailure",
+        "serviceAccountName": "mondoo-operator-k8s-resources-scanning"
+      }
+    },
+    "strategy": {
+      "type": "RollingUpdate",
+      "rollingUpdate": {
+        "maxUnavailable": 1,
+        "maxSurge": "25%"
+      }
+    }
+  },
+  "status": {}
+}

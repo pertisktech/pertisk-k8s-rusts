@@ -1299,7 +1299,7 @@ fn format_age(rfc3339: &str) -> String {
     }
 }
 
-fn parse_rfc3339_secs(s: &str) -> Option<u64> {
+pub(crate) fn parse_rfc3339_secs(s: &str) -> Option<u64> {
     if s.len() < 19 {
         return None;
     }

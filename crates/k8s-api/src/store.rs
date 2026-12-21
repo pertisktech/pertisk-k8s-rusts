@@ -180,14 +180,14 @@ impl Store {
             if object["kind"] != "CustomResourceDefinition" {
                 continue;
             }
-            let before = item.value.len();
-            redact_crd_schema(&mut object);
+            let before = object.clone();
+            compact_crd_schema(&mut object, true);
+            if object == before {
+                continue;
+            }
             let Ok(bytes) = serde_json::to_vec(&object) else {
                 continue;
             };
-            if bytes.len() + 64 >= before {
-                continue;
-            }
             let name = object["metadata"]["name"].as_str().unwrap_or("");
             if name.is_empty() {
                 continue;
@@ -975,11 +975,10 @@ impl Store {
         if resource.kind == "Secret" {
             normalize_secret_for_storage(&mut object);
         }
-        // Persist CRDs without OpenAPI schemas — list/watch never need them and
-        // they were ~3–4MB of every CRD collection read from etcd.
         if resource.kind == "CustomResourceDefinition" {
-            redact_crd_schema(&mut object);
+            compact_crd_schema(&mut object, true);
         }
+        apply_crd_defaults(&mut object);
         if resource.kind == "Namespace" {
             if !object.get("status").map(|s| s.is_object()).unwrap_or(false) {
                 object["status"] = json!({});
@@ -2002,6 +2001,22 @@ fn register_crd(crd: &Value) {
                 .collect()
         })
         .unwrap_or_default();
+    {
+        let mut defaults = crd_defaults().write().unwrap_or_else(|e| e.into_inner());
+        for ver in crd["spec"]["versions"].as_array().into_iter().flatten() {
+            let Some(name) = ver["name"].as_str() else { continue };
+            let kinds = defaults.entry(format!("{group}/{name}")).or_default();
+            match ver.pointer("/schema/openAPIV3Schema").and_then(defaults_skeleton) {
+                Some(skeleton) => {
+                    kinds.insert(kind.to_string(), std::sync::Arc::new(skeleton));
+                }
+                None => {
+                    kinds.remove(kind);
+                }
+            }
+        }
+        defaults.retain(|_, kinds| !kinds.is_empty());
+    }
     let mut reg = dynamic_crds().lock().unwrap_or_else(|e| e.into_inner());
     for ver in versions {
         let gv = format!("{group}/{ver}");
@@ -2656,6 +2671,8 @@ fn stamp(mut object: Value, revision: u64) -> Value {
     if object["kind"] == "CustomResourceDefinition" {
         ensure_crd_status(&mut object);
         register_crd(&object);
+    } else {
+        apply_crd_defaults(&mut object);
     }
     let meta = object
         .as_object_mut()
@@ -2896,10 +2913,27 @@ fn redact_heavy_secret(object: &mut Value) {
     }
 }
 
+/// Persist CRDs without full OpenAPI schemas — list/watch never need them and
+/// they were ~3–4MB of every CRD collection read from etcd. Only the branches
+/// that lead to a `default` survive, so custom resources still get defaulted.
+/// `recover` rebuilds missing schemas from the kubectl last-applied annotation
+/// (CRDs stored before defaults were kept); read paths skip that parse.
 fn redact_crd_schema(object: &mut Value) {
+    compact_crd_schema(object, false);
+}
+
+fn compact_crd_schema(object: &mut Value, recover: bool) {
     if object["kind"].as_str() != Some("CustomResourceDefinition") {
         return;
     }
+    let applied: Option<Value> = recover
+        .then(|| {
+            object
+                .pointer("/metadata/annotations/kubectl.kubernetes.io~1last-applied-configuration")
+                .and_then(Value::as_str)
+                .and_then(|text| serde_json::from_str(text).ok())
+        })
+        .flatten();
     let Some(versions) = object
         .pointer_mut("/spec/versions")
         .and_then(|v| v.as_array_mut())
@@ -2907,9 +2941,111 @@ fn redact_crd_schema(object: &mut Value) {
         return;
     };
     for ver in versions {
-        if let Some(ver) = ver.as_object_mut() {
-            ver.remove("schema");
+        let name = ver["name"].as_str().unwrap_or("").to_string();
+        let Some(ver) = ver.as_object_mut() else {
+            continue;
+        };
+        let schema = ver
+            .remove("schema")
+            .and_then(|schema| schema.get("openAPIV3Schema").cloned())
+            .or_else(|| {
+                applied
+                    .as_ref()?
+                    .pointer("/spec/versions")?
+                    .as_array()?
+                    .iter()
+                    .find(|v| v["name"].as_str() == Some(name.as_str()))?
+                    .pointer("/schema/openAPIV3Schema")
+                    .cloned()
+            });
+        if let Some(defaults) = schema.as_ref().and_then(defaults_skeleton) {
+            ver.insert("schema".into(), json!({"openAPIV3Schema": defaults}));
         }
+    }
+}
+
+/// The parts of an OpenAPI schema that carry a `default`.
+fn defaults_skeleton(schema: &Value) -> Option<Value> {
+    let mut out = serde_json::Map::new();
+    if let Some(default) = schema.get("default") {
+        out.insert("default".into(), default.clone());
+        if schema["nullable"].as_bool() == Some(true) {
+            out.insert("nullable".into(), json!(true));
+        }
+    }
+    if let Some(properties) = schema["properties"].as_object() {
+        let kept: serde_json::Map<String, Value> = properties
+            .iter()
+            .filter_map(|(key, prop)| defaults_skeleton(prop).map(|s| (key.clone(), s)))
+            .collect();
+        if !kept.is_empty() {
+            out.insert("properties".into(), Value::Object(kept));
+        }
+    }
+    for key in ["items", "additionalProperties"] {
+        if let Some(nested) = schema.get(key).filter(|v| v.is_object()).and_then(defaults_skeleton) {
+            out.insert(key.into(), nested);
+        }
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
+/// Structural-schema defaulting: absent (or non-nullable null) fields take
+/// their `default`, then defaulting recurses into the value.
+fn apply_schema_defaults(value: &mut Value, schema: &Value) {
+    if let (Some(object), Some(properties)) = (value.as_object_mut(), schema["properties"].as_object()) {
+        for (key, prop) in properties {
+            if let Some(default) = prop.get("default") {
+                let nullable = prop["nullable"].as_bool() == Some(true);
+                match object.get(key) {
+                    None => {
+                        object.insert(key.clone(), default.clone());
+                    }
+                    Some(Value::Null) if !nullable => {
+                        object.insert(key.clone(), default.clone());
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(child) = object.get_mut(key) {
+                apply_schema_defaults(child, prop);
+            }
+        }
+    }
+    if let (Some(items), Some(array)) = (schema.get("items"), value.as_array_mut()) {
+        for item in array {
+            apply_schema_defaults(item, items);
+        }
+    }
+    if let (Some(values), Some(object)) = (schema.get("additionalProperties"), value.as_object_mut()) {
+        for item in object.values_mut() {
+            apply_schema_defaults(item, values);
+        }
+    }
+}
+
+type CrdDefaults =
+    std::collections::HashMap<String, std::collections::HashMap<String, std::sync::Arc<Value>>>;
+
+/// apiVersion → kind → defaults skeleton of served CRD versions.
+fn crd_defaults() -> &'static RwLock<CrdDefaults> {
+    static DEFAULTS: std::sync::OnceLock<RwLock<CrdDefaults>> = std::sync::OnceLock::new();
+    DEFAULTS.get_or_init(Default::default)
+}
+
+fn apply_crd_defaults(object: &mut Value) {
+    let schema = {
+        let (Some(api_version), Some(kind)) = (object["apiVersion"].as_str(), object["kind"].as_str()) else {
+            return;
+        };
+        let defaults = crd_defaults().read().unwrap_or_else(|e| e.into_inner());
+        if defaults.is_empty() {
+            return;
+        }
+        defaults.get(api_version).and_then(|kinds| kinds.get(kind)).cloned()
+    };
+    if let Some(schema) = schema {
+        apply_schema_defaults(object, &schema);
     }
 }
 
@@ -3854,9 +3990,12 @@ fn decode_k8s_protobuf(body: &[u8]) -> Option<Value> {
             raw = bytes;
         }
     }
-    // ConfigMap/Secret and Lease are the protobuf kinds we decode. Other kinds
-    // (especially CustomResourceDefinition) must not be accepted — a partial
-    // decode used to store a fake `data` map and drop `spec`.
+    if let Some(object) = crate::k8s_proto::decode(&api_version, &kind, &raw) {
+        return Some(object);
+    }
+    // Kinds without an upstream schema (CustomResourceDefinition, custom
+    // resources) must not be accepted — a partial decode used to store a fake
+    // `data` map and drop `spec`.
     if kind != "ConfigMap" && kind != "Secret" && kind != "Lease" {
         return None;
     }
@@ -3915,6 +4054,76 @@ fn decode_k8s_protobuf(body: &[u8]) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Drop the zero values the two upstream encoders disagree on (gogo
+    /// protobuf writes every non-pointer field, JSON honours omitempty).
+    fn without_zero_values(value: Value) -> Value {
+        match value {
+            Value::Object(map) => Value::Object(
+                map.into_iter()
+                    .map(|(k, v)| (k, without_zero_values(v)))
+                    .filter(|(_, v)| match v {
+                        Value::Null | Value::Bool(false) => false,
+                        Value::String(s) => !s.is_empty(),
+                        Value::Number(n) => n.as_f64() != Some(0.0),
+                        Value::Object(m) => !m.is_empty(),
+                        Value::Array(a) => !a.is_empty(),
+                        _ => true,
+                    })
+                    .collect(),
+            ),
+            Value::Array(items) => Value::Array(items.into_iter().map(without_zero_values).collect()),
+            other => other,
+        }
+    }
+
+    #[test]
+    fn upstream_protobuf_bodies_decode_like_upstream_json() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/k8s-protobuf");
+        let mut decoded = std::collections::HashMap::new();
+        for name in ["cronjob", "deployment", "service", "secret", "configmap", "lease"] {
+            let pb = std::fs::read(dir.join(format!("{name}.pb"))).unwrap();
+            let want: Value =
+                serde_json::from_slice(&std::fs::read(dir.join(format!("{name}.json"))).unwrap()).unwrap();
+            let got = decode_k8s_protobuf(&pb).unwrap_or_else(|| panic!("{name} did not decode"));
+            assert_eq!(
+                without_zero_values(got.clone()),
+                without_zero_values(want),
+                "{name} differs from upstream JSON"
+            );
+            decoded.insert(name, got);
+        }
+        let deployment = &decoded["deployment"];
+        assert_eq!(deployment["spec"]["replicas"], 0);
+        assert_eq!(deployment["spec"]["strategy"]["rollingUpdate"]["maxSurge"], "25%");
+        assert_eq!(deployment["spec"]["strategy"]["rollingUpdate"]["maxUnavailable"], 1);
+        assert_eq!(deployment["metadata"]["creationTimestamp"], "2026-12-21T03:35:00Z");
+        let cronjob = &decoded["cronjob"];
+        assert_eq!(cronjob["spec"]["schedule"], "41 * * * *");
+        assert!(cronjob["metadata"].get("creationTimestamp").is_none());
+        assert_eq!(cronjob["spec"]["jobTemplate"]["spec"]["backoffLimit"], 0);
+        let container = &cronjob["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0];
+        assert_eq!(container["resources"]["limits"]["memory"], "200Mi");
+        assert_eq!(container["readinessProbe"]["httpGet"]["port"], "http");
+        assert_eq!(container["securityContext"]["allowPrivilegeEscalation"], false);
+        assert_eq!(decoded["service"]["spec"]["ports"][0]["targetPort"], 8080);
+        assert_eq!(decoded["secret"]["data"]["token"], "czNjcgB0");
+        assert_eq!(decoded["secret"]["data"]["empty"], "");
+        assert_eq!(decoded["configmap"]["data"]["blank"], "");
+        assert_eq!(decoded["configmap"]["metadata"]["annotations"]["a"], "");
+        assert_eq!(decoded["lease"]["spec"]["renewTime"], "2026-12-21T03:35:01.123456Z");
+
+        let store = Store::default();
+        let pb = std::fs::read(dir.join("cronjob.pb")).unwrap();
+        let (status, body) = store.handle("POST", "/apis/batch/v1/namespaces/mondoo-operator/cronjobs", &pb);
+        assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+        let (status, body) =
+            store.handle("GET", "/apis/batch/v1/namespaces/mondoo-operator/cronjobs/mondoo-k8s-scan", b"");
+        assert_eq!(status, 200);
+        let stored: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(stored["spec"]["schedule"], "41 * * * *");
+        assert_eq!(stored["kind"], "CronJob");
+    }
 
     #[test]
     fn lease_updates_are_checked_against_resource_version_and_never_coalesced() {
@@ -4407,6 +4616,66 @@ mod tests {
         assert_eq!(code, 200);
         let listed: Value = serde_json::from_slice(&listed).unwrap();
         assert_eq!(listed["items"][0]["metadata"]["name"], "cov-w1");
+    }
+
+    #[test]
+    fn custom_resources_take_their_crd_schema_defaults() {
+        let store = Store::default();
+        let schema = json!({"openAPIV3Schema": {"type": "object", "properties": {"spec": {
+            "type": "object",
+            "description": "dropped from storage",
+            "properties": {
+                "replicas": {"type": "integer", "default": 1},
+                "scanner": {"type": "object", "properties": {
+                    "serviceAccountName": {"type": "string", "default": "scanner-sa"},
+                    "image": {"type": "string"}
+                }},
+                "ports": {"type": "array", "items": {"type": "object", "properties": {
+                    "protocol": {"type": "string", "default": "TCP"}
+                }}},
+                "mode": {"type": "string", "default": "fast"}
+            }
+        }}}});
+        let applied = json!({"spec": {"versions": [{"name": "v1", "schema": schema}]}});
+        let crd = json!({
+            "apiVersion": "apiextensions.k8s.io/v1",
+            "kind": "CustomResourceDefinition",
+            "metadata": {
+                "name": "defwidgets.example.com",
+                "annotations": {"kubectl.kubernetes.io/last-applied-configuration": applied.to_string()}
+            },
+            "spec": {
+                "group": "example.com",
+                "scope": "Namespaced",
+                "names": {"plural": "defwidgets", "singular": "defwidget", "kind": "DefWidget"},
+                "versions": [{"name": "v1", "served": true, "storage": true}]
+            }
+        });
+        let (code, created) = store.handle(
+            "PUT",
+            "/apis/apiextensions.k8s.io/v1/customresourcedefinitions/defwidgets.example.com",
+            crd.to_string().as_bytes(),
+        );
+        assert_eq!(code, 201, "{}", String::from_utf8_lossy(&created));
+        let created: Value = serde_json::from_slice(&created).unwrap();
+        let stored = &created["spec"]["versions"][0]["schema"]["openAPIV3Schema"];
+        assert_eq!(stored["properties"]["spec"]["properties"]["scanner"]["properties"]["serviceAccountName"]["default"], "scanner-sa");
+        assert!(stored["properties"]["spec"]["description"].is_null());
+        assert!(stored["properties"]["spec"]["properties"]["scanner"]["properties"]["image"].is_null());
+
+        let (code, obj) = store.handle(
+            "PUT",
+            "/apis/example.com/v1/namespaces/default/defwidgets/w1",
+            br#"{"apiVersion":"example.com/v1","kind":"DefWidget","metadata":{"name":"w1"},"spec":{"scanner":{},"ports":[{},{"protocol":"UDP"}],"mode":null,"replicas":3}}"#,
+        );
+        assert_eq!(code, 201, "{}", String::from_utf8_lossy(&obj));
+        let (_, got) = store.handle("GET", "/apis/example.com/v1/namespaces/default/defwidgets/w1", b"");
+        let got: Value = serde_json::from_slice(&got).unwrap();
+        assert_eq!(got["spec"]["scanner"]["serviceAccountName"], "scanner-sa");
+        assert_eq!(got["spec"]["ports"][0]["protocol"], "TCP");
+        assert_eq!(got["spec"]["ports"][1]["protocol"], "UDP");
+        assert_eq!(got["spec"]["mode"], "fast");
+        assert_eq!(got["spec"]["replicas"], 3);
     }
 
     #[test]

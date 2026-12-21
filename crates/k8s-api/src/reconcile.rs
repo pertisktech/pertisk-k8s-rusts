@@ -82,7 +82,7 @@ pub fn sync_controllers(client: &Client) -> Result<String, ApiError> {
     let bound_pvcs = ensure_pvc_bindings(client).unwrap_or(0);
     let gc_pods = ensure_garbage_collection(client, &deployments, &daemonsets, &statefulsets, &jobs).unwrap_or(0);
     let hpas = ensure_hpas(client).unwrap_or(0);
-    let cronjobs = ensure_cronjobs(client).unwrap_or(0);
+    let cronjobs = ensure_cronjobs(client, &jobs).unwrap_or(0);
     Ok(format!(
         "controllers: {deployment_pods} deployment pods, {daemonset_pods} daemonset pods, {statefulset_pods} statefulset pods, {job_pods} job pods, {endpoints} endpoints, {bound_pvcs} pvcs bound, {gc_pods} gc pods, {hpas} hpas, {cronjobs} cronjobs"
     ))
@@ -400,6 +400,12 @@ pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiE
             .unwrap_or(0);
         let restart_policy = pod["spec"]["restartPolicy"].as_str().unwrap_or("Always");
         let exited = runtime_state.as_ref().is_some_and(|s| !s.running);
+        let exit_code = runtime_state.as_ref().and_then(|s| s.exit_code);
+        // Succeeded/Failed are final unless the pod restarts Always; never
+        // start their containers again (e.g. once the runtime removed them).
+        if restart_policy != "Always" && matches!(pod["status"]["phase"].as_str(), Some("Succeeded" | "Failed")) {
+            continue;
+        }
 
         // Static/mirror control-plane pods (etcd, kube-apiserver, …) are owned by
         // systemd/native supervise — CRI deliberately returns NoRuntime for them.
@@ -412,7 +418,7 @@ pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiE
                 // Tear down so recreate picks up fixed env/args (e.g. $(CILIUM_DEBUG)).
                 crate::cri::stop_pod(&ns, &name);
             }
-            if exited && restart_policy == "OnFailure" {
+            if exited && restart_policy == "OnFailure" && exit_code != Some(0) {
                 // Job pods use OnFailure: tear down and recreate like Always.
                 restart_count = restart_count.saturating_add(1);
                 crate::cri::stop_pod(&ns, &name);
@@ -453,12 +459,9 @@ pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiE
                     )),
                 }
             } else if exited && restart_policy != "Always" {
-                let code = runtime_state
-                    .as_ref()
-                    .and_then(|s| s.exit_code)
-                    .unwrap_or(-1);
+                let code = exit_code.unwrap_or(-1);
                 Some((
-                    "Error",
+                    if code == 0 { "Completed" } else { "Error" },
                     format!("container exited with code {code} (restartPolicy={restart_policy})"),
                 ))
             } else {
@@ -523,10 +526,10 @@ pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiE
                 let cname = c["name"].as_str().unwrap_or("app");
                 let image = c["image"].as_str().unwrap_or("");
                 if let Some((reason, ref msg)) = start_error {
-                    let state = if reason == "Error" {
+                    let state = if matches!(reason, "Error" | "Completed") {
                         json!({
                             "terminated": {
-                                "exitCode": runtime_state.as_ref().and_then(|s| s.exit_code).unwrap_or(1),
+                                "exitCode": exit_code.unwrap_or(1),
                                 "reason": reason,
                                 "message": msg,
                                 "finishedAt": started_at
@@ -568,6 +571,8 @@ pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiE
             .collect();
         let phase = if start_error.as_ref().is_some_and(|(r, _)| *r == "Error") {
             "Failed"
+        } else if start_error.as_ref().is_some_and(|(r, _)| *r == "Completed") {
+            "Succeeded"
         } else if start_error.is_some() {
             "Pending"
         } else {
@@ -1336,46 +1341,180 @@ fn ensure_hpas(client: &Client) -> Result<usize, ApiError> {
     Ok(updated)
 }
 
-fn ensure_cronjobs(client: &Client) -> Result<usize, ApiError> {
+/// `Some(true)` for a succeeded Job, `Some(false)` for a failed one.
+fn job_finished(job: &Value) -> Option<bool> {
+    let condition = |kind: &str| {
+        job["status"]["conditions"].as_array().is_some_and(|conditions| {
+            conditions
+                .iter()
+                .any(|c| c["type"].as_str() == Some(kind) && c["status"].as_str() == Some("True"))
+        })
+    };
+    if condition("Complete") {
+        return Some(true);
+    }
+    let failed = job["status"]["failed"].as_u64().unwrap_or(0);
+    let active = job["status"]["active"].as_u64().unwrap_or(0);
+    (condition("Failed") || (failed > 0 && active == 0)).then_some(false)
+}
+
+fn delete_job(client: &Client, job: &Value) {
+    let ns = namespace_of(job);
+    let name = job["metadata"]["name"].as_str().unwrap_or("");
+    let timeout = std::time::Duration::from_secs(5);
+    for index in 0..job["spec"]["completions"].as_u64().unwrap_or(1) {
+        let pod = format!("/api/v1/namespaces/{ns}/pods/{name}-{index}");
+        let _ = client.request("DELETE", &pod, &[], timeout);
+    }
+    let _ = client.request("DELETE", &format!("/apis/batch/v1/namespaces/{ns}/jobs/{name}"), &[], timeout);
+}
+
+fn job_ref(job: &Value) -> Value {
+    json!({
+        "apiVersion": "batch/v1",
+        "kind": "Job",
+        "name": job["metadata"]["name"],
+        "namespace": job["metadata"]["namespace"],
+        "uid": job["metadata"]["uid"],
+    })
+}
+
+/// CronJob controller: start a Job for the latest scheduled time not yet run,
+/// honour `concurrencyPolicy`, `startingDeadlineSeconds` and the job history
+/// limits, and keep `status.active` / `lastScheduleTime` current.
+fn ensure_cronjobs(client: &Client, jobs: &[Value]) -> Result<usize, ApiError> {
     let cronjobs = list_items(client, "/apis/batch/v1/cronjobs")?;
-    let minute = std::time::SystemTime::now()
+    let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() / 60)
+        .map(|d| d.as_secs())
         .unwrap_or(0);
+    let rfc3339 = |secs: u64| crate::store::unix_secs_rfc3339(secs as i64);
     let mut spawned = 0usize;
     for cj in cronjobs {
-        if cj["spec"]["suspend"].as_bool().unwrap_or(false) {
-            continue;
-        }
-        let ns = cj["metadata"]["namespace"].as_str().unwrap_or("default");
+        let ns = namespace_of(&cj);
         let name = cj["metadata"]["name"].as_str().unwrap_or("cronjob");
-        let job_name = format!("{name}-{minute}");
-        let job_path = format!("/apis/batch/v1/namespaces/{ns}/jobs/{job_name}");
-        if client.get_json(&job_path).is_ok() {
-            continue;
-        }
-        let owner = owner_ref(&cj, "batch/v1", "CronJob");
-        let job = json!({
-            "apiVersion": "batch/v1",
-            "kind": "Job",
-            "metadata": {
-                "name": job_name,
-                "namespace": ns,
-                "ownerReferences": [owner]
-            },
-            "spec": cj["spec"]["jobTemplate"]["spec"].clone()
+        let uid = cj["metadata"]["uid"].as_str().unwrap_or("");
+        let mut owned: Vec<&Value> = jobs
+            .iter()
+            .filter(|job| namespace_of(job) == ns)
+            .filter(|job| {
+                job["metadata"]["ownerReferences"].as_array().is_some_and(|refs| {
+                    refs.iter().any(|r| {
+                        r["kind"].as_str() == Some("CronJob")
+                            && r["name"].as_str() == Some(name)
+                            && (uid.is_empty() || r["uid"].as_str().map_or(true, |u| u == uid))
+                    })
+                })
+            })
+            .collect();
+        owned.sort_by_key(|job| {
+            (
+                job["metadata"]["creationTimestamp"].as_str().unwrap_or("").to_string(),
+                job["metadata"]["name"].as_str().unwrap_or("").to_string(),
+            )
         });
-        let _ = client.put_json(&job_path, &job);
-        emit_event(
-            client,
-            ns,
-            "CronJob",
-            name,
-            "SuccessfulCreate",
-            &format!("Created job {job_name}"),
-            "cronjob-controller",
-        );
-        spawned += 1;
+
+        let limit = |key: &str, default: u64| cj["spec"][key].as_u64().unwrap_or(default) as usize;
+        let mut kept = Vec::new();
+        for (success, keep) in [
+            (true, limit("successfulJobsHistoryLimit", 3)),
+            (false, limit("failedJobsHistoryLimit", 1)),
+        ] {
+            let finished: Vec<&Value> =
+                owned.iter().copied().filter(|job| job_finished(job) == Some(success)).collect();
+            let excess = finished.len().saturating_sub(keep);
+            for job in &finished[..excess] {
+                delete_job(client, job);
+            }
+            kept.extend_from_slice(&finished[excess..]);
+        }
+        let mut active: Vec<&Value> = owned.iter().copied().filter(|job| job_finished(job).is_none()).collect();
+
+        let mut status = if cj["status"].is_object() { cj["status"].clone() } else { json!({}) };
+        let last_success = kept
+            .iter()
+            .filter(|job| job_finished(job) == Some(true))
+            .filter_map(|job| job["status"]["completionTime"].as_str())
+            .max();
+        if let Some(time) = last_success {
+            status["lastSuccessfulTime"] = json!(time);
+        }
+
+        let mut created: Option<Value> = None;
+        let schedule = cj["spec"]["schedule"].as_str().unwrap_or("");
+        let due = (!cj["spec"]["suspend"].as_bool().unwrap_or(false))
+            .then(|| crate::cron::Schedule::parse(schedule))
+            .flatten()
+            .and_then(|schedule| {
+                let since = status["lastScheduleTime"]
+                    .as_str()
+                    .or_else(|| cj["metadata"]["creationTimestamp"].as_str())
+                    .and_then(crate::kubectl::parse_rfc3339_secs)
+                    .unwrap_or(now.saturating_sub(60));
+                let since = match cj["spec"]["startingDeadlineSeconds"].as_u64() {
+                    Some(deadline) => since.max(now.saturating_sub(deadline + 1)),
+                    None => since,
+                };
+                schedule.latest(now, since)
+            });
+        if let Some(scheduled) = due {
+            let job_name = format!("{name}-{}", scheduled / 60);
+            let job_path = format!("/apis/batch/v1/namespaces/{ns}/jobs/{job_name}");
+            let policy = cj["spec"]["concurrencyPolicy"].as_str().unwrap_or("Allow");
+            let exists = owned.iter().any(|job| job["metadata"]["name"].as_str() == Some(&job_name))
+                || client.get_json(&job_path).is_ok();
+            if exists {
+                status["lastScheduleTime"] = json!(rfc3339(scheduled));
+            } else if policy == "Forbid" && !active.is_empty() {
+                // Upstream leaves lastScheduleTime alone and starts the run once
+                // the active job finishes, if it is still within the deadline.
+            } else {
+                if policy == "Replace" {
+                    for job in active.drain(..) {
+                        delete_job(client, job);
+                    }
+                }
+                let template = &cj["spec"]["jobTemplate"];
+                let mut annotations = template["metadata"]["annotations"].as_object().cloned().unwrap_or_default();
+                annotations.insert(
+                    "batch.kubernetes.io/cronjob-scheduled-timestamp".into(),
+                    json!(rfc3339(scheduled)),
+                );
+                let job = json!({
+                    "apiVersion": "batch/v1",
+                    "kind": "Job",
+                    "metadata": {
+                        "name": job_name,
+                        "namespace": ns,
+                        "labels": template["metadata"]["labels"].as_object().cloned().unwrap_or_default(),
+                        "annotations": annotations,
+                        "ownerReferences": [owner_ref(&cj, "batch/v1", "CronJob")]
+                    },
+                    "spec": template["spec"].clone()
+                });
+                if client.put_json(&job_path, &job).is_ok() {
+                    status["lastScheduleTime"] = json!(rfc3339(scheduled));
+                    created = client.get_json(&job_path).ok();
+                    emit_event(
+                        client,
+                        &ns,
+                        "CronJob",
+                        name,
+                        "SuccessfulCreate",
+                        &format!("Created job {job_name}"),
+                        "cronjob-controller",
+                    );
+                    spawned += 1;
+                }
+            }
+        }
+        let refs: Vec<Value> = active.iter().copied().chain(created.as_ref()).map(job_ref).collect();
+        status["active"] = json!(refs);
+        if status != cj["status"] {
+            let mut updated = cj.clone();
+            updated["status"] = status;
+            let _ = client.put_json(&format!("/apis/batch/v1/namespaces/{ns}/cronjobs/{name}"), &updated);
+        }
     }
     Ok(spawned)
 }

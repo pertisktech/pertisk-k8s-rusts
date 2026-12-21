@@ -779,7 +779,12 @@ fn prepare_volume_roots(dir: &Path, namespace: &str, pod: &Value) -> HashMap<Str
             let path = PathBuf::from(hp);
             let _ = fs::create_dir_all(&path);
             roots.insert(vname.to_string(), path);
-        } else if vol["emptyDir"].is_object() || vol["projected"].is_object() || vol["configMap"].is_object() || vol["secret"].is_object() {
+        } else if vol["emptyDir"].is_object()
+            || vol["projected"].is_object()
+            || vol["configMap"].is_object()
+            || vol["secret"].is_object()
+            || vol["downwardAPI"].is_object()
+        {
             let ed = dir.join("volumes").join(vname);
             if fs::create_dir_all(&ed).is_ok() {
                 let _ = run_ok("chmod", &["-R", "a+rwX", &ed.to_string_lossy()]);
@@ -798,12 +803,7 @@ fn prepare_volume_roots(dir: &Path, namespace: &str, pod: &Value) -> HashMap<Str
                         &ed.to_string_lossy(),
                     ],
                 );
-                if let Some(cm) = vol["configMap"]["name"].as_str() {
-                    materialize_configmap(namespace, cm, &ed);
-                }
-                if let Some(secret) = vol["secret"]["secretName"].as_str() {
-                    materialize_secret(namespace, secret, &ed);
-                }
+                materialize_projection(&ed, namespace, pod, &vol);
                 roots.insert(vname.to_string(), ed);
             }
         } else if let Some(nfs) = vol["nfs"].as_object() {
@@ -1156,48 +1156,179 @@ fn expand_env_refs(raw: &str, envs: &[Value]) -> String {
     out
 }
 
-fn materialize_configmap(namespace: &str, name: &str, target: &Path) {
-    let Some(client) = kube_local_client() else {
+/// Keys of a ConfigMap (`data` and base64 `binaryData`).
+fn configmap_files(namespace: &str, name: &str) -> Option<Vec<(String, Vec<u8>)>> {
+    use base64::Engine as _;
+    let cm = kube_local_client()?
+        .get_json(&format!("/api/v1/namespaces/{namespace}/configmaps/{name}"))
+        .ok()?;
+    let mut files = Vec::new();
+    for (key, value) in cm["data"].as_object().into_iter().flatten() {
+        if let Some(text) = value.as_str() {
+            files.push((key.clone(), text.as_bytes().to_vec()));
+        }
+    }
+    for (key, value) in cm["binaryData"].as_object().into_iter().flatten() {
+        if let Some(bytes) = value
+            .as_str()
+            .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok())
+        {
+            files.push((key.clone(), bytes));
+        }
+    }
+    Some(files)
+}
+
+/// Keys of a Secret. Prefer `.data` (base64); `.stringData` covers objects
+/// stored before the apiserver normalized it on write.
+fn secret_files(namespace: &str, name: &str) -> Option<Vec<(String, Vec<u8>)>> {
+    use base64::Engine as _;
+    let secret = kube_local_client()?
+        .get_json(&format!("/api/v1/namespaces/{namespace}/secrets/{name}"))
+        .ok()?;
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    for (key, value) in secret["data"].as_object().into_iter().flatten() {
+        if let Some(bytes) = value
+            .as_str()
+            .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok())
+        {
+            files.push((key.clone(), bytes));
+        }
+    }
+    for (key, value) in secret["stringData"].as_object().into_iter().flatten() {
+        if files.iter().any(|(k, _)| k == key) {
+            continue;
+        }
+        if let Some(text) = value.as_str() {
+            files.push((key.clone(), text.as_bytes().to_vec()));
+        }
+    }
+    Some(files)
+}
+
+/// A projection path must stay inside the volume.
+fn volume_relative(path: &str) -> Option<&Path> {
+    let path = Path::new(path);
+    let safe = !path.as_os_str().is_empty()
+        && path
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)));
+    safe.then_some(path)
+}
+
+fn write_volume_file(target: &Path, path: &str, bytes: &[u8]) {
+    let Some(relative) = volume_relative(path) else {
         return;
     };
-    let Ok(cm) = client.get_json(&format!("/api/v1/namespaces/{namespace}/configmaps/{name}")) else {
-        return;
-    };
-    if let Some(data) = cm["data"].as_object() {
-        for (key, value) in data {
-            if let Some(text) = value.as_str() {
-                let _ = fs::write(target.join(key), text);
+    let file = target.join(relative);
+    if let Some(parent) = file.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(file, bytes);
+}
+
+/// Write ConfigMap/Secret keys as upstream does: every key, or with `items`
+/// only the listed keys at their `path`.
+fn project_keys(target: &Path, files: &[(String, Vec<u8>)], items: Option<&Vec<Value>>) {
+    match items.filter(|items| !items.is_empty()) {
+        None => {
+            for (key, bytes) in files {
+                write_volume_file(target, key, bytes);
+            }
+        }
+        Some(items) => {
+            for item in items {
+                let (Some(key), Some(path)) = (item["key"].as_str(), item["path"].as_str()) else {
+                    continue;
+                };
+                if let Some((_, bytes)) = files.iter().find(|(k, _)| k == key) {
+                    write_volume_file(target, path, bytes);
+                }
             }
         }
     }
 }
 
-fn materialize_secret(namespace: &str, name: &str, target: &Path) {
-    use base64::Engine as _;
-    let Some(client) = kube_local_client() else {
-        return;
+/// Downward API `fieldRef.fieldPath` values a file can project.
+fn downward_field(pod: &Value, field_path: &str) -> Option<String> {
+    let map_lines = |map: &Value| {
+        let mut lines: Vec<String> = map
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(k, v)| format!("{k}={}", serde_json::to_string(v.as_str().unwrap_or("")).unwrap_or_default()))
+            .collect();
+        lines.sort();
+        lines.join("\n")
     };
-    let Ok(secret) = client.get_json(&format!("/api/v1/namespaces/{namespace}/secrets/{name}")) else {
-        return;
-    };
-    // Prefer .data (base64). Fall back to .stringData for objects that were
-    // stored before the apiserver normalized stringData on write.
-    if let Some(data) = secret["data"].as_object() {
-        for (key, value) in data {
-            if let Some(b64) = value.as_str() {
-                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
-                    let _ = fs::write(target.join(key), bytes);
-                }
-            }
+    let text = |pointer: &str| pod.pointer(pointer).and_then(Value::as_str).map(str::to_string);
+    match field_path {
+        "metadata.name" => text("/metadata/name"),
+        "metadata.namespace" => text("/metadata/namespace"),
+        "metadata.uid" => text("/metadata/uid"),
+        "metadata.labels" => Some(map_lines(&pod["metadata"]["labels"])),
+        "metadata.annotations" => Some(map_lines(&pod["metadata"]["annotations"])),
+        "spec.nodeName" => text("/spec/nodeName"),
+        "spec.serviceAccountName" => Some(pod_service_account(pod).to_string()),
+        "status.podIP" => text("/status/podIP"),
+        "status.hostIP" => text("/status/hostIP"),
+        other => {
+            let key = other
+                .strip_prefix("metadata.labels['")
+                .map(|k| ("labels", k))
+                .or_else(|| other.strip_prefix("metadata.annotations['").map(|k| ("annotations", k)))?;
+            let name = key.1.strip_suffix("']")?;
+            pod["metadata"][key.0][name].as_str().map(str::to_string)
         }
     }
-    if let Some(data) = secret["stringData"].as_object() {
-        for (key, value) in data {
-            if target.join(key).exists() {
-                continue;
+}
+
+fn project_downward(target: &Path, pod: &Value, items: Option<&Vec<Value>>) {
+    for item in items.into_iter().flatten() {
+        let (Some(path), Some(field)) = (item["path"].as_str(), item["fieldRef"]["fieldPath"].as_str()) else {
+            continue;
+        };
+        if let Some(value) = downward_field(pod, field) {
+            write_volume_file(target, path, value.as_bytes());
+        }
+    }
+}
+
+/// Fill a configMap, secret, downwardAPI or projected volume directory.
+fn materialize_projection(target: &Path, namespace: &str, pod: &Value, volume: &Value) {
+    let source = |kind: &str, spec: &Value| match kind {
+        "configMap" => spec["name"]
+            .as_str()
+            .and_then(|name| configmap_files(namespace, name))
+            .map(|files| project_keys(target, &files, spec["items"].as_array())),
+        "secret" => spec["secretName"]
+            .as_str()
+            .or_else(|| spec["name"].as_str())
+            .and_then(|name| secret_files(namespace, name))
+            .map(|files| project_keys(target, &files, spec["items"].as_array())),
+        "downwardAPI" => {
+            project_downward(target, pod, spec["items"].as_array());
+            Some(())
+        }
+        "serviceAccountToken" => {
+            let path = spec["path"].as_str().unwrap_or("token");
+            match request_service_account_token(namespace, pod_service_account(pod)) {
+                Ok(token) => write_volume_file(target, path, token.as_bytes()),
+                Err(err) => eprintln!("projected serviceAccountToken for {namespace}: {err}"),
             }
-            if let Some(text) = value.as_str() {
-                let _ = fs::write(target.join(key), text);
+            Some(())
+        }
+        _ => Some(()),
+    };
+    for kind in ["configMap", "secret", "downwardAPI"] {
+        if volume[kind].is_object() {
+            source(kind, &volume[kind]);
+        }
+    }
+    for item in volume["projected"]["sources"].as_array().into_iter().flatten() {
+        for kind in ["configMap", "secret", "downwardAPI", "serviceAccountToken"] {
+            if item[kind].is_object() {
+                source(kind, &item[kind]);
             }
         }
     }
@@ -2464,6 +2595,47 @@ fn capture_err(bin: &str, args: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projected_keys_follow_items_and_stay_in_the_volume() {
+        let dir = std::env::temp_dir().join(format!("pertisk-projection-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let files = vec![
+            ("config".to_string(), b"cfg".to_vec()),
+            ("inventory".to_string(), b"inv".to_vec()),
+        ];
+        let items = serde_json::json!([
+            {"key": "config", "path": "mondoo.yml"},
+            {"key": "inventory", "path": "sub/inventory.yml"},
+            {"key": "config", "path": "../escape"},
+            {"key": "missing", "path": "missing"}
+        ]);
+        project_keys(&dir, &files, items.as_array());
+        assert_eq!(fs::read(dir.join("mondoo.yml")).unwrap(), b"cfg");
+        assert_eq!(fs::read(dir.join("sub/inventory.yml")).unwrap(), b"inv");
+        assert!(!dir.join("config").exists());
+        assert!(!dir.join("missing").exists());
+        assert!(!dir.parent().unwrap().join("escape").exists());
+
+        project_keys(&dir, &files, None);
+        assert_eq!(fs::read(dir.join("inventory")).unwrap(), b"inv");
+        assert!(volume_relative("/etc/passwd").is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn downward_api_fields() {
+        let pod = serde_json::json!({
+            "metadata": {"name": "web-0", "namespace": "apps", "labels": {"b": "2", "a": "1"}},
+            "spec": {"nodeName": "worker-1"}
+        });
+        assert_eq!(downward_field(&pod, "metadata.name").as_deref(), Some("web-0"));
+        assert_eq!(downward_field(&pod, "metadata.labels").as_deref(), Some("a=\"1\"\nb=\"2\""));
+        assert_eq!(downward_field(&pod, "metadata.labels['b']").as_deref(), Some("2"));
+        assert_eq!(downward_field(&pod, "spec.nodeName").as_deref(), Some("worker-1"));
+        assert_eq!(downward_field(&pod, "spec.serviceAccountName").as_deref(), Some("default"));
+    }
 
     #[test]
     fn parses_each_runtime_version_line() {
