@@ -377,6 +377,13 @@ async fn accept_loop(
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     endpoint.close(0u32.into(), b"shutdown");
+                    // Without this the runtime drops before CONNECTION_CLOSE is
+                    // sent, and clients only notice at the 45 s idle timeout.
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(1),
+                        endpoint.wait_idle(),
+                    )
+                    .await;
                     break;
                 }
             }
