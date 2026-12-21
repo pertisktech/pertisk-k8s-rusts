@@ -243,13 +243,22 @@ impl Store {
 
 
     pub(crate) fn connect(addr: std::net::SocketAddr) -> Result<Self, crate::ApiError> {
-        let etcd = EtcdClient::connect(addr)?;
+        Self::connect_target(crate::etcd::Target::plain(addr), addr)
+    }
+
+    /// Use an external etcd (`--etcd-servers`). `endpoint` only keys the
+    /// write-coalescing cache and is reported as this store's etcd address.
+    pub(crate) fn connect_target(
+        target: crate::etcd::Target,
+        endpoint: std::net::SocketAddr,
+    ) -> Result<Self, crate::ApiError> {
+        let etcd = EtcdClient::connect_target(target)?;
         let store = Self {
             etcd,
             server: None,
             gate: RwLock::new(()),
             watchers: Mutex::new(Vec::new()),
-            endpoint: addr,
+            endpoint,
         };
         store.reload_crds_from_store();
         Ok(store)

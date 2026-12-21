@@ -19,9 +19,20 @@ struct Cli {
     /// Also serve HTTPS (HTTP/2 + HTTP/1.1) on TCP at the same address for standard clients.
     #[arg(long)]
     allow_tcp: bool,
-    /// External/shared etcd v3 gRPC endpoint (e.g. 10.1.1.39:2379) for multi-master HA.
+    /// External etcd v3 members, comma-separated (e.g.
+    /// https://10.1.1.39:2379,https://10.1.1.40:2379). Requests fail over to
+    /// the next member when a connection dies.
     #[arg(long)]
     etcd_servers: Option<String>,
+    /// CA that signed the etcd server certificates (kubeadm: pki/etcd/ca.crt).
+    #[arg(long)]
+    etcd_cafile: Option<PathBuf>,
+    /// Client certificate for etcd (kubeadm: pki/apiserver-etcd-client.crt).
+    #[arg(long)]
+    etcd_certfile: Option<PathBuf>,
+    /// Client key for etcd (kubeadm: pki/apiserver-etcd-client.key).
+    #[arg(long)]
+    etcd_keyfile: Option<PathBuf>,
 }
 
 fn main() {
@@ -36,6 +47,15 @@ fn main() {
     let cli = Cli::parse();
     if let Some(ref servers) = cli.etcd_servers {
         std::env::set_var("PERTISK_ETCD_SERVERS", servers);
+    }
+    for (name, path) in [
+        ("PERTISK_ETCD_CAFILE", &cli.etcd_cafile),
+        ("PERTISK_ETCD_CERTFILE", &cli.etcd_certfile),
+        ("PERTISK_ETCD_KEYFILE", &cli.etcd_keyfile),
+    ] {
+        if let Some(path) = path {
+            std::env::set_var(name, path);
+        }
     }
     let config = match config_from_root(&cli.root_dir, cli.bind) {
         Ok(config) => config,

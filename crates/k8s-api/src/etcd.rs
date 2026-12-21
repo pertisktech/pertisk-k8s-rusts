@@ -1,9 +1,12 @@
-//! A single-node etcd v3 key-value server.
+//! A single-node etcd v3 key-value server, and the client kube-apiserver uses
+//! for it or for an external etcd cluster.
 //!
 //! kube-apiserver talks to it with the etcd gRPC methods `Range`, `Put`, and
 //! `DeleteRange`. Keys are persisted under the data directory, so a new
 //! process sees the same objects. There is no Raft and no TLS: the listener is
-//! on loopback.
+//! on loopback. An external cluster (`--etcd-servers`) is reached over TLS with
+//! the kubeadm `apiserver-etcd-client` certificate; a dead connection fails
+//! over to the next endpoint.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -15,6 +18,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc as async_mpsc, watch};
 
@@ -142,8 +146,188 @@ pub(crate) struct Kv {
     pub mod_revision: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Endpoint {
+    host: String,
+    port: u16,
+    tls: bool,
+}
+
+impl Endpoint {
+    fn authority(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+}
+
+/// PEM paths from `--etcd-cafile`, `--etcd-certfile`, `--etcd-keyfile`.
+#[derive(Clone, Debug)]
+pub(crate) struct TlsFiles {
+    pub ca: PathBuf,
+    pub cert: PathBuf,
+    pub key: PathBuf,
+}
+
+/// Where a remote [`Client`] connects: every `--etcd-servers` member, tried in
+/// order, plus the client TLS config for `https://` members.
+#[derive(Clone)]
+pub(crate) struct Target {
+    endpoints: Vec<Endpoint>,
+    tls: Option<std::sync::Arc<rustls::ClientConfig>>,
+}
+
+impl Target {
+    pub(crate) fn plain(addr: SocketAddr) -> Self {
+        Self {
+            endpoints: vec![Endpoint {
+                host: addr.ip().to_string(),
+                port: addr.port(),
+                tls: false,
+            }],
+            tls: None,
+        }
+    }
+
+    /// Parse a comma-separated `--etcd-servers` value. `https://` members need
+    /// `tls`; with `tls` set, members without a scheme use TLS as well.
+    pub(crate) fn parse(servers: &str, tls: Option<&TlsFiles>) -> Result<Self, ApiError> {
+        let endpoints = parse_endpoints(servers, tls.is_some())?;
+        let tls = if endpoints.iter().any(|e| e.tls) {
+            let files = tls.ok_or_else(|| {
+                ApiError::message("https etcd servers need --etcd-cafile, --etcd-certfile and --etcd-keyfile")
+            })?;
+            Some(std::sync::Arc::new(client_tls(files)?))
+        } else {
+            None
+        };
+        Ok(Self { endpoints, tls })
+    }
+}
+
+fn parse_endpoints(servers: &str, default_tls: bool) -> Result<Vec<Endpoint>, ApiError> {
+    let mut endpoints = Vec::new();
+    for raw in servers.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let (tls, rest) = if let Some(rest) = raw.strip_prefix("https://") {
+            (true, rest)
+        } else if let Some(rest) = raw.strip_prefix("http://") {
+            (false, rest)
+        } else {
+            (default_tls, raw)
+        };
+        let rest = rest.trim_end_matches('/');
+        let (host, port) = match rest.rsplit_once(':') {
+            Some((host, port)) if !host.is_empty() && !host.ends_with(':') => (host, port),
+            _ => return Err(ApiError::message(format!("etcd server '{raw}' needs host:port"))),
+        };
+        let port: u16 = port
+            .parse()
+            .map_err(|_| ApiError::message(format!("etcd server '{raw}' has an invalid port")))?;
+        let host = host.trim_start_matches('[').trim_end_matches(']').to_string();
+        endpoints.push(Endpoint { host, port, tls });
+    }
+    if endpoints.is_empty() {
+        return Err(ApiError::message("--etcd-servers is empty"));
+    }
+    Ok(endpoints)
+}
+
+fn client_tls(files: &TlsFiles) -> Result<rustls::ClientConfig, ApiError> {
+    crate::client::install_crypto();
+    let read = |path: &Path| {
+        fs::read_to_string(path).map_err(|err| ApiError::message(format!("read {}: {err}", path.display())))
+    };
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in crate::client::load_certs(&read(&files.ca)?)? {
+        roots.add(cert).map_err(ApiError::message)?;
+    }
+    let mut tls = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(
+            crate::client::load_certs(&read(&files.cert)?)?,
+            crate::client::load_key(&read(&files.key)?)?,
+        )
+        .map_err(ApiError::message)?;
+    tls.alpn_protocols = vec![b"h2".to_vec()];
+    Ok(tls)
+}
+
+trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
+
+struct Conn {
+    send: h2::client::SendRequest<Bytes>,
+    base: String,
+}
+
+async fn dial(target: &Target, endpoint: &Endpoint) -> Result<Conn, String> {
+    let authority = endpoint.authority();
+    let stream = tokio::time::timeout(
+        CALL_TIMEOUT,
+        TcpStream::connect((endpoint.host.as_str(), endpoint.port)),
+    )
+    .await
+    .map_err(|_| format!("etcd connect to {authority} timed out"))?
+    .map_err(|err| format!("etcd connect to {authority}: {err}"))?;
+    stream.set_nodelay(true).ok();
+    let io: Box<dyn Io> = if endpoint.tls {
+        let config = target
+            .tls
+            .clone()
+            .ok_or_else(|| format!("etcd {authority}: TLS endpoint without client TLS config"))?;
+        let name = rustls::pki_types::ServerName::try_from(endpoint.host.clone())
+            .map_err(|err| format!("etcd {authority}: {err}"))?;
+        let tls = tokio::time::timeout(
+            CALL_TIMEOUT,
+            tokio_rustls::TlsConnector::from(config).connect(name, stream),
+        )
+        .await
+        .map_err(|_| format!("etcd TLS handshake with {authority} timed out"))?
+        .map_err(|err| format!("etcd TLS handshake with {authority}: {err}"))?;
+        Box::new(tls)
+    } else {
+        Box::new(stream)
+    };
+    let (send, connection) = h2::client::handshake(io)
+        .await
+        .map_err(|err| format!("etcd handshake with {authority}: {err}"))?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let scheme = if endpoint.tls { "https" } else { "http" };
+    Ok(Conn {
+        send,
+        base: format!("{scheme}://{authority}"),
+    })
+}
+
+/// Try every endpoint once, starting at `*next`; leaves `*next` on the one
+/// that answered so later reconnects prefer it.
+async fn dial_any(target: &Target, next: &mut usize) -> Result<Conn, String> {
+    let count = target.endpoints.len();
+    let mut errors = Vec::new();
+    for step in 0..count {
+        let index = (*next + step) % count;
+        match dial(target, &target.endpoints[index]).await {
+            Ok(conn) => {
+                *next = index;
+                return Ok(conn);
+            }
+            Err(err) => errors.push(err),
+        }
+    }
+    *next = (*next + 1) % count;
+    Err(errors.join("; "))
+}
+
 impl Client {
     pub(crate) fn connect(addr: SocketAddr) -> Result<Self, ApiError> {
+        Self::connect_target(Target::plain(addr))
+    }
+
+    pub(crate) fn connect_target(target: Target) -> Result<Self, ApiError> {
         let (jobs_tx, jobs_rx) = async_mpsc::unbounded_channel();
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread = std::thread::spawn(move || {
@@ -154,7 +338,7 @@ impl Client {
                     return;
                 }
             };
-            runtime.block_on(run_client(addr, jobs_rx, ready_tx));
+            runtime.block_on(run_client(target, jobs_rx, ready_tx));
         });
         ready_rx
             .recv()
@@ -375,25 +559,12 @@ impl Drop for Client {
     }
 }
 
-async fn run_client(addr: SocketAddr, mut jobs: async_mpsc::UnboundedReceiver<Job>, ready: Sender<Result<(), String>>) {
-    let connected = async {
-        let stream = tokio::time::timeout(CALL_TIMEOUT, TcpStream::connect(addr))
-            .await
-            .map_err(|_| format!("etcd connect to {addr} timed out"))?
-            .map_err(|err| format!("etcd connect to {addr}: {err}"))?;
-        stream.set_nodelay(true).ok();
-        let (send, connection) = h2::client::handshake(stream)
-            .await
-            .map_err(|err| format!("etcd handshake: {err}"))?;
-        tokio::spawn(async move {
-            let _ = connection.await;
-        });
-        Ok::<_, String>(send)
-    };
-    let mut send = match connected.await {
-        Ok(send) => {
+async fn run_client(target: Target, mut jobs: async_mpsc::UnboundedReceiver<Job>, ready: Sender<Result<(), String>>) {
+    let mut next = 0;
+    let mut conn = match dial_any(&target, &mut next).await {
+        Ok(conn) => {
             let _ = ready.send(Ok(()));
-            send
+            Some(conn)
         }
         Err(err) => {
             let _ = ready.send(Err(err));
@@ -404,85 +575,133 @@ async fn run_client(addr: SocketAddr, mut jobs: async_mpsc::UnboundedReceiver<Jo
         if job.path.is_empty() {
             break;
         }
-        let result = grpc_call(send, addr, &job.path, &job.message).await;
-        send = match result {
-            Ok((next, body)) => {
-                let _ = job.reply.send(Ok(body));
-                next
-            }
-            Err((Some(next), err)) => {
-                let _ = job.reply.send(Err(err));
-                next
-            }
-            Err((None, err)) => {
-                let _ = job.reply.send(Err(err));
-                break;
-            }
-        };
+        let reply = call_with_failover(&target, &mut conn, &mut next, &job.path, &job.message).await;
+        let _ = job.reply.send(reply);
     }
+}
+
+/// A request that never left this process (the connection was already dead)
+/// is retried on the other endpoints; one that was sent is not, since a `Put`
+/// may have been applied.
+async fn call_with_failover(
+    target: &Target,
+    conn: &mut Option<Conn>,
+    next: &mut usize,
+    path: &str,
+    message: &[u8],
+) -> Result<Vec<u8>, String> {
+    let mut last_err = String::new();
+    for _ in 0..=target.endpoints.len() {
+        let current = match conn.take() {
+            Some(current) => current,
+            None => match dial_any(target, next).await {
+                Ok(fresh) => fresh,
+                Err(err) => return Err(err),
+            },
+        };
+        let base = current.base.clone();
+        match grpc_call(current.send, &base, path, message).await {
+            Ok((send, body)) => {
+                *conn = Some(Conn { send, base });
+                return Ok(body);
+            }
+            Err(CallError::Sent(send, err)) => {
+                *conn = send.map(|send| Conn { send, base });
+                if conn.is_none() {
+                    *next = (*next + 1) % target.endpoints.len();
+                }
+                return Err(err);
+            }
+            Err(CallError::NotSent(err)) => {
+                eprintln!("[etcd] {base}: {err}; trying the next endpoint");
+                *next = (*next + 1) % target.endpoints.len();
+                last_err = err;
+            }
+        }
+    }
+    Err(last_err)
+}
+
+enum CallError {
+    /// Connection was unusable before the request went out.
+    NotSent(String),
+    /// The request was (or may have been) delivered. `None` when the
+    /// connection is broken.
+    Sent(Option<h2::client::SendRequest<Bytes>>, String),
 }
 
 async fn grpc_call(
     send: h2::client::SendRequest<Bytes>,
-    addr: SocketAddr,
+    base: &str,
     path: &str,
     message: &[u8],
-) -> Result<(h2::client::SendRequest<Bytes>, Vec<u8>), (Option<h2::client::SendRequest<Bytes>>, String)> {
+) -> Result<(h2::client::SendRequest<Bytes>, Vec<u8>), CallError> {
     let mut send = match send.ready().await {
         Ok(send) => send,
-        Err(err) => return Err((None, format!("etcd ready: {err}"))),
+        Err(err) => return Err(CallError::NotSent(format!("etcd ready: {err}"))),
     };
     let request = match http::Request::builder()
         .method("POST")
         .version(http::Version::HTTP_2)
-        .uri(format!("http://{addr}{path}"))
+        .uri(format!("{base}{path}"))
         .header("content-type", "application/grpc")
         .header("te", "trailers")
         .body(())
     {
         Ok(request) => request,
-        Err(err) => return Err((Some(send), err.to_string())),
+        Err(err) => return Err(CallError::Sent(Some(send), err.to_string())),
     };
     let (response, mut stream) = match send.send_request(request, false) {
         Ok(parts) => parts,
-        Err(err) => return Err((Some(send), format!("etcd send: {err}"))),
+        Err(err) => return Err(CallError::NotSent(format!("etcd send: {err}"))),
     };
     if let Err(err) = stream.send_data(Bytes::from(grpc_frame(message)), true) {
-        return Err((Some(send), format!("etcd send: {err}")));
+        return Err(CallError::Sent(None, format!("etcd send: {err}")));
     }
-    let response = match response.await {
-        Ok(response) => response,
-        Err(err) => return Err((Some(send), format!("etcd response: {err}"))),
+    let response = match tokio::time::timeout(CALL_TIMEOUT, response).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(err)) => return Err(CallError::Sent(None, format!("etcd response: {err}"))),
+        Err(_) => return Err(CallError::Sent(None, "etcd response timed out".into())),
     };
     let (parts, mut body) = response.into_parts();
     if parts.status != http::StatusCode::OK {
-        return Err((Some(send), format!("etcd HTTP {}", parts.status)));
+        return Err(CallError::Sent(Some(send), format!("etcd HTTP {}", parts.status)));
     }
-    if let Some(status) = parts.headers.get("grpc-status") {
-        if status != "0" {
-            let message = parts
-                .headers
-                .get("grpc-message")
-                .and_then(|value| value.to_str().ok())
-                .unwrap_or("");
-            return Err((Some(send), format!("etcd grpc status {}: {message}", status.to_str().unwrap_or("?"))));
-        }
+    if let Some(err) = grpc_error(&parts.headers) {
+        return Err(CallError::Sent(Some(send), err));
     }
     let mut raw = Vec::new();
     while let Some(chunk) = body.data().await {
         let chunk = match chunk {
             Ok(chunk) => chunk,
-            Err(err) => return Err((Some(send), format!("etcd body: {err}"))),
+            Err(err) => return Err(CallError::Sent(None, format!("etcd body: {err}"))),
         };
         let len = chunk.len();
         raw.extend_from_slice(&chunk);
         let _ = body.flow_control().release_capacity(len);
     }
-    let _ = body.trailers().await;
+    // Real etcd reports errors (e.g. "etcdserver: no leader") in trailers.
+    if let Ok(Some(trailers)) = body.trailers().await {
+        if let Some(err) = grpc_error(&trailers) {
+            return Err(CallError::Sent(Some(send), err));
+        }
+    }
     match grpc_message(&raw) {
         Ok(message) => Ok((send, message)),
-        Err(err) => Err((Some(send), err)),
+        Err(err) => Err(CallError::Sent(Some(send), err)),
     }
+}
+
+fn grpc_error(headers: &http::HeaderMap) -> Option<String> {
+    let status = headers.get("grpc-status")?;
+    if status == "0" {
+        return None;
+    }
+    let message = headers
+        .get("grpc-message")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    Some(format!("etcd grpc status {}: {message}", status.to_str().unwrap_or("?")))
 }
 
 async fn accept_loop(
@@ -1029,6 +1248,119 @@ pub(crate) fn ephemeral() -> Result<(Server, Client), ApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_endpoints_handles_schemes_and_ipv6() {
+        let eps = parse_endpoints("https://10.0.0.1:2379, http://[fd00::1]:2379,etcd-2:2379", false).unwrap();
+        assert_eq!(eps.len(), 3);
+        assert_eq!(eps[0], Endpoint { host: "10.0.0.1".into(), port: 2379, tls: true });
+        assert_eq!(eps[1], Endpoint { host: "fd00::1".into(), port: 2379, tls: false });
+        assert_eq!(eps[1].authority(), "[fd00::1]:2379");
+        assert_eq!(eps[2], Endpoint { host: "etcd-2".into(), port: 2379, tls: false });
+        assert!(parse_endpoints("etcd-2:2379", true).unwrap()[0].tls);
+        assert!(parse_endpoints("", false).is_err());
+        assert!(parse_endpoints("10.0.0.1", false).is_err());
+        assert!(parse_endpoints("10.0.0.1:notaport", false).is_err());
+    }
+
+    #[test]
+    fn https_servers_require_tls_files() {
+        assert!(Target::parse("https://127.0.0.1:2379", None).is_err());
+        assert!(Target::parse("http://127.0.0.1:2379", None).is_ok());
+    }
+
+    #[test]
+    fn client_fails_over_to_a_live_endpoint() {
+        let (server, _local) = ephemeral().unwrap();
+        // A port nothing listens on: bind then drop.
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let servers = format!("http://{dead},http://{}", server.addr());
+        let client = Client::connect_target(Target::parse(&servers, None).unwrap()).unwrap();
+        client.put("/k", b"v").unwrap();
+        assert_eq!(client.range_exact("/k").unwrap().unwrap().value, b"v");
+    }
+
+    /// etcd with `--client-cert-auth`: mTLS, ALPN h2. Terminates TLS and
+    /// forwards to the plaintext embedded server.
+    fn mtls_proxy(upstream: SocketAddr, dir: &Path) -> (SocketAddr, TlsFiles) {
+        use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair};
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let leaf = |sans: Vec<String>, usage: ExtendedKeyUsagePurpose| {
+            let key = KeyPair::generate().unwrap();
+            let mut params = CertificateParams::new(sans).unwrap();
+            params.extended_key_usages = vec![usage];
+            let cert = params.signed_by(&key, &ca, &ca_key).unwrap();
+            (cert.pem(), key.serialize_pem())
+        };
+        let (server_pem, server_key) = leaf(vec!["127.0.0.1".into()], ExtendedKeyUsagePurpose::ServerAuth);
+        let (client_pem, client_key) = leaf(Vec::new(), ExtendedKeyUsagePurpose::ClientAuth);
+        fs::write(dir.join("ca.crt"), ca.pem()).unwrap();
+        fs::write(dir.join("client.crt"), &client_pem).unwrap();
+        fs::write(dir.join("client.key"), &client_key).unwrap();
+
+        crate::client::install_crypto();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca.der().clone()).unwrap();
+        let verifier = rustls::server::WebPkiClientVerifier::builder(std::sync::Arc::new(roots))
+            .build()
+            .unwrap();
+        let mut config = rustls::ServerConfig::builder()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(
+                crate::client::load_certs(&server_pem).unwrap(),
+                crate::client::load_key(&server_key).unwrap(),
+            )
+            .unwrap();
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async move {
+                let listener = TcpListener::from_std(listener).unwrap();
+                while let Ok((stream, _)) = listener.accept().await {
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        let Ok(mut tls) = acceptor.accept(stream).await else { return };
+                        assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+                        let Ok(mut plain) = TcpStream::connect(upstream).await else { return };
+                        let _ = tokio::io::copy_bidirectional(&mut tls, &mut plain).await;
+                    });
+                }
+            });
+        });
+        let files = TlsFiles {
+            ca: dir.join("ca.crt"),
+            cert: dir.join("client.crt"),
+            key: dir.join("client.key"),
+        };
+        (addr, files)
+    }
+
+    #[test]
+    fn client_speaks_mtls_to_https_endpoints() {
+        let (server, _local) = ephemeral().unwrap();
+        let dir = std::env::temp_dir().join(format!("etcd-mtls-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (addr, files) = mtls_proxy(server.addr(), &dir);
+        let target = Target::parse(&format!("https://{addr}"), Some(&files)).unwrap();
+        let client = Client::connect_target(target).unwrap();
+        let revision = client.put("/tls", b"ok").unwrap();
+        let found = client.range_exact("/tls").unwrap().unwrap();
+        assert_eq!(found.value, b"ok");
+        assert_eq!(found.mod_revision, revision);
+
+        // A missing client certificate fails up front, not at first request.
+        let mut anonymous = files.clone();
+        anonymous.cert = dir.join("missing.crt");
+        assert!(Target::parse(&format!("https://{addr}"), Some(&anonymous)).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn prefix_end_advances_last_byte() {

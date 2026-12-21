@@ -142,17 +142,7 @@ pub fn spawn_background_with_tcp(
             None
         };
         let store = if let Ok(raw) = std::env::var("PERTISK_ETCD_SERVERS") {
-            let first = raw
-                .split(',')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .trim_start_matches("http://")
-                .trim_start_matches("https://");
-            match first.parse::<SocketAddr>() {
-                Ok(addr) => Store::connect(addr),
-                Err(err) => Err(ApiError::message(format!("invalid PERTISK_ETCD_SERVERS '{raw}': {err}"))),
-            }
+            external_store(&raw)
         } else {
             match etcd_dir {
                 Some(dir) => Store::open(&dir),
@@ -272,6 +262,34 @@ pub fn spawn_background_with_tcp(
         shutdown: Some(shutdown_tx),
         thread: Some(thread),
     })
+}
+
+/// `PERTISK_ETCD_SERVERS` (all members, comma-separated) with the client
+/// certificate from `PERTISK_ETCD_CAFILE` / `_CERTFILE` / `_KEYFILE`.
+fn external_store(servers: &str) -> Result<Store, ApiError> {
+    let var = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+    let tls = match (
+        var("PERTISK_ETCD_CAFILE"),
+        var("PERTISK_ETCD_CERTFILE"),
+        var("PERTISK_ETCD_KEYFILE"),
+    ) {
+        (Some(ca), Some(cert), Some(key)) => Some(crate::etcd::TlsFiles {
+            ca: ca.into(),
+            cert: cert.into(),
+            key: key.into(),
+        }),
+        (None, None, None) => None,
+        _ => {
+            return Err(ApiError::message(
+                "set all of --etcd-cafile, --etcd-certfile and --etcd-keyfile, or none",
+            ))
+        }
+    };
+    let target = crate::etcd::Target::parse(servers, tls.as_ref())
+        .map_err(|err| ApiError::message(format!("invalid --etcd-servers '{servers}': {err}")))?;
+    // Only labels this store (coalescing cache key, etcd address log line).
+    let label = SocketAddr::from(([127, 0, 0, 1], 2379));
+    Store::connect_target(target, label)
 }
 
 fn tls_server_config(
