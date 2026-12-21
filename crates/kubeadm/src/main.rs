@@ -67,6 +67,13 @@ struct WorkflowArgs {
     /// Secure port of kube-apiserver.
     #[arg(long, default_value_t = 6443)]
     apiserver_bind_port: u16,
+    /// Shared API address (VIP or load balancer, `host[:port]`) written into
+    /// kubeconfigs and join commands. Default: this node's advertise address.
+    #[arg(long)]
+    control_plane_endpoint: Option<String>,
+    /// Extra apiserver certificate SANs, comma-separated.
+    #[arg(long, value_delimiter = ',', num_args = 1..)]
+    apiserver_cert_extra_sans: Vec<String>,
     /// Service CIDR. The Kubernetes service address is the first address in the range.
     #[arg(long, default_value = "10.96.0.0/12")]
     service_cidr: String,
@@ -148,7 +155,16 @@ fn main() {
     std::process::exit(code);
 }
 
+/// `kubeadm join <endpoint>`: the endpoint is the cluster's API address. A
+/// joining control plane that passes `--apiserver-advertise-address` keeps
+/// its own address; otherwise (workers) the endpoint stands in for it.
 fn apply_endpoint(args: &mut WorkflowArgs, endpoint: &str) -> Result<(), String> {
+    if args.control_plane_endpoint.is_none() {
+        args.control_plane_endpoint = Some(endpoint.to_string());
+    }
+    if args.apiserver_advertise_address != kubeadm::DEFAULT_ADVERTISE_ADDRESS {
+        return Ok(());
+    }
     if let Some(rest) = endpoint.strip_prefix('[') {
         let (host, port) = rest
             .split_once("]:")
@@ -195,6 +211,8 @@ fn workflow(workflow: Workflow, args: WorkflowArgs) -> i32 {
         node_name: args.node_name,
         advertise_address: args.apiserver_advertise_address,
         bind_port: args.apiserver_bind_port,
+        control_plane_endpoint: args.control_plane_endpoint.unwrap_or_default(),
+        apiserver_cert_extra_sans: args.apiserver_cert_extra_sans,
         service_cidr: args.service_cidr,
         image_repository: args.image_repository,
         token: args.token.unwrap_or_default(),

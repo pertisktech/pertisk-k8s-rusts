@@ -44,6 +44,11 @@ pub struct RunOptions {
     pub node_name: String,
     pub advertise_address: String,
     pub bind_port: u16,
+    /// `host:port` every kubeconfig and join targets (a VIP or load balancer
+    /// for several control planes). Empty → this node's advertise address.
+    pub control_plane_endpoint: String,
+    /// Extra apiserver certificate SANs (IPs or DNS names).
+    pub apiserver_cert_extra_sans: Vec<String>,
     pub service_cidr: String,
     pub image_repository: String,
     /// Bootstrap token `kubeadm join` presents to the apiserver.
@@ -84,6 +89,8 @@ impl Default for RunOptions {
             node_name: DEFAULT_NODE_NAME.to_string(),
             advertise_address: DEFAULT_ADVERTISE_ADDRESS.to_string(),
             bind_port: DEFAULT_BIND_PORT,
+            control_plane_endpoint: String::new(),
+            apiserver_cert_extra_sans: Vec::new(),
             service_cidr: DEFAULT_SERVICE_CIDR.to_string(),
             image_repository: DEFAULT_IMAGE_REPOSITORY.to_string(),
             token: String::new(),
@@ -119,13 +126,20 @@ impl RunOptions {
         self.root.join("manifests").join(name)
     }
 
+    /// The cluster's API address: `--control-plane-endpoint` when set (a
+    /// bare host gets the bind port), else this node's advertise address.
     pub fn api_server(&self) -> String {
-        let host = &self.advertise_address;
-        if host.contains(':') {
-            format!("[{host}]:{}", self.bind_port)
-        } else {
-            format!("{host}:{}", self.bind_port)
+        let endpoint = self.control_plane_endpoint.trim();
+        if !endpoint.is_empty() {
+            let (host, port) = split_host_port(endpoint);
+            return join_host_port(host, port.unwrap_or(self.bind_port));
         }
+        join_host_port(&self.advertise_address, self.bind_port)
+    }
+
+    /// Host part of [`Self::api_server`] (for certificate SANs).
+    pub fn api_server_host(&self) -> String {
+        split_host_port(&self.api_server()).0.to_string()
     }
 
     pub fn image(&self, name: &str, tag: &str) -> String {
@@ -211,6 +225,28 @@ pub fn both_exist(left: &Path, right: &Path) -> bool {
     left.is_file() && right.is_file()
 }
 
+/// `host[:port]`, `[v6]:port`, or a bare IPv6 address.
+pub fn split_host_port(text: &str) -> (&str, Option<u16>) {
+    if let Some(rest) = text.strip_prefix('[') {
+        if let Some((host, port)) = rest.split_once("]:") {
+            return (host, port.parse().ok());
+        }
+        return (rest.trim_end_matches(']'), None);
+    }
+    match text.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') => (host, port.parse().ok()),
+        _ => (text, None),
+    }
+}
+
+fn join_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,6 +262,24 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&root);
         root
+    }
+
+    #[test]
+    fn control_plane_endpoint_overrides_advertise_address() {
+        let mut options = RunOptions {
+            advertise_address: "10.0.0.12".into(),
+            ..RunOptions::default()
+        };
+        options.control_plane_endpoint = "10.0.0.100".into();
+        assert_eq!(options.api_server(), "10.0.0.100:6443");
+        options.control_plane_endpoint = "lb.example:7443".into();
+        assert_eq!(options.api_server(), "lb.example:7443");
+        assert_eq!(options.api_server_host(), "lb.example");
+        options.control_plane_endpoint = "[fd00::100]:6443".into();
+        assert_eq!(options.api_server(), "[fd00::100]:6443");
+        assert_eq!(options.api_server_host(), "fd00::100");
+        options.control_plane_endpoint = "fd00::100".into();
+        assert_eq!(options.api_server(), "[fd00::100]:6443");
     }
 
     #[test]

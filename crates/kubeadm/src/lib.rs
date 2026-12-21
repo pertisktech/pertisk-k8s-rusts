@@ -18,7 +18,7 @@ use std::sync::Mutex;
 use k8s_phase::{clean_name, Phase, PhaseError, RunData, Runner};
 use k8s_release::{highest_supported_version, parse, Version};
 
-pub use layout::{EtcdBackend, RunOptions, SLATEDB_ETCD_IMAGE};
+pub use layout::{EtcdBackend, RunOptions, DEFAULT_ADVERTISE_ADDRESS, SLATEDB_ETCD_IMAGE};
 
 pub const DEFAULT_KUBERNETES_VERSION: &str = "v1.38.0";
 

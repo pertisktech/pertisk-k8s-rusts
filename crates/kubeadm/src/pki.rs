@@ -39,10 +39,20 @@ pub fn apiserver(options: &RunOptions) -> Result<(), PhaseError> {
         san_ip("127.0.0.1")?,
         san_ip(&crate::layout::kubernetes_service_ip(&options.service_cidr))?,
     ];
-    if let Ok(ip) = options.advertise_address.parse::<IpAddr>() {
-        names.push(SanType::IpAddress(ip));
-    } else {
-        names.push(san_dns(&options.advertise_address)?);
+    let mut extra = vec![options.advertise_address.clone(), options.api_server_host()];
+    extra.extend(options.apiserver_cert_extra_sans.iter().cloned());
+    let mut seen = std::collections::HashSet::new();
+    for name in extra.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
+        if !seen.insert(name.to_string()) {
+            continue;
+        }
+        if let Ok(ip) = name.parse::<IpAddr>() {
+            if !names.contains(&SanType::IpAddress(ip)) {
+                names.push(SanType::IpAddress(ip));
+            }
+        } else {
+            names.push(san_dns(name)?);
+        }
     }
     sign_leaf(
         options,
@@ -383,6 +393,48 @@ mod tests {
         apiserver(&options).unwrap();
         assert!(options.pki("apiserver.crt").is_file());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apiserver_cert_names_endpoint_and_extra_sans() {
+        let root = scratch("endpoint-sans");
+        let options = RunOptions {
+            root: root.clone(),
+            advertise_address: "10.0.0.12".into(),
+            control_plane_endpoint: "10.0.0.100:6443".into(),
+            apiserver_cert_extra_sans: vec!["fd00::100".into(), "api.example".into(), "10.0.0.12".into()],
+            ..RunOptions::default()
+        };
+        kubernetes_ca(&options).unwrap();
+        apiserver(&options).unwrap();
+        let pem = std::fs::read_to_string(options.pki("apiserver.crt")).unwrap();
+        let der = rustls_pemfile_der(&pem);
+        let (_, cert) = x509_parser::parse_x509_certificate(&der).unwrap();
+        let san = cert.subject_alternative_name().unwrap().unwrap().value;
+        let names: Vec<String> = san
+            .general_names
+            .iter()
+            .map(|n| match n {
+                x509_parser::extensions::GeneralName::IPAddress(b) if b.len() == 4 => {
+                    IpAddr::from(<[u8; 4]>::try_from(*b).unwrap()).to_string()
+                }
+                x509_parser::extensions::GeneralName::IPAddress(b) => {
+                    IpAddr::from(<[u8; 16]>::try_from(*b).unwrap()).to_string()
+                }
+                x509_parser::extensions::GeneralName::DNSName(d) => d.to_string(),
+                other => format!("{other}"),
+            })
+            .collect();
+        for want in ["10.0.0.12", "10.0.0.100", "fd00::100", "api.example"] {
+            assert!(names.iter().any(|n| n == want), "{want} missing from {names:?}");
+        }
+        assert_eq!(names.iter().filter(|n| *n == "10.0.0.12").count(), 1, "{names:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn rustls_pemfile_der(pem: &str) -> Vec<u8> {
+        let (_, parsed) = x509_parser::pem::parse_x509_pem(pem.as_bytes()).unwrap();
+        parsed.contents
     }
 
     #[test]
