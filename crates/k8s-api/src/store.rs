@@ -994,6 +994,12 @@ impl Store {
         if create_only && existing.is_some() {
             return status(409, format!("{} {name} already exists", resource.kind));
         }
+        // An update of a fetched object (it carries a resourceVersion) must not
+        // resurrect it after a delete; controllers acting on stale lists did.
+        let sent_version = object["metadata"]["resourceVersion"].as_str().unwrap_or("");
+        if !create_only && existing.is_none() && !sent_version.is_empty() {
+            return status(404, format!("{} {name} not found", resource.kind));
+        }
         if requires_matching_resource_version(resource) {
             let sent = object["metadata"]["resourceVersion"].as_str().unwrap_or("");
             let current = existing.as_ref().map(|e| e.mod_revision.to_string());
@@ -4616,6 +4622,22 @@ mod tests {
         assert_eq!(code, 200);
         let listed: Value = serde_json::from_slice(&listed).unwrap();
         assert_eq!(listed["items"][0]["metadata"]["name"], "cov-w1");
+    }
+
+    #[test]
+    fn updates_do_not_resurrect_deleted_objects() {
+        let store = Store::default();
+        let path = "/apis/batch/v1/namespaces/default/jobs/gone";
+        let (code, created) = store.handle("PUT", path, br#"{"metadata":{"name":"gone"},"spec":{}}"#);
+        assert_eq!(code, 201);
+        let mut fetched: Value = serde_json::from_slice(&created).unwrap();
+        assert_eq!(store.handle("DELETE", path, b"").0, 200);
+        fetched["status"] = json!({"active": 1});
+        let (code, _) = store.handle("PUT", path, fetched.to_string().as_bytes());
+        assert_eq!(code, 404);
+        assert_eq!(store.handle("GET", path, b"").0, 404);
+        let (code, _) = store.handle("PUT", path, br#"{"metadata":{"name":"gone"},"spec":{}}"#);
+        assert_eq!(code, 201);
     }
 
     #[test]

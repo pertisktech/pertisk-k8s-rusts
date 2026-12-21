@@ -15,14 +15,14 @@ const RBAC: &str = "/apis/rbac.authorization.k8s.io/v1";
 
 /// Write the controller-manager and scheduler roles and their bindings when they are
 /// missing. An existing object is left alone, so an edit by an operator survives a restart.
-/// Clusters seeded before the scheduler needed Lease verbs get those verbs appended.
+/// Clusters seeded before a role gained a rule get that rule appended.
 pub fn seed_bootstrap_roles(store: &Store) {
     for (path, object) in bootstrap_objects() {
         if store.handle("GET", &path, b"").0 == 404 {
             store.handle("PUT", &path, object.to_string().as_bytes());
         }
     }
-    ensure_scheduler_lease_rule(store);
+    ensure_upgraded_rules(store);
 }
 
 /// Seed `extension-apiserver-authentication` so aggregated API clients
@@ -62,6 +62,7 @@ fn bootstrap_objects() -> Vec<(String, Value)> {
         json!([
             {"apiGroups": ["apps"], "resources": ["deployments", "daemonsets", "statefulsets"], "verbs": ["get", "list", "watch", "update"]},
             {"apiGroups": ["batch"], "resources": ["jobs", "cronjobs"], "verbs": ["get", "list", "watch", "update"]},
+            {"apiGroups": ["batch"], "resources": ["jobs"], "verbs": ["create", "delete"]},
             {"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "list", "watch", "create", "update", "delete"]},
             {"apiGroups": [""], "resources": ["services", "nodes"], "verbs": ["get", "list", "watch"]},
             {"apiGroups": [""], "resources": ["endpoints", "events", "persistentvolumes", "persistentvolumeclaims"], "verbs": ["get", "list", "watch", "create", "update"]},
@@ -91,8 +92,22 @@ fn bootstrap_objects() -> Vec<(String, Value)> {
     objects
 }
 
-fn ensure_scheduler_lease_rule(store: &Store) {
-    let path = format!("{RBAC}/clusterroles/system:kube-scheduler");
+fn ensure_upgraded_rules(store: &Store) {
+    ensure_rule(
+        store,
+        "system:kube-scheduler",
+        json!({"apiGroups": ["coordination.k8s.io"], "resources": ["leases"], "verbs": ["get", "create", "update"]}),
+    );
+    ensure_rule(
+        store,
+        "system:kube-controller-manager",
+        json!({"apiGroups": ["batch"], "resources": ["jobs"], "verbs": ["create", "delete"]}),
+    );
+}
+
+/// Append `rule` to a seeded ClusterRole unless its verbs are already granted.
+fn ensure_rule(store: &Store, role_name: &str, rule: Value) {
+    let path = format!("{RBAC}/clusterroles/{role_name}");
     let (code, body) = store.handle("GET", &path, b"");
     if code != 200 {
         return;
@@ -103,23 +118,23 @@ fn ensure_scheduler_lease_rule(store: &Store) {
     let Some(rules) = role.get_mut("rules").and_then(Value::as_array_mut) else {
         return;
     };
-    let has_leases = rules.iter().any(|rule| {
-        rule.get("apiGroups")
-            .and_then(Value::as_array)
-            .is_some_and(|groups| groups.iter().any(|g| g.as_str() == Some("coordination.k8s.io")))
-            && rule
-                .get("resources")
-                .and_then(Value::as_array)
-                .is_some_and(|resources| resources.iter().any(|r| r.as_str() == Some("leases")))
+    let strings = |value: &Value| -> Vec<String> {
+        value.as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect()
+    };
+    let covered = strings(&rule["resources"]).iter().all(|resource| {
+        strings(&rule["verbs"]).iter().all(|verb| {
+            rules.iter().any(|existing| {
+                let has = |key: &str, want: &str| strings(&existing[key]).iter().any(|v| v == want || v == "*");
+                strings(&rule["apiGroups"]).iter().all(|group| has("apiGroups", group))
+                    && has("resources", resource)
+                    && has("verbs", verb)
+            })
+        })
     });
-    if has_leases {
+    if covered {
         return;
     }
-    rules.push(json!({
-        "apiGroups": ["coordination.k8s.io"],
-        "resources": ["leases"],
-        "verbs": ["get", "create", "update"]
-    }));
+    rules.push(rule);
     store.handle("PUT", &path, role.to_string().as_bytes());
 }
 
@@ -863,6 +878,35 @@ mod tests {
             "",
             b""
         ));
+    }
+
+    #[test]
+    fn reseeding_lets_the_controller_manager_delete_jobs() {
+        let store = Store::default();
+        store.handle(
+            "PUT",
+            "/apis/rbac.authorization.k8s.io/v1/clusterroles/system:kube-controller-manager",
+            br#"{"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRole","metadata":{"name":"system:kube-controller-manager"},"rules":[{"apiGroups":["batch"],"resources":["jobs","cronjobs"],"verbs":["get","list","watch","update"]}]}"#,
+        );
+        seed_bootstrap_roles(&store);
+        let groups = vec!["system:authenticated".into()];
+        let delete = |path: &str| allowed(&store, "system:kube-controller-manager", &groups, "DELETE", path, "", b"");
+        assert!(delete("/apis/batch/v1/namespaces/default/jobs/scan-1"));
+        assert!(!delete("/apis/batch/v1/namespaces/default/cronjobs/scan"));
+        let (_, role) = store.handle(
+            "GET",
+            "/apis/rbac.authorization.k8s.io/v1/clusterroles/system:kube-controller-manager",
+            b"",
+        );
+        let before: Value = serde_json::from_slice(&role).unwrap();
+        seed_bootstrap_roles(&store);
+        let (_, role) = store.handle(
+            "GET",
+            "/apis/rbac.authorization.k8s.io/v1/clusterroles/system:kube-controller-manager",
+            b"",
+        );
+        let after: Value = serde_json::from_slice(&role).unwrap();
+        assert_eq!(before["rules"], after["rules"]);
     }
 
     #[test]

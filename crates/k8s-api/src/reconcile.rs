@@ -926,7 +926,11 @@ fn ensure_job_pods(client: &Client, job: &Value) -> Result<usize, ApiError> {
         "failed": failed
     });
     if succeeded >= completions {
-        desired_status["completionTime"] = json!(crate::store::now_rfc3339());
+        let completed = job["status"]["completionTime"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(crate::store::now_rfc3339);
+        desired_status["completionTime"] = json!(completed);
         desired_status["conditions"] = json!([{
             "type": "Complete",
             "status": "True",
