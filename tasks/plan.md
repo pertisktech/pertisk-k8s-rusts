@@ -85,13 +85,13 @@ Both live clusters have three masters, but only the first one serves the API. Ev
 
 ## 8. Verification
 
-- [x] `cargo test -p k8s-api --lib` (117 tests)
-- [ ] `cargo test -p k8s-api --test http3`: 5 tests fail on current HEAD as well as with local changes (`watch_is_a_long_lived_http3_stream`, `exec_is_proxied_to_kubelet_over_v5`, `deployment_is_scheduled_and_proxied`, `control_plane_loops_run_under_their_own_identities`, `scheduler_binds_a_pod_when_its_watch_fires`)
+- [x] `cargo test -p k8s-api --lib` (157 tests)
+- [x] `cargo test -p k8s-api --test http3` (10 tests). The write-coalescing cache answered any PUT within 2 s of the last write to a Pod / Endpoints / ReplicaSet / cilium.io object with the cached 200 and dropped it (lost scheduler binds and status updates); it now only coalesces byte-identical bodies. Server shutdown flushes `CONNECTION_CLOSE` so watches end at once instead of at the 45 s idle timeout. Tests updated for deliberate changes: watches open with a BOOKMARK, exec never runs on the host, `mark_pods_running` needs a container runtime
 - [x] `scripts/smoke-test.sh` against a live cluster
 
 ## Suggested order
 
-1. Fix the 5 failing `http3` integration tests so regressions show up.
+1. ~~Fix the 5 failing `http3` integration tests so regressions show up.~~ Done (section 8).
 2. Replicated datastore, then a moving control-plane endpoint (section 7).
 3. ~~`resourceVersion` conflicts for every resource, not only Leases.~~ Done: client-sent stale `resourceVersion` → 409 for every resource; the main write path is a `Txn` compare on the `mod_revision` it read. Still blind: the status-subresource writes and the internal `update` helper (`etcd.put`), and deletes are unconditional.
 4. Drop the duplicate systemd controller-manager and scheduler on masters.

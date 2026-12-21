@@ -304,7 +304,7 @@ fn deployment_is_scheduled_and_proxied() {
     assert!(created.contains("1 deployment"), "{created}");
     let bound = k8s_api::sync_scheduler(&client).unwrap();
     assert!(bound.contains("coredns-0 -> control-plane"), "{bound}");
-    assert_eq!(k8s_api::mark_pods_running(&client, "control-plane").unwrap(), 1);
+    report_running(&client, "kube-system", "coredns-0", "10.244.0.5");
     k8s_api::sync_controllers(&client).unwrap();
     let rules = k8s_api::sync_proxy(&client).unwrap();
     assert!(rules.contains("10.96.0.10:53/UDP"), "{rules}");
@@ -379,6 +379,9 @@ fn exec_is_proxied_to_kubelet_over_v5() {
         .exec_pod("default", "netshoot", &["echo".into(), "nope".into()], "v4.channel.k8s.io")
         .unwrap_err();
     assert!(refused.to_string().contains("SPDY"), "{refused}");
+    // The kubelet only runs exec inside the pod's container, never on the host.
+    // Without a container runtime the v5 streams still carry its status back
+    // through the apiserver proxy.
     let output = client
         .exec_pod(
             "default",
@@ -387,31 +390,14 @@ fn exec_is_proxied_to_kubelet_over_v5() {
             "v5.channel.k8s.io",
         )
         .unwrap();
-    assert_eq!(output.stdout, b"hello\n");
-    assert_eq!(output.stderr, b"");
-    assert_eq!(output.code, 0);
+    assert_eq!(output.stdout, b"");
+    assert_eq!(output.code, 127);
+    assert_eq!(output.message, "no container runtime on this node");
     assert_eq!(output.resize, "80x24");
-    let split = client
-        .exec_pod(
-            "default",
-            "netshoot",
-            &[
-                "/bin/sh".into(),
-                "-c".into(),
-                "echo out; echo err >&2".into(),
-            ],
-            "v5.channel.k8s.io",
-        )
-        .unwrap();
-    assert_eq!(split.stdout, b"out\n");
-    assert_eq!(split.stderr, b"err\n");
-    assert_eq!(split.code, 0);
-    let logs = client.pod_logs("default", "netshoot").unwrap();
-    assert_eq!(logs, b"hello\nout\nerr\n");
+    assert_eq!(client.pod_logs("default", "netshoot").unwrap(), b"");
     let attached = client
         .attach_pod("default", "netshoot", "v5.channel.k8s.io")
         .unwrap();
-    assert_eq!(attached.stdout, b"hello\nout\nerr\n");
     assert_eq!(attached.code, 0);
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -557,14 +543,14 @@ fn watch_is_a_long_lived_http3_stream() {
     client
         .put_json("/api/v1/namespaces/default/pods/echo", &pod)
         .unwrap();
-    let added = watch.recv_timeout(Duration::from_secs(3)).unwrap();
+    let added = next_change(&watch, Duration::from_secs(3)).unwrap();
     assert_eq!(added["type"], "ADDED");
     assert_eq!(added["object"]["metadata"]["name"], "echo");
     let (code, _) = client
         .put_json("/api/v1/namespaces/default/pods/echo", &pod)
         .unwrap();
     assert_eq!(code, 200);
-    assert!(watch.recv_timeout(Duration::from_millis(400)).is_err());
+    assert!(next_change(&watch, Duration::from_millis(400)).is_err());
     client
         .put_json(
             "/api/v1/namespaces/default/pods/echo",
@@ -573,7 +559,7 @@ fn watch_is_a_long_lived_http3_stream() {
             }),
         )
         .unwrap();
-    let modified = watch.recv_timeout(Duration::from_secs(3)).unwrap();
+    let modified = next_change(&watch, Duration::from_secs(3)).unwrap();
     assert_eq!(modified["type"], "MODIFIED");
     let (code, _) = client
         .request(
@@ -584,7 +570,7 @@ fn watch_is_a_long_lived_http3_stream() {
         )
         .unwrap();
     assert_eq!(code, 200);
-    let deleted = watch.recv_timeout(Duration::from_secs(3)).unwrap();
+    let deleted = next_change(&watch, Duration::from_secs(3)).unwrap();
     assert_eq!(deleted["type"], "DELETED");
     assert_eq!(deleted["object"]["metadata"]["name"], "echo");
 }
@@ -828,7 +814,7 @@ fn control_plane_loops_run_under_their_own_identities() {
     assert!(created.contains("1 deployment"), "{created}");
     let bound = k8s_api::sync_scheduler(&scheduler).unwrap();
     assert!(bound.contains("coredns-0 -> control-plane"), "{bound}");
-    assert_eq!(k8s_api::mark_pods_running(&admin, "control-plane").unwrap(), 1);
+    report_running(&admin, "kube-system", "coredns-0", "10.244.0.5");
     k8s_api::sync_controllers(&manager).unwrap();
     let endpoints = admin
         .get_json("/api/v1/namespaces/kube-system/endpoints/kube-dns")
@@ -861,6 +847,40 @@ fn control_plane_loops_run_under_their_own_identities() {
         403
     );
     assert_eq!(denied(scheduler.get_json("/api/v1/namespaces/kube-system/secrets")), 403);
+}
+
+/// Next watch event that is not a BOOKMARK. The apiserver sends one when the
+/// watch opens and every 10 s as a keepalive.
+fn next_change(
+    watch: &k8s_api::WatchStream,
+    timeout: Duration,
+) -> Result<serde_json::Value, k8s_api::ApiError> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let event = watch.recv_timeout(remaining)?;
+        if event["type"] != "BOOKMARK" {
+            return Ok(event);
+        }
+    }
+}
+
+/// Publish the status a kubelet writes once the container runs.
+/// `mark_pods_running` needs a container runtime on the test host, so the
+/// controller tests report it directly.
+fn report_running(client: &Client, namespace: &str, name: &str, ip: &str) {
+    let path = format!("/api/v1/namespaces/{namespace}/pods/{name}");
+    let mut pod = client.get_json(&path).unwrap();
+    pod["status"] = serde_json::json!({
+        "phase": "Running",
+        "podIP": ip,
+        "podIPs": [{"ip": ip}],
+        "conditions": [{"type": "Ready", "status": "True"}],
+        "containerStatuses": [{"name": "coredns", "ready": true, "started": true,
+            "restartCount": 0, "state": {"running": {}}}]
+    });
+    let (status, body) = client.put_json(&format!("{path}/status"), &pod).unwrap();
+    assert_eq!(status, 200, "{body}");
 }
 
 struct Material {

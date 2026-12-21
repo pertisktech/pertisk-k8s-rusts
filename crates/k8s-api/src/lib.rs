@@ -54,6 +54,7 @@ pub use server::{
     spawn_background_with_tcp, ExecRole, ServerConfig, ServerHandle,
 };
 pub use store::object_path;
+pub use watch::WatchStream;
 
 use std::fmt;
 
