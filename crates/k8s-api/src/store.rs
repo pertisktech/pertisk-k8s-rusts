@@ -2353,6 +2353,41 @@ fn api_group_list_body() -> Value {
     })
 }
 
+/// Upstream kube-apiserver short names; kubectl resolves `deploy`, `ds`, `po`, … only
+/// through discovery, so omitting them breaks common CLI usage and scripts.
+fn builtin_short_names(plural: &str, api_version: &str) -> &'static [&'static str] {
+    match (plural, api_version) {
+        ("nodes", "v1") => &["no"],
+        ("namespaces", "v1") => &["ns"],
+        ("configmaps", "v1") => &["cm"],
+        ("pods", "v1") => &["po"],
+        ("services", "v1") => &["svc"],
+        ("endpoints", "v1") => &["ep"],
+        ("events", "v1") => &["ev"],
+        ("serviceaccounts", "v1") => &["sa"],
+        ("persistentvolumes", "v1") => &["pv"],
+        ("persistentvolumeclaims", "v1") => &["pvc"],
+        ("limitranges", "v1") => &["limits"],
+        ("resourcequotas", "v1") => &["quota"],
+        ("replicationcontrollers", "v1") => &["rc"],
+        ("componentstatuses", "v1") => &["cs"],
+        ("deployments", "apps/v1") => &["deploy"],
+        ("daemonsets", "apps/v1") => &["ds"],
+        ("replicasets", "apps/v1") => &["rs"],
+        ("statefulsets", "apps/v1") => &["sts"],
+        ("cronjobs", "batch/v1") => &["cj"],
+        ("ingresses", "networking.k8s.io/v1") => &["ing"],
+        ("networkpolicies", "networking.k8s.io/v1") => &["netpol"],
+        ("storageclasses", "storage.k8s.io/v1") => &["sc"],
+        ("priorityclasses", "scheduling.k8s.io/v1") => &["pc"],
+        ("horizontalpodautoscalers", _) => &["hpa"],
+        ("poddisruptionbudgets", "policy/v1") => &["pdb"],
+        ("certificatesigningrequests", "certificates.k8s.io/v1") => &["csr"],
+        ("customresourcedefinitions", "apiextensions.k8s.io/v1") => &["crd", "crds"],
+        _ => &[],
+    }
+}
+
 fn api_resource_list_body(group_version: &str) -> Value {
     if group_version == "metrics.k8s.io/v1beta1" {
         return json!({
@@ -2371,7 +2406,8 @@ fn api_resource_list_body(group_version: &str) -> Value {
         .map(|r| {
             json!({
                 "name": r.plural,
-                "singularName": "",
+                "singularName": r.kind.to_ascii_lowercase(),
+                "shortNames": builtin_short_names(r.plural, r.api_version),
                 "namespaced": r.namespaced,
                 "kind": r.kind,
                 "verbs": ["get", "list", "watch", "create", "update", "patch", "delete"]
@@ -4232,6 +4268,27 @@ fn decode_k8s_protobuf(body: &[u8]) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_publishes_builtin_short_names() {
+        let apps = api_resource_list_body("apps/v1");
+        let deploy = apps["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "deployments")
+            .unwrap();
+        assert_eq!(deploy["shortNames"], json!(["deploy"]));
+        assert_eq!(deploy["singularName"], "deployment");
+        let core = api_resource_list_body("v1");
+        let pods = core["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "pods")
+            .unwrap();
+        assert_eq!(pods["shortNames"], json!(["po"]));
+    }
 
     /// Drop the zero values the two upstream encoders disagree on (gogo
     /// protobuf writes every non-pointer field, JSON honours omitempty).
