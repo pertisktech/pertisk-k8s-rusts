@@ -75,7 +75,11 @@ Both live clusters have three masters, but only the first one serves the API. Ev
 
 - [x] Controller-manager and scheduler leader election across masters (section 4)
 - [~] Client endpoint failover: `PERTISK_APISERVER_ENDPOINTS` makes clients probe a list of apiservers over TCP and pick the first that answers. It is not set on any node, and failing over would reach an apiserver with different data
-- [ ] Replicated datastore: Raft in the built-in etcd, or `--etcd-servers` against a real etcd cluster (all endpoints, TLS with the `etcd/` client certificates kubeadm writes)
+- [~] Replicated datastore: `--etcd-servers` against a real etcd cluster
+  - [x] All members, `https://` with `--etcd-cafile/--etcd-certfile/--etcd-keyfile` (kubeadm `apiserver-etcd-client`), ALPN h2; a dead connection fails over to the next member (`etcd::Target`)
+  - [x] Watches across apiservers: with an external etcd, an etcd `Watch` on `/registry/` (`etcd::WatchFeed`) is the only publisher, so every apiserver's watchers see every write once. A compaction gap closes all watchers so clients re-list; the feed resumes at `compact_revision`
+  - [x] Embedded etcd serves `Watch` (replay from a 4096-change history) and `Txn` (EQUAL on create/mod revision, puts) so all of this is unit-tested without a real etcd
+  - [ ] Verify against real etcd 3.5/3.6 (stacked, 3 members): mTLS, `Watch` with `prev_kv`, `Txn`, member loss
 - [ ] A control-plane endpoint that moves between masters (VIP or load balancer) in kubeconfigs, instead of the first master's address
 - [ ] Remove the duplicate controller-manager and scheduler on masters: each master runs both a systemd unit and a kubelet static pod for each. Both now pass `--leader-elect`, so this costs processes, not correctness
 
@@ -89,6 +93,6 @@ Both live clusters have three masters, but only the first one serves the API. Ev
 
 1. Fix the 5 failing `http3` integration tests so regressions show up.
 2. Replicated datastore, then a moving control-plane endpoint (section 7).
-3. `resourceVersion` conflicts for every resource, not only Leases.
+3. ~~`resourceVersion` conflicts for every resource, not only Leases.~~ Done: client-sent stale `resourceVersion` → 409 for every resource; the main write path is a `Txn` compare on the `mod_revision` it read. Still blind: the status-subresource writes and the internal `update` helper (`etcd.put`), and deletes are unconditional.
 4. Drop the duplicate systemd controller-manager and scheduler on masters.
 5. Remaining 1.38 items in [k8s-1.38-gap-matrix.md](k8s-1.38-gap-matrix.md) and [no-official-k8s-plan.md](no-official-k8s-plan.md).
