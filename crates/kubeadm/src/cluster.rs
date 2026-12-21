@@ -97,19 +97,16 @@ pub fn upload_certs(options: &RunOptions) -> Result<(), PhaseError> {
             json!(base64::engine::general_purpose::STANDARD.encode(bytes)),
         );
     }
-    let key = options.certificate_key.trim();
-    if !key.is_empty() {
-        let plain = serde_json::to_vec(&files).map_err(|err| PhaseError::new(err.to_string()))?;
-        let sealed = crate::sealed::seal(key, &plain)?;
-        let mut data = serde_json::Map::new();
-        data.insert("encrypted".into(), json!(sealed));
-        crate::layout::write_text(&options.root.join("certificate-key"), &format!("{key}\n"), true)?;
-        return put_secret(options, "kubeadm-certs", "Opaque", data);
-    }
+    let key = match options.certificate_key.trim() {
+        "" => crate::sealed::generate_key()?,
+        given => given.to_string(),
+    };
+    let plain = serde_json::to_vec(&files).map_err(|err| PhaseError::new(err.to_string()))?;
+    let sealed = crate::sealed::seal(&key, &plain)
+        .map_err(|err| PhaseError::new(format!("upload-certs: {err}")))?;
     let mut data = serde_json::Map::new();
-    for (relative, value) in files {
-        data.insert(relative.replace('/', "-"), value);
-    }
+    data.insert("encrypted".into(), json!(sealed));
+    crate::layout::write_text(&options.root.join("certificate-key"), &format!("{key}\n"), true)?;
     put_secret(options, "kubeadm-certs", "Opaque", data)
 }
 
@@ -488,6 +485,8 @@ mod tests {
     use crate::pki;
     use crate::sealed;
 
+    const TEST_KEY: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
     fn scratch(label: &str) -> std::path::PathBuf {
         let root = std::env::temp_dir().join(format!(
             "k8s-kubeadm-cluster-unit-{label}-{}-{}",
@@ -535,28 +534,27 @@ mod tests {
         pki::kubernetes_ca(&options).unwrap();
         let ca = std::fs::read_to_string(options.pki("ca.crt")).unwrap();
 
-        let err = install_sealed_certs(&options, "key", "!!!", &ca).unwrap_err();
+        let err = install_sealed_certs(&options, TEST_KEY, "!!!", &ca).unwrap_err();
         assert!(err.to_string().contains("malformed") || err.to_string().contains("does not match"), "{err}");
 
-        let sealed = sealed::seal("key", b"not-json").unwrap();
-        let err = install_sealed_certs(&options, "key", &sealed, &ca).unwrap_err();
+        let sealed = sealed::seal(TEST_KEY, b"not-json").unwrap();
+        let err = install_sealed_certs(&options, TEST_KEY, &sealed, &ca).unwrap_err();
         assert!(err.to_string().contains("malformed"), "{err}");
 
-        let sealed = sealed::seal("key", br#"{"ca.crt": null}"#).unwrap();
-        let err = install_sealed_certs(&options, "key", &sealed, &ca).unwrap_err();
+        let sealed = sealed::seal(TEST_KEY, br#"{"ca.crt": null}"#).unwrap();
+        let err = install_sealed_certs(&options, TEST_KEY, &sealed, &ca).unwrap_err();
         assert!(err.to_string().contains("missing"), "{err}");
 
-        let sealed = sealed::seal("key", br#"{"ca.crt": "!!!"}"#).unwrap();
-        let err = install_sealed_certs(&options, "key", &sealed, &ca).unwrap_err();
+        let sealed = sealed::seal(TEST_KEY, br#"{"ca.crt": "!!!"}"#).unwrap();
+        let err = install_sealed_certs(&options, TEST_KEY, &sealed, &ca).unwrap_err();
         assert!(err.to_string().contains("ca.crt"), "{err}");
 
         let bad_utf8 = base64::engine::general_purpose::STANDARD.encode([0xff, 0xfe]);
-        let sealed = sealed::seal(
-            "key",
+        let sealed = sealed::seal(TEST_KEY,
             format!(r#"{{"ca.crt":"{bad_utf8}"}}"#).as_bytes(),
         )
         .unwrap();
-        let err = install_sealed_certs(&options, "key", &sealed, &ca).unwrap_err();
+        let err = install_sealed_certs(&options, TEST_KEY, &sealed, &ca).unwrap_err();
         assert!(err.to_string().contains("ca.crt"), "{err}");
 
         let other = scratch("other-ca");
@@ -567,25 +565,23 @@ mod tests {
         pki::kubernetes_ca(&other_opts).unwrap();
         let other_ca = std::fs::read_to_string(other_opts.pki("ca.crt")).unwrap();
         let encoded = base64::engine::general_purpose::STANDARD.encode(other_ca.as_bytes());
-        let sealed = sealed::seal(
-            "key",
+        let sealed = sealed::seal(TEST_KEY,
             format!(r#"{{"ca.crt":"{encoded}"}}"#).as_bytes(),
         )
         .unwrap();
-        let err = install_sealed_certs(&options, "key", &sealed, &ca).unwrap_err();
+        let err = install_sealed_certs(&options, TEST_KEY, &sealed, &ca).unwrap_err();
         assert!(err.to_string().contains("does not match"), "{err}");
 
         // Node-local entries are skipped; matching CA installs cleanly.
         let encoded = base64::engine::general_purpose::STANDARD.encode(ca.as_bytes());
-        let sealed = sealed::seal(
-            "key",
+        let sealed = sealed::seal(TEST_KEY,
             format!(
                 r#"{{"ca.crt":"{encoded}","apiserver.crt":"{encoded}","ca.key":"{encoded}"}}"#
             )
             .as_bytes(),
         )
         .unwrap();
-        install_sealed_certs(&options, "key", &sealed, &ca).unwrap();
+        install_sealed_certs(&options, TEST_KEY, &sealed, &ca).unwrap();
         assert!(!options.pki("apiserver.crt").is_file());
         assert!(options.pki("ca.key").is_file());
 
@@ -603,6 +599,23 @@ mod tests {
         std::fs::create_dir_all(options.pki("")).unwrap();
         let err = upload_certs(&options).unwrap_err();
         assert!(err.to_string().contains("read"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn upload_certs_refuses_passphrase_keys_before_writing_anything() {
+        let root = scratch("upload-certs-weak");
+        let options = RunOptions {
+            root: root.clone(),
+            certificate_key: "control-plane-join-key".into(),
+            ..RunOptions::default()
+        };
+        for relative in SHARED_CERTS {
+            crate::layout::write_text(&options.pki(relative), "pem\n", false).unwrap();
+        }
+        let err = upload_certs(&options).unwrap_err();
+        assert!(err.to_string().contains("64 hex"), "{err}");
+        assert!(!root.join("certificate-key").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -486,7 +486,7 @@ mod tests {
             dry_run: false,
             root: root.clone(),
             bind_port: port,
-            certificate_key: "control-plane-join-key".into(),
+            certificate_key: "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90".into(),
             ..RunOptions::default()
 };
         let skip = [
@@ -917,6 +917,9 @@ mod tests {
         .unwrap();
         let join = std::fs::read_to_string(root.join("join")).unwrap();
         assert!(join.contains("--control-plane --certificate-key shared-control-plane-key"), "{join}");
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(root.join("join")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
         let _ = std::fs::remove_dir_all(&root);
     }
 

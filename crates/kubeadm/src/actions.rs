@@ -201,7 +201,7 @@ fn show_join(options: &RunOptions) -> Result<(), PhaseError> {
             text.push_str(key);
         }
     }
-    write_text(&options.root.join("join"), &format!("{text}\n"), false)?;
+    write_text(&options.root.join("join"), &format!("{text}\n"), true)?;
     println!("{text}");
     Ok(())
 }

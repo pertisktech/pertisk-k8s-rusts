@@ -11,7 +11,8 @@ use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use sha1::{Digest, Sha1};
 use tokio::io::AsyncWriteExt;
-use tokio_tungstenite::tungstenite::protocol::Role;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
@@ -96,7 +97,7 @@ where
         let mut frame = vec![CommandStream::Error.id()];
         frame.extend_from_slice(format!("open failed: {msg}").as_bytes());
         let _ = ws.send(Message::Binary(frame.into())).await;
-        let _ = ws.send(Message::Close(None)).await;
+        let _ = ws.send(normal_close()).await;
         return Ok(());
     }
     let session = String::from_utf8_lossy(&session_body).trim().to_string();
@@ -116,7 +117,7 @@ where
         let mut frame = vec![error_id];
         frame.extend_from_slice(&body);
         let _ = ws.send(Message::Binary(frame.into())).await;
-        let _ = ws.send(Message::Close(None)).await;
+        let _ = ws.send(normal_close()).await;
         return Ok(());
     }
 
@@ -196,8 +197,16 @@ where
         frame.extend_from_slice(exit_status(code).to_string().as_bytes());
         let _ = ws.send(Message::Binary(frame.into())).await;
     }
-    let _ = ws.send(Message::Close(None)).await;
+    let _ = ws.send(normal_close()).await;
     Ok(())
+}
+
+/// client-go reports any close code but 1000 (including "no status") as a stream error.
+fn normal_close() -> Message {
+    Message::Close(Some(CloseFrame {
+        code: CloseCode::Normal,
+        reason: "".into(),
+    }))
 }
 
 /// How long a process gets to exit once its stdin is closed.

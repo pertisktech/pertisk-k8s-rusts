@@ -212,6 +212,9 @@ fn write_secret(path: &Path, contents: &str) -> Result<(), PhaseError> {
         .mode(0o600)
         .open(path)
         .map_err(|err| PhaseError::new(format!("open {}: {err}", path.display())))?;
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        .map_err(|err| PhaseError::new(format!("chmod {}: {err}", path.display())))?;
     write_all_at(path, &mut file, contents.as_bytes())
 }
 
