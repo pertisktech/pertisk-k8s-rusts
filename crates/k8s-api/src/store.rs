@@ -902,6 +902,7 @@ impl Store {
         // Coalesce BEFORE JSON/protobuf decode — CiliumNode bodies are large and
         // agents PUT multi-Hz; parse+escape dominated apiserver CPU (perf: ~15%
         // serde_json format_escaped_str alone).
+        let body_hash = should_coalesce_writes(resource).then(|| coalesce_body_hash(body));
         if !create_only && should_coalesce_writes(resource) {
             if let Some(name) = name_from_url {
                 let ns = if resource.namespaced { namespace } else { "" };
@@ -909,7 +910,7 @@ impl Store {
                 // (unit tests) do not share coalesce hits.
                 let coalesce_key =
                     format!("{}@{}", self.endpoint, storage_key(resource, ns, name));
-                if let Some(resp) = write_coalesce_cached_response(&coalesce_key) {
+                if let Some(resp) = write_coalesce_cached_response(&coalesce_key, body_hash) {
                     return resp;
                 }
             }
@@ -973,7 +974,7 @@ impl Store {
         // before admission — cert-manager webhooks on every CiliumNode PUT were
         // a major CPU amp under multi-Hz agent writes.
         if !create_only && should_coalesce_writes(resource) {
-            if let Some(resp) = write_coalesce_cached_response(&coalesce_key) {
+            if let Some(resp) = write_coalesce_cached_response(&coalesce_key, body_hash) {
                 return resp;
             }
         }
@@ -1076,8 +1077,8 @@ impl Store {
         if let (Some(existing), Some(stored)) = (&existing, &stored_existing) {
             if without_version(stored) == persisted {
                 let resp = json_response(200, &stamp(stored.clone(), existing.mod_revision));
-                if should_coalesce_writes(resource) {
-                    write_coalesce_mark(&coalesce_key, resp.1.clone(), write_coalesce_ms(resource));
+                if let Some(body_hash) = body_hash {
+                    write_coalesce_mark(&coalesce_key, body_hash, resp.1.clone(), write_coalesce_ms(resource));
                 }
                 return resp;
             }
@@ -1115,8 +1116,8 @@ impl Store {
         self.publish(action, &object);
         let response = project_event_for_api(object.clone(), resource.api_version);
         let out = json_response(if existing.is_some() { 200 } else { 201 }, &response);
-        if should_coalesce_writes(resource) {
-            write_coalesce_mark(&coalesce_key, out.1.clone(), write_coalesce_ms(resource));
+        if let Some(body_hash) = body_hash {
+            write_coalesce_mark(&coalesce_key, body_hash, out.1.clone(), write_coalesce_ms(resource));
         }
         out
     }
@@ -3296,10 +3297,21 @@ fn should_coalesce_writes(resource: Resource) -> bool {
         || (resource.api_version == "apps/v1" && resource.kind == "ReplicaSet")
 }
 
+/// Only a byte-identical repeat of the last write is answered from the cache;
+/// any other body must reach etcd, or a scheduler bind or status update that
+/// lands within the window is acknowledged and lost.
 struct CoalesceEntry {
     at: std::time::Instant,
     ttl_ms: u128,
+    body_hash: u64,
     response_body: Vec<u8>,
+}
+
+fn coalesce_body_hash(body: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    body.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn write_coalesce_map() -> &'static Mutex<std::collections::HashMap<String, CoalesceEntry>> {
@@ -3308,18 +3320,18 @@ fn write_coalesce_map() -> &'static Mutex<std::collections::HashMap<String, Coal
     MAP.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
-fn write_coalesce_cached_response(key: &str) -> Option<(u16, Vec<u8>)> {
+fn write_coalesce_cached_response(key: &str, body_hash: Option<u64>) -> Option<(u16, Vec<u8>)> {
     let guard = write_coalesce_map()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let entry = guard.get(key)?;
-    if entry.at.elapsed().as_millis() >= entry.ttl_ms {
+    if Some(entry.body_hash) != body_hash || entry.at.elapsed().as_millis() >= entry.ttl_ms {
         return None;
     }
     Some((200, entry.response_body.clone()))
 }
 
-fn write_coalesce_mark(key: &str, response_body: Vec<u8>, ttl_ms: u128) {
+fn write_coalesce_mark(key: &str, body_hash: u64, response_body: Vec<u8>, ttl_ms: u128) {
     let mut guard = write_coalesce_map()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -3332,6 +3344,7 @@ fn write_coalesce_mark(key: &str, response_body: Vec<u8>, ttl_ms: u128) {
         CoalesceEntry {
             at: std::time::Instant::now(),
             ttl_ms,
+            body_hash,
             response_body,
         },
     );
@@ -5169,8 +5182,11 @@ mod tests {
         assert!(!watch.matches(&json!({"metadata":{"name":"etcd-cp-1"}})));
         assert!(Selectors::from_query("watch=true").is_empty());
 
-        write_coalesce_mark("test-key", b"{}".to_vec(), 60_000);
-        assert!(write_coalesce_cached_response("test-key").is_some());
+        let body = coalesce_body_hash(br#"{"metadata":{"name":"x"}}"#);
+        write_coalesce_mark("test-key", body, b"{}".to_vec(), 60_000);
+        assert!(write_coalesce_cached_response("test-key", Some(body)).is_some());
+        let changed = coalesce_body_hash(br#"{"metadata":{"name":"x"},"spec":{"nodeName":"n"}}"#);
+        assert!(write_coalesce_cached_response("test-key", Some(changed)).is_none());
         let _ = write_coalesce_gc();
 
         let mut list = json!({
