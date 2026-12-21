@@ -1268,16 +1268,7 @@ fn ready_nodes(client: &Client) -> Result<Vec<String>, ApiError> {
 }
 
 fn detect_host_ip(apiserver: std::net::SocketAddr) -> String {
-    if !apiserver.ip().is_loopback() {
-        if let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") {
-            if socket.connect(apiserver).is_ok() {
-                if let Ok(local) = socket.local_addr() {
-                    return local.ip().to_string();
-                }
-            }
-        }
-    }
-    "127.0.0.1".to_string()
+    crate::kubelet_sync::detect_node_ip(apiserver)
 }
 
 fn ensure_pvc_bindings(client: &Client) -> Result<usize, ApiError> {

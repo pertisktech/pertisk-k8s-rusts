@@ -182,17 +182,39 @@ fn detect_kernel_version() -> String {
         .unwrap_or_else(|_| "unknown".to_string())
 }
 
-fn detect_node_ip(apiserver: std::net::SocketAddr) -> String {
-    if !apiserver.ip().is_loopback() {
-        if let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") {
-            if socket.connect(apiserver).is_ok() {
-                if let Ok(local) = socket.local_addr() {
-                    return local.ip().to_string();
-                }
+pub(crate) fn detect_node_ip(apiserver: std::net::SocketAddr) -> String {
+    if apiserver.ip().is_loopback() {
+        return "127.0.0.1".to_string();
+    }
+    let Some(local) = route_source(apiserver) else {
+        return "127.0.0.1".to_string();
+    };
+    if local != apiserver.ip() {
+        return local.to_string();
+    }
+    // This node holds the API VIP (kube-vip adds it as a /32), so the route
+    // to it sources from the VIP itself. A neighbour in the same subnet
+    // resolves to the NIC's primary address instead.
+    // Neighbours that are themselves local (an LB IP) route from themselves.
+    if let std::net::IpAddr::V4(v4) = apiserver.ip() {
+        for flip in 1..8u32 {
+            let neighbour: std::net::IpAddr = std::net::Ipv4Addr::from(u32::from(v4) ^ flip).into();
+            let Some(primary) = route_source(std::net::SocketAddr::new(neighbour, apiserver.port())) else {
+                continue;
+            };
+            if primary != apiserver.ip() && primary != neighbour && !primary.is_loopback() {
+                return primary.to_string();
             }
         }
     }
-    "127.0.0.1".to_string()
+    local.to_string()
+}
+
+fn route_source(peer: std::net::SocketAddr) -> Option<std::net::IpAddr> {
+    let bind = if peer.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+    let socket = std::net::UdpSocket::bind(bind).ok()?;
+    socket.connect(peer).ok()?;
+    Some(socket.local_addr().ok()?.ip())
 }
 
 pub(crate) fn detect_node_ipv6() -> Option<String> {
