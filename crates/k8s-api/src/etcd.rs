@@ -146,6 +146,13 @@ pub(crate) struct Kv {
     pub mod_revision: u64,
 }
 
+/// Precondition for [`Client::put_if`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Expect {
+    Absent,
+    ModRevision(u64),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Endpoint {
     host: String,
@@ -370,6 +377,21 @@ impl Client {
                 revision_of(&body)
             }
         }
+    }
+
+    /// Put only if the key is still in the state the caller read. `Ok(None)`
+    /// means another writer got there first.
+    pub(crate) fn put_if(&self, key: &str, value: &[u8], expect: Expect) -> Result<Option<u64>, String> {
+        let message = encode_txn_put(key, value, expect);
+        let body = match &self.inner {
+            ClientInner::Local { db } => {
+                let mut db = db.lock().map_err(|e| e.to_string())?;
+                db.txn(&message)?
+            }
+            ClientInner::Remote { .. } => self.call("/etcdserverpb.KV/Txn", message)?,
+        };
+        let (succeeded, revision) = txn_outcome(&body)?;
+        Ok(succeeded.then_some(revision))
     }
 
     pub(crate) fn range_exact(&self, key: &str) -> Result<Option<Kv>, String> {
@@ -836,6 +858,7 @@ async fn serve_rpc(
                 "/etcdserverpb.KV/Put" => db.put(&message),
                 "/etcdserverpb.KV/Range" => db.range(&message),
                 "/etcdserverpb.KV/DeleteRange" => db.delete(&message),
+                "/etcdserverpb.KV/Txn" => db.txn(&message),
                 _ => Err(format!("unknown etcd method {path}")),
             }
         }
@@ -988,6 +1011,28 @@ impl Db {
                 let kv = encode_kv(k, val, record.mod_revision);
                 append_bytes(&mut out, 2, &kv);
             }
+        }
+        Ok(out)
+    }
+
+    /// The `Txn` subset the client sends: `EQUAL` compares on a key's
+    /// `create_revision` or `mod_revision`, then puts.
+    fn txn(&mut self, message: &[u8]) -> Result<Vec<u8>, String> {
+        let txn = decode_txn(message)?;
+        let succeeded = txn.compares.iter().all(|compare| {
+            let record = self.keys.get(&compare.key);
+            match compare.target {
+                CompareTarget::Create => record.map(|r| r.create_revision).unwrap_or(0) == compare.revision,
+                CompareTarget::Mod => record.map(|r| r.mod_revision).unwrap_or(0) == compare.revision,
+            }
+        });
+        let ops = if succeeded { &txn.success } else { &txn.failure };
+        for put in ops {
+            self.put(put)?;
+        }
+        let mut out = encode_header_message(self.revision);
+        if succeeded {
+            append_varint(&mut out, 2, 1);
         }
         Ok(out)
     }
@@ -1527,6 +1572,110 @@ async fn follow(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompareTarget {
+    Create,
+    Mod,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Compare {
+    key: String,
+    target: CompareTarget,
+    revision: u64,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Txn {
+    compares: Vec<Compare>,
+    /// Encoded `PutRequest`s.
+    success: Vec<Vec<u8>>,
+    failure: Vec<Vec<u8>>,
+}
+
+/// `TxnRequest { compare: [key's create_revision|mod_revision == n], success: [put] }`.
+fn encode_txn_put(key: &str, value: &[u8], expect: Expect) -> Vec<u8> {
+    // Compare: result=1 (EQUAL=0, omitted) target=2 key=3
+    // target_union: create_revision=5 | mod_revision=6
+    let (target, field, revision) = match expect {
+        Expect::Absent => (1, 5, 0),
+        Expect::ModRevision(revision) => (2, 6, revision),
+    };
+    let mut compare = Vec::new();
+    append_varint(&mut compare, 2, target);
+    append_bytes(&mut compare, 3, key.as_bytes());
+    // A oneof member is encoded even when zero.
+    append_varint(&mut compare, field, revision);
+    let mut op = Vec::new();
+    append_bytes(&mut op, 2, &encode_put(key, value));
+    let mut out = Vec::new();
+    append_bytes(&mut out, 1, &compare);
+    append_bytes(&mut out, 2, &op);
+    out
+}
+
+fn decode_txn(message: &[u8]) -> Result<Txn, String> {
+    let mut txn = Txn::default();
+    for (field, part) in read_fields(message)? {
+        let Field::Bytes(bytes) = part else { continue };
+        match field {
+            1 => {
+                let mut result = 0;
+                let mut target = 0;
+                let mut key = Vec::new();
+                let mut revision = None;
+                for (f, v) in read_fields(&bytes)? {
+                    match (f, v) {
+                        (1, Field::Varint(v)) => result = v,
+                        (2, Field::Varint(v)) => target = v,
+                        (3, Field::Bytes(b)) => key = b,
+                        (5 | 6, Field::Varint(v)) => revision = Some(v),
+                        _ => {}
+                    }
+                }
+                let target = match (target, result) {
+                    (1, 0) => CompareTarget::Create,
+                    (2, 0) => CompareTarget::Mod,
+                    _ => return Err(format!("unsupported txn compare target={target} result={result}")),
+                };
+                txn.compares.push(Compare {
+                    key: String::from_utf8(key).map_err(|_| "txn key is not utf-8".to_string())?,
+                    target,
+                    revision: revision.ok_or("txn compare has no revision")?,
+                });
+            }
+            2 | 3 => {
+                let mut put = None;
+                for (f, v) in read_fields(&bytes)? {
+                    match (f, v) {
+                        (2, Field::Bytes(b)) => put = Some(b),
+                        (_, Field::Bytes(_)) => return Err("only put requests are supported in txn".into()),
+                        _ => {}
+                    }
+                }
+                if let Some(put) = put {
+                    if field == 2 {
+                        txn.success.push(put);
+                    } else {
+                        txn.failure.push(put);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(txn)
+}
+
+/// `(succeeded, header.revision)` of a `TxnResponse`.
+fn txn_outcome(message: &[u8]) -> Result<(bool, u64), String> {
+    let revision = revision_of(message)?;
+    let succeeded = read_fields(message)?
+        .into_iter()
+        .any(|(field, value)| matches!((field, value), (2, Field::Varint(1))));
+    Ok((succeeded, revision))
+}
+
 fn encode_put(key: &str, value: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     append_bytes(&mut out, 1, key.as_bytes());
@@ -2022,6 +2171,33 @@ mod tests {
         }
         drop(server);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn txn_put_if_matches_etcd_compare_semantics() {
+        let txn = decode_txn(&encode_txn_put("/k", b"v", Expect::ModRevision(7))).unwrap();
+        assert_eq!(
+            txn.compares,
+            vec![Compare { key: "/k".into(), target: CompareTarget::Mod, revision: 7 }]
+        );
+        assert_eq!(txn.success, vec![encode_put("/k", b"v")]);
+        let absent = decode_txn(&encode_txn_put("/k", b"v", Expect::Absent)).unwrap();
+        assert_eq!(absent.compares[0].target, CompareTarget::Create);
+        assert_eq!(absent.compares[0].revision, 0);
+
+        for remote in [false, true] {
+            let (server, local) = ephemeral().unwrap();
+            let client = if remote { Client::connect(server.addr()).unwrap() } else { local };
+            let created = client.put_if("/k", b"1", Expect::Absent).unwrap().expect("absent");
+            assert_eq!(client.put_if("/k", b"x", Expect::Absent).unwrap(), None);
+            let updated = client
+                .put_if("/k", b"2", Expect::ModRevision(created))
+                .unwrap()
+                .expect("current revision");
+            assert_eq!(client.put_if("/k", b"3", Expect::ModRevision(created)).unwrap(), None, "stale");
+            let found = client.range_exact("/k").unwrap().unwrap();
+            assert_eq!((found.value, found.mod_revision), (b"2".to_vec(), updated));
+        }
     }
 
     #[test]

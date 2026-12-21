@@ -1043,14 +1043,11 @@ impl Store {
                 format!("unable to create new content in namespace {namespace} because it is being terminated"),
             );
         }
-        if requires_matching_resource_version(resource) {
+        // An update that carries a resourceVersion must carry the stored one,
+        // so concurrent writers get 409 instead of silently overwriting.
+        if let Some(existing) = &existing {
             let sent = object["metadata"]["resourceVersion"].as_str().unwrap_or("");
-            let current = existing.as_ref().map(|e| e.mod_revision.to_string());
-            let stale = match &current {
-                Some(current) => !sent.is_empty() && sent != current,
-                None => !sent.is_empty() && !create_only,
-            };
-            if stale {
+            if !sent.is_empty() && sent != existing.mod_revision.to_string() {
                 return conflict(resource, &name);
             }
         }
@@ -1096,8 +1093,18 @@ impl Store {
             Ok(bytes) => bytes,
             Err(err) => return status(400, err.to_string()),
         };
-        let revision = match self.etcd.put(&key, &bytes) {
-            Ok(revision) => revision,
+        // The write gate only serializes this apiserver; another one sharing
+        // etcd may have written since the read above.
+        let expect = match &existing {
+            Some(existing) => crate::etcd::Expect::ModRevision(existing.mod_revision),
+            None => crate::etcd::Expect::Absent,
+        };
+        let revision = match self.etcd.put_if(&key, &bytes, expect) {
+            Ok(Some(revision)) => revision,
+            Ok(None) if existing.is_none() && create_only => {
+                return status(409, format!("{} {name} already exists", resource.kind));
+            }
+            Ok(None) => return conflict(resource, &name),
             Err(err) => return etcd_status(err),
         };
         let action = if existing.is_some() { "MODIFIED" } else { "ADDED" };
@@ -3682,12 +3689,6 @@ fn status(code: u16, message: String) -> (u16, Vec<u8>) {
     )
 }
 
-/// Resources whose updates must carry the stored resourceVersion (when they
-/// send one) so concurrent writers get 409 instead of silently overwriting.
-fn requires_matching_resource_version(resource: Resource) -> bool {
-    resource.api_version == "coordination.k8s.io/v1" && resource.kind == "Lease"
-}
-
 /// The 409 client-go and kube-rs leader election recognise as a lost race.
 fn conflict(resource: Resource, name: &str) -> (u16, Vec<u8>) {
     let group = resource.api_version.split_once('/').map(|(g, _)| g).unwrap_or("");
@@ -4659,6 +4660,39 @@ mod tests {
         assert_eq!(deleted.object["data"]["k"], "2");
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert!(rx.try_recv().is_err(), "each change is delivered once");
+    }
+
+    #[test]
+    fn stale_resource_version_conflicts_across_apiservers() {
+        let (server, _local) = crate::etcd::ephemeral().unwrap();
+        let a = Store::connect(server.addr()).unwrap();
+        let b = Store::connect(server.addr()).unwrap();
+        let (code, created) = a.handle(
+            "POST",
+            "/api/v1/namespaces/default/configmaps",
+            br#"{"metadata":{"name":"cm"},"data":{"k":"1"}}"#,
+        );
+        assert_eq!(code, 201);
+        let created: Value = serde_json::from_slice(&created).unwrap();
+        let read = created["metadata"]["resourceVersion"].as_str().unwrap().to_string();
+
+        let (code, _) = b.handle(
+            "PUT",
+            "/api/v1/namespaces/default/configmaps/cm",
+            format!(r#"{{"metadata":{{"name":"cm","resourceVersion":"{read}"}},"data":{{"k":"b"}}}}"#).as_bytes(),
+        );
+        assert_eq!(code, 200);
+        let (code, body) = a.handle(
+            "PUT",
+            "/api/v1/namespaces/default/configmaps/cm",
+            format!(r#"{{"metadata":{{"name":"cm","resourceVersion":"{read}"}},"data":{{"k":"a"}}}}"#).as_bytes(),
+        );
+        assert_eq!(code, 409, "{}", String::from_utf8_lossy(&body));
+        let status: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status["reason"], "Conflict");
+        let (_, body) = a.handle("GET", "/api/v1/namespaces/default/configmaps/cm", b"");
+        let current: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(current["data"]["k"], "b");
     }
 
     #[test]
