@@ -460,6 +460,7 @@ impl Client {
         Ok(WatchProxyStream {
             status,
             stream,
+            _send_request: send_request,
             _endpoint: endpoint,
             _drive: drive_task,
         })
@@ -1055,6 +1056,9 @@ pub(crate) enum WatchNote {
 pub(crate) struct WatchProxyStream {
     pub status: u16,
     stream: h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    /// h3 closes the connection (H3_NO_ERROR) once the last `SendRequest` is
+    /// dropped, which cut every proxied watch short.
+    _send_request: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
     _endpoint: quinn::Endpoint,
     _drive: tokio::task::JoinHandle<()>,
 }
