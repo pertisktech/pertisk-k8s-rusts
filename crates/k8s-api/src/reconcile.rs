@@ -356,6 +356,9 @@ pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiE
         let name = pod["metadata"]["name"].as_str().unwrap_or("pod").to_string();
         if pod["metadata"]["deletionTimestamp"].is_string() {
             crate::cri::stop_pod(&ns, &name);
+            // Containers are down: finish the graceful delete like upstream's kubelet.
+            let path = format!("/api/v1/namespaces/{ns}/pods/{name}?gracePeriodSeconds=0");
+            let _ = client.request("DELETE", &path, &[], std::time::Duration::from_secs(5));
             continue;
         }
         let phase_running = pod["status"]["phase"].as_str() == Some("Running")

@@ -1000,6 +1000,12 @@ impl Store {
         if !create_only && existing.is_none() && !sent_version.is_empty() {
             return status(404, format!("{} {name} not found", resource.kind));
         }
+        if resource.namespaced && existing.is_none() && self.namespace_terminating(&namespace) {
+            return status(
+                403,
+                format!("unable to create new content in namespace {namespace} because it is being terminated"),
+            );
+        }
         if requires_matching_resource_version(resource) {
             let sent = object["metadata"]["resourceVersion"].as_str().unwrap_or("");
             let current = existing.as_ref().map(|e| e.mod_revision.to_string());
@@ -1069,6 +1075,92 @@ impl Store {
             write_coalesce_mark(&coalesce_key, out.1.clone(), write_coalesce_ms(resource));
         }
         out
+    }
+
+    fn namespace_terminating(&self, namespace: &str) -> bool {
+        self.etcd
+            .range_exact(&format!("/registry/namespaces/{namespace}"))
+            .ok()
+            .flatten()
+            .and_then(|found| serde_json::from_slice::<Value>(&found.value).ok())
+            .is_some_and(|ns| ns["metadata"]["deletionTimestamp"].is_string())
+    }
+
+    /// Delete everything in a namespace being deleted. Pods bound to a node
+    /// get a graceful delete so the kubelet stops their containers first (and
+    /// are forced once the grace period is long past); returns how many pods
+    /// are still shutting down.
+    fn purge_namespace(&self, namespace: &str) -> usize {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut resources: Vec<Resource> = RESOURCES.to_vec();
+        resources.extend(dynamic_crds().lock().unwrap_or_else(|e| e.into_inner()).iter().copied());
+        let mut seen = std::collections::HashSet::new();
+        let mut remaining = 0usize;
+        for resource in resources.into_iter().filter(|r| r.namespaced) {
+            let prefix = format!("/registry/{}/{namespace}/", resource.plural);
+            if !seen.insert(prefix.clone()) {
+                continue;
+            }
+            let Ok(found) = self.etcd.range_prefix(&prefix) else {
+                continue;
+            };
+            for item in found {
+                let Ok(mut object) = serde_json::from_slice::<Value>(&item.value) else {
+                    continue;
+                };
+                let Some(name) = object["metadata"]["name"].as_str().map(str::to_string) else {
+                    continue;
+                };
+                if resource.kind == "Pod" && object["spec"]["nodeName"].as_str().is_some_and(|n| !n.is_empty()) {
+                    let grace = object["metadata"]["deletionGracePeriodSeconds"].as_u64().unwrap_or(30);
+                    match object["metadata"]["deletionTimestamp"]
+                        .as_str()
+                        .and_then(crate::kubectl::parse_rfc3339_secs)
+                    {
+                        None => {
+                            object["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
+                            object["metadata"]["deletionGracePeriodSeconds"] = json!(grace);
+                            let _ = self.persist_object(resource, namespace, &name, object);
+                            remaining += 1;
+                            continue;
+                        }
+                        Some(since) if now < since + grace + 60 => {
+                            remaining += 1;
+                            continue;
+                        }
+                        Some(_) => {}
+                    }
+                }
+                if self.etcd.delete(&storage_key(resource, namespace, &name)).unwrap_or(false) {
+                    self.publish("DELETED", &stamp(object, item.mod_revision));
+                }
+            }
+        }
+        remaining
+    }
+
+    /// Namespace finalizer: purge terminating namespaces and remove each one
+    /// once its last pod is gone.
+    pub(crate) fn finalize_namespaces(&self) {
+        let Ok(found) = self.etcd.range_prefix("/registry/namespaces/") else {
+            return;
+        };
+        for item in found {
+            let Ok(ns) = serde_json::from_slice::<Value>(&item.value) else {
+                continue;
+            };
+            let Some(name) = ns["metadata"]["name"].as_str() else {
+                continue;
+            };
+            if ns["metadata"]["deletionTimestamp"].is_string() && self.purge_namespace(name) == 0 {
+                if self.etcd.delete(&format!("/registry/namespaces/{name}")).unwrap_or(false) {
+                    self.publish("DELETED", &stamp(ns.clone(), item.mod_revision));
+                }
+            }
+        }
     }
 
     fn ensure_namespace(&self, namespace: &str) -> Result<Option<Value>, String> {
@@ -1213,6 +1305,22 @@ impl Store {
             Ok(None) => return status(404, format!("{} {name} not found", resource.kind)),
             Err(err) => return etcd_status(err),
         };
+        if resource.kind == "Namespace" && resource.api_version == "v1" {
+            if PROTECTED_NAMESPACES.contains(&name) {
+                return status(403, format!("namespace {name} may not be deleted"));
+            }
+            if self.purge_namespace(name) > 0 {
+                if object["metadata"]["deletionTimestamp"].is_null() {
+                    object["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
+                    object["spec"]["finalizers"] = json!(["kubernetes"]);
+                    object["status"]["phase"] = json!("Terminating");
+                    if let Ok(updated) = self.persist_object(resource, "", name, object.clone()) {
+                        object = updated;
+                    }
+                }
+                return json_response(200, &object);
+            }
+        }
         // Pods: honor gracePeriodSeconds when set; shorter grace on re-delete (1.38).
         // No grace query keeps hard-delete (prior behavior / test compatibility).
         if resource.kind == "Pod" {
@@ -1225,7 +1333,7 @@ impl Store {
                     .as_i64()
                     .unwrap_or(30);
                 let grace = grace_opt.unwrap_or(prev).max(0);
-                if grace < prev {
+                if grace > 0 && grace < prev {
                     object["metadata"]["deletionGracePeriodSeconds"] = json!(grace);
                     match self.persist_object(resource, namespace, name, object) {
                         Ok(updated) => {
@@ -2621,6 +2729,8 @@ fn unix_secs_rfc3339_frac(secs: i64, micros: bool) -> String {
         format!("{y:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
     }
 }
+
+const PROTECTED_NAMESPACES: &[&str] = &["default", "kube-system", "kube-public", "kube-node-lease"];
 
 fn storage_key(resource: Resource, namespace: &str, name: &str) -> String {
     if resource.namespaced {
@@ -4622,6 +4732,38 @@ mod tests {
         assert_eq!(code, 200);
         let listed: Value = serde_json::from_slice(&listed).unwrap();
         assert_eq!(listed["items"][0]["metadata"]["name"], "cov-w1");
+    }
+
+    #[test]
+    fn deleting_a_namespace_removes_its_contents_then_itself() {
+        let store = Store::default();
+        let put = |path: &str, body: &str| store.handle("PUT", path, body.as_bytes()).0;
+        assert_eq!(put("/api/v1/namespaces/gone", r#"{"metadata":{"name":"gone"}}"#), 201);
+        put("/api/v1/namespaces/gone/configmaps/cfg", r#"{"metadata":{"name":"cfg"},"data":{"a":"b"}}"#);
+        put("/api/v1/namespaces/gone/pods/bound", r#"{"metadata":{"name":"bound"},"spec":{"nodeName":"worker"}}"#);
+        put("/api/v1/namespaces/gone/pods/pending", r#"{"metadata":{"name":"pending"},"spec":{}}"#);
+        put("/api/v1/namespaces/kept/configmaps/cfg", r#"{"metadata":{"name":"cfg"}}"#);
+
+        let (code, body) = store.handle("DELETE", "/api/v1/namespaces/gone", b"");
+        assert_eq!(code, 200);
+        let ns: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(ns["status"]["phase"], "Terminating");
+        assert_eq!(store.handle("GET", "/api/v1/namespaces/gone/configmaps/cfg", b"").0, 404);
+        assert_eq!(store.handle("GET", "/api/v1/namespaces/gone/pods/pending", b"").0, 404);
+        let (_, pod) = store.handle("GET", "/api/v1/namespaces/gone/pods/bound", b"");
+        let pod: Value = serde_json::from_slice(&pod).unwrap();
+        assert!(pod["metadata"]["deletionTimestamp"].is_string());
+        assert_eq!(put("/api/v1/namespaces/gone/configmaps/new", r#"{"metadata":{"name":"new"}}"#), 403);
+        assert_eq!(store.handle("GET", "/api/v1/namespaces/kept/configmaps/cfg", b"").0, 200);
+
+        store.finalize_namespaces();
+        assert_eq!(store.handle("GET", "/api/v1/namespaces/gone", b"").0, 200);
+        store.handle("DELETE", "/api/v1/namespaces/gone/pods/bound?gracePeriodSeconds=0", b"");
+        store.finalize_namespaces();
+        assert_eq!(store.handle("GET", "/api/v1/namespaces/gone", b"").0, 404);
+
+        put("/api/v1/namespaces/kube-system", r#"{"metadata":{"name":"kube-system"}}"#);
+        assert_eq!(store.handle("DELETE", "/api/v1/namespaces/kube-system", b"").0, 403);
     }
 
     #[test]

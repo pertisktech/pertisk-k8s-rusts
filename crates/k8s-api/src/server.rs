@@ -198,9 +198,14 @@ pub fn spawn_background_with_tcp(
                     let mut slow =
                         tokio::time::interval(std::time::Duration::from_secs(30));
                     let mut slow_ticks = 0u64;
+                    let mut ticks = 0u64;
                     loop {
                         tokio::select! {
                             _ = tick.tick() => {
+                                ticks += 1;
+                                if ticks % 5 == 0 {
+                                    reap_service.store.finalize_namespaces();
+                                }
                                 reap_service.store.reap_closed_watchers();
                                 crate::store::write_coalesce_gc();
                                 // Drop finished exec sessions clients abandoned without Close.
