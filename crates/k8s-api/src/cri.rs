@@ -273,7 +273,14 @@ fn start_cri(namespace: &str, pod_name: &str, pod: &Value, image: &str, cname: &
     }
     let uid = pod["metadata"]["uid"].as_str().unwrap_or(pod_name);
     let host_network = pod["spec"]["hostNetwork"].as_bool().unwrap_or(false);
-    let use_cni = !host_network && has_cni_config();
+    if !host_network && !has_cni_config() {
+        // Upstream NetworkPluginNotReady: wait for the CNI (e.g. kcni's DaemonSet)
+        // instead of starting the pod without a network.
+        return StartOutcome::CreateError(
+            "network is not ready: no CNI configuration in /etc/cni/net.d".into(),
+        );
+    }
+    let use_cni = !host_network;
     let privileged_sandbox = pod_needs_privileged_sandbox(pod);
     // Write CRI logs into the kubelet layout so hostPath mounts of
     // `/var/log/pods` (promtail, etc.) see real files — not dangling

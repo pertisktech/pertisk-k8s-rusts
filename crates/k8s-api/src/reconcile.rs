@@ -583,8 +583,9 @@ pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiE
         };
         let ready_str = if probe_ready { "True" } else { "False" };
         pod["status"]["phase"] = json!(phase);
-        // Fall back only when CNI has not assigned an address yet.
-        if ip.is_empty() && !host_network {
+        // Synthetic addresses only without a container runtime (simulation); a real
+        // node must never publish an IP no sandbox owns, or Services route nowhere.
+        if ip.is_empty() && !host_network && crate::cri::host_runtime().is_none() {
             ip = pod_ip(&name);
         }
         pod["status"]["podIP"] = json!(ip);
