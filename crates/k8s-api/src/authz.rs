@@ -516,6 +516,50 @@ fn bindings_allow(store: &Store, username: &str, groups: &[String], attrs: &Attr
     )
 }
 
+/// Bumped by the store's fan-out whenever a Role, ClusterRole, RoleBinding or
+/// ClusterRoleBinding changes on any apiserver, so the cache below drops at once.
+static RBAC_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn note_rbac_change(object: &Value) {
+    if matches!(
+        object["kind"].as_str(),
+        Some("Role" | "ClusterRole" | "RoleBinding" | "ClusterRoleBinding")
+    ) {
+        RBAC_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// RBAC object (or list) at `path`, parsed. Every authorized request read the
+/// ClusterRoleBinding list and each bound role straight from etcd: ~1300 etcd
+/// Range/s on mk-lab-p8 for ~10 req/s. Cached per store until any RBAC object
+/// changes, with a TTL as a backstop.
+fn rbac_get(store: &Store, path: &str) -> Option<std::sync::Arc<Value>> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    type Entry = (Instant, u64, Option<Arc<Value>>);
+    static CACHE: OnceLock<Mutex<HashMap<(usize, String), Entry>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let generation = RBAC_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
+    let key = (store as *const Store as usize, path.to_string());
+    if let Some((at, seen, value)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        if *seen == generation && at.elapsed() < Duration::from_secs(30) {
+            return value.clone();
+        }
+    }
+    let (status, body) = store.handle("GET", path, b"");
+    let value = (status == 200)
+        .then(|| serde_json::from_slice::<Value>(&body).ok())
+        .flatten()
+        .map(Arc::new);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 4096 {
+        guard.clear();
+    }
+    guard.insert(key, (Instant::now(), generation, value.clone()));
+    value
+}
+
 fn list_allows(
     store: &Store,
     path: &str,
@@ -524,11 +568,7 @@ fn list_allows(
     attrs: &Attrs,
     only_namespace: Option<&str>,
 ) -> bool {
-    let (status, body) = store.handle("GET", path, b"");
-    if status != 200 {
-        return false;
-    }
-    let Ok(list) = serde_json::from_slice::<Value>(&body) else {
+    let Some(list) = rbac_get(store, path) else {
         return false;
     };
     let Some(items) = list["items"].as_array() else {
@@ -582,11 +622,7 @@ fn role_allows(store: &Store, role_ref: &Value, binding_namespace: &str, attrs: 
         }
         _ => return false,
     };
-    let (status, body) = store.handle("GET", &path, b"");
-    if status != 200 {
-        return false;
-    }
-    let Ok(role) = serde_json::from_slice::<Value>(&body) else {
+    let Some(role) = rbac_get(store, &path) else {
         return false;
     };
     role["rules"].as_array().is_some_and(|rules| {
@@ -1188,6 +1224,26 @@ mod tests {
             "",
             b""
         ));
+
+        // RBAC reads are cached; a change must apply to the next request.
+        let get_pods = |store: &Store| {
+            allowed(store, user, &groups, "GET", "/api/v1/namespaces/default/pods/p", "", b"")
+        };
+        let (code, body) = store.handle(
+            "PUT",
+            "/apis/rbac.authorization.k8s.io/v1/clusterroles/dev-pods",
+            br#"{"metadata":{"name":"dev-pods"},"rules":[{"apiGroups":[""],"resources":["pods"],"verbs":["list"]}]}"#,
+        );
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        assert!(!get_pods(&store), "narrowed role applies at once");
+        store.handle(
+            "PUT",
+            "/apis/rbac.authorization.k8s.io/v1/clusterroles/dev-pods",
+            br#"{"metadata":{"name":"dev-pods"},"rules":[{"apiGroups":[""],"resources":["pods"],"verbs":["get","list"]}]}"#,
+        );
+        assert!(get_pods(&store));
+        store.handle("DELETE", "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/devs", b"");
+        assert!(!get_pods(&store), "revoked binding applies at once");
     }
 
     #[test]

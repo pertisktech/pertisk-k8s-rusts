@@ -232,12 +232,7 @@ pub fn stop_pod(namespace: &str, pod_name: &str) {
     };
     let cname = format!("k8s-{namespace}-{pod_name}");
     match host.runtime {
-        Runtime::CriO | Runtime::Containerd => {
-            if let Some(pod_id) = existing_sandbox(namespace, pod_name) {
-                let _ = run_ok("crictl", &["stopp", &pod_id]);
-                let _ = run_ok("crictl", &["rmp", "-f", &pod_id]);
-            }
-        }
+        Runtime::CriO | Runtime::Containerd => remove_sandboxes_named(namespace, pod_name),
         Runtime::Podman => {
             let _ = run_ok("podman", &["rm", "-f", &cname]);
         }
@@ -333,16 +328,17 @@ fn start_cri(namespace: &str, pod_name: &str, pod: &Value, image: &str, cname: &
     // privileged sandbox for privileged containers, and hostNetwork pods must
     // not keep a prior CNI (POD-network) sandbox — otherwise Promtail etc. stay
     // unreachable on the host and cannot reach the apiserver.
-    if let Some(old) = existing_sandbox(namespace, pod_name) {
-        let priv_mismatch = privileged_sandbox && !sandbox_is_privileged(&old);
-        let net_mismatch = sandbox_uses_pod_network(&old) != use_cni;
+    let mut reuse = reusable_sandbox(namespace, pod_name, uid);
+    if let Some(old) = reuse.as_deref() {
+        let priv_mismatch = privileged_sandbox && !sandbox_is_privileged(old);
+        let net_mismatch = sandbox_uses_pod_network(old) != use_cni;
         if priv_mismatch || net_mismatch {
-            let _ = run_ok("crictl", &["stopp", &old]);
-            let _ = run_ok("crictl", &["rmp", "-f", &old]);
+            let _ = run_ok("crictl", &["stopp", old]);
+            let _ = run_ok("crictl", &["rmp", "-f", old]);
+            reuse = None;
         }
     }
-    let Some(pod_id) = existing_sandbox(namespace, pod_name)
-        .or_else(|| run_pod_sandbox(&sandbox_path))
+    let Some(pod_id) = reuse.or_else(|| run_pod_sandbox(&sandbox_path))
     else {
         let detail = capture_err("crictl", &["runp", &sandbox_path.to_string_lossy()]);
         return StartOutcome::CreateError(format!("crictl runp failed: {detail}"));
@@ -1651,28 +1647,85 @@ pub fn run_probe(probe: &Value, container: &Value, pod_ip: &str) -> bool {
     true
 }
 
+/// A CRI pod sandbox as reported by `crictl pods -o json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PodSandbox {
+    id: String,
+    uid: String,
+    ready: bool,
+}
+
+/// Sandboxes whose metadata name and namespace match exactly. `crictl pods
+/// --name` is a regex filter, so `web-1` would also list `web-10`.
+fn pod_sandboxes(namespace: &str, pod_name: &str) -> Vec<PodSandbox> {
+    let mut args = vec!["pods", "--name", pod_name, "-o", "json"];
+    if !namespace.is_empty() {
+        args.extend_from_slice(&["--namespace", namespace]);
+    }
+    let Ok(out) = Command::new("crictl").args(&args).output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_pod_sandboxes(&out.stdout, namespace, pod_name)
+}
+
+fn parse_pod_sandboxes(json: &[u8], namespace: &str, pod_name: &str) -> Vec<PodSandbox> {
+    let Ok(v) = serde_json::from_slice::<Value>(json) else {
+        return Vec::new();
+    };
+    v["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| {
+            item["metadata"]["name"].as_str() == Some(pod_name)
+                && (namespace.is_empty() || item["metadata"]["namespace"].as_str() == Some(namespace))
+        })
+        .filter_map(|item| {
+            Some(PodSandbox {
+                id: item["id"].as_str()?.to_string(),
+                uid: item["metadata"]["uid"].as_str().unwrap_or("").to_string(),
+                ready: item["state"].as_str() == Some("SANDBOX_READY"),
+            })
+        })
+        .collect()
+}
+
+/// The Ready sandbox for a pod name. A NotReady sandbox has been stopped and its
+/// CNI network torn down, so its last IP must not be reported or reused.
 fn existing_sandbox(namespace: &str, pod_name: &str) -> Option<String> {
-    // Prefer Ready; fall back to NotReady so a stale reservation is reused
-    // instead of failing runp with "name is reserved".
-    capture(
-        "crictl",
-        &["pods", "--name", pod_name, "--namespace", namespace, "--state", "ready", "-q"],
-    )
-    .or_else(|| {
-        capture(
-            "crictl",
-            &[
-                "pods",
-                "--name",
-                pod_name,
-                "--namespace",
-                namespace,
-                "--state",
-                "notready",
-                "-q",
-            ],
-        )
-    })
+    pod_sandboxes(namespace, pod_name)
+        .into_iter()
+        .find(|sb| sb.ready)
+        .map(|sb| sb.id)
+}
+
+/// Keep only a Ready sandbox owned by `uid` and remove every other sandbox with
+/// this pod name. Reusing a NotReady sandbox, or one left by an earlier pod of
+/// the same name, skips `runp`, so CNI ADD never runs and the containers start
+/// in a network namespace with no interfaces.
+fn reusable_sandbox(namespace: &str, pod_name: &str, uid: &str) -> Option<String> {
+    let (keep, remove) = split_reusable(pod_sandboxes(namespace, pod_name), uid);
+    for sb in remove {
+        let _ = run_ok("crictl", &["stopp", &sb.id]);
+        let _ = run_ok("crictl", &["rmp", "-f", &sb.id]);
+    }
+    keep.map(|sb| sb.id)
+}
+
+fn split_reusable(sandboxes: Vec<PodSandbox>, uid: &str) -> (Option<PodSandbox>, Vec<PodSandbox>) {
+    let mut keep = None;
+    let mut remove = Vec::new();
+    for sb in sandboxes {
+        if keep.is_none() && sb.ready && sb.uid == uid {
+            keep = Some(sb);
+        } else {
+            remove.push(sb);
+        }
+    }
+    (keep, remove)
 }
 
 /// `crictl runp`, clearing a stale sandbox name reservation once on conflict.
@@ -1703,22 +1756,9 @@ fn run_pod_sandbox(sandbox_path: &Path) -> Option<String> {
 }
 
 fn remove_sandboxes_named(namespace: &str, pod_name: &str) {
-    for state in ["ready", "notready"] {
-        let mut args = vec!["pods", "--name", pod_name, "--state", state, "-q"];
-        if !namespace.is_empty() {
-            args.extend_from_slice(&["--namespace", namespace]);
-        }
-        let out = Command::new("crictl").args(&args).output();
-        let Ok(out) = out else {
-            continue;
-        };
-        for id in String::from_utf8_lossy(&out.stdout).lines() {
-            let id = id.trim();
-            if !id.is_empty() {
-                let _ = run_ok("crictl", &["stopp", id]);
-                let _ = run_ok("crictl", &["rmp", "-f", id]);
-            }
-        }
+    for sb in pod_sandboxes(namespace, pod_name) {
+        let _ = run_ok("crictl", &["stopp", &sb.id]);
+        let _ = run_ok("crictl", &["rmp", "-f", &sb.id]);
     }
 }
 
@@ -2755,6 +2795,53 @@ fn capture_err(bin: &str, args: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sb(id: &str, uid: &str, ready: bool) -> PodSandbox {
+        PodSandbox {
+            id: id.into(),
+            uid: uid.into(),
+            ready,
+        }
+    }
+
+    #[test]
+    fn parse_pod_sandboxes_matches_exact_name_and_namespace() {
+        let out = json!({"items": [
+            {"id": "a", "metadata": {"name": "web-1", "namespace": "ns", "uid": "u1"}, "state": "SANDBOX_READY"},
+            {"id": "b", "metadata": {"name": "web-10", "namespace": "ns", "uid": "u2"}, "state": "SANDBOX_READY"},
+            {"id": "c", "metadata": {"name": "web-1", "namespace": "other", "uid": "u3"}, "state": "SANDBOX_READY"},
+            {"id": "d", "metadata": {"name": "web-1", "namespace": "ns", "uid": "u0"}, "state": "SANDBOX_NOTREADY"}
+        ]});
+        let got = parse_pod_sandboxes(out.to_string().as_bytes(), "ns", "web-1");
+        assert_eq!(got, vec![sb("a", "u1", true), sb("d", "u0", false)]);
+    }
+
+    #[test]
+    fn parse_pod_sandboxes_tolerates_bad_output() {
+        assert!(parse_pod_sandboxes(b"not json", "ns", "web-1").is_empty());
+        assert!(parse_pod_sandboxes(b"{}", "ns", "web-1").is_empty());
+    }
+
+    #[test]
+    fn reuses_ready_sandbox_of_same_pod() {
+        let (keep, remove) = split_reusable(vec![sb("a", "u1", true)], "u1");
+        assert_eq!(keep, Some(sb("a", "u1", true)));
+        assert!(remove.is_empty());
+    }
+
+    #[test]
+    fn notready_sandbox_is_recreated() {
+        let (keep, remove) = split_reusable(vec![sb("a", "u1", false)], "u1");
+        assert_eq!(keep, None);
+        assert_eq!(remove, vec![sb("a", "u1", false)]);
+    }
+
+    #[test]
+    fn sandbox_of_previous_pod_with_same_name_is_removed() {
+        let (keep, remove) = split_reusable(vec![sb("old", "u0", true), sb("new", "u1", true)], "u1");
+        assert_eq!(keep, Some(sb("new", "u1", true)));
+        assert_eq!(remove, vec![sb("old", "u0", true)]);
+    }
 
     #[test]
     fn host_pid_sets_node_pid_namespace() {

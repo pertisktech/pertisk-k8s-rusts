@@ -158,13 +158,21 @@ enum Command {
         namespace: String,
         pod: String,
     },
-    /// Copy bytes to a port on the kubelet host that owns the pod.
+    /// Forward local ports to a pod, or to a pod selected by a service or workload.
     PortForward {
         #[arg(short = 'n', long, default_value = "default")]
         namespace: String,
-        pod: String,
-        /// LOCAL:REMOTE, or a single port used for both.
-        ports: String,
+        /// TYPE/NAME (pod, service, deployment, replicaset, statefulset, daemonset) or a pod name.
+        resource: String,
+        /// [LOCAL:]REMOTE pairs. A single port is used for both; `:REMOTE` picks a free local port.
+        #[arg(required = true)]
+        ports: Vec<String>,
+        /// Local addresses to listen on, comma separated.
+        #[arg(long, value_delimiter = ',', default_value = "localhost")]
+        address: Vec<String>,
+        /// Accepted for kubectl compatibility.
+        #[arg(long = "pod-running-timeout")]
+        pod_running_timeout: Option<String>,
     },
     /// Run a command in a pod via the apiserver, which proxies it to kubelet.
     Exec {
@@ -461,18 +469,13 @@ fn main() {
         }
         Command::PortForward {
             namespace,
-            pod,
+            resource,
             ports,
+            address,
+            pod_running_timeout: _,
         } => {
-            let (local, remote) = match parse_forward(&ports) {
-                Ok(ports) => ports,
-                Err(err) => {
-                    eprintln!("kubectl: {err}");
-                    std::process::exit(1);
-                }
-            };
-            if let Err(err) = listen_forward(&kubeconfig, &namespace, &pod, local, remote) {
-                eprintln!("kubectl: {err}");
+            if let Err(err) = port_forward(&kubeconfig, &namespace, &resource, &ports, &address) {
+                eprintln!("error: {err}");
                 std::process::exit(1);
             }
             return;
@@ -623,62 +626,336 @@ fn parse_literals(items: &[String]) -> Result<Vec<(String, String)>, k8s_api::Ap
         .collect()
 }
 
-fn parse_forward(spec: &str) -> Result<(u16, u16), String> {
-    if let Some((local, remote)) = spec.split_once(':') {
-        Ok((
-            local.parse().map_err(|err: std::num::ParseIntError| format!("local port: {err}"))?,
-            remote.parse().map_err(|err: std::num::ParseIntError| format!("remote port: {err}"))?,
-        ))
-    } else {
-        let port = spec
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalPort {
+    /// A bare spec: listen on the number given (or the resolved remote port for a name).
+    Same,
+    /// `:REMOTE` or `0:REMOTE`: let the OS pick.
+    Any,
+    Port(u16),
+}
+
+fn parse_forward(spec: &str) -> Result<(LocalPort, String), String> {
+    let (local, remote) = match spec.split_once(':') {
+        Some(("", remote)) => (LocalPort::Any, remote),
+        Some((local, remote)) => {
+            let port: u16 = local
+                .parse()
+                .map_err(|_| format!("invalid local port {local:?} in {spec:?}"))?;
+            (if port == 0 { LocalPort::Any } else { LocalPort::Port(port) }, remote)
+        }
+        None => (LocalPort::Same, spec),
+    };
+    if remote.is_empty() || remote == "0" {
+        return Err(format!("invalid remote port in {spec:?}"));
+    }
+    if remote.parse::<u16>().is_err() && !remote.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err(format!("invalid remote port {remote:?} in {spec:?}"));
+    }
+    Ok((local, remote.to_string()))
+}
+
+fn listen_addresses(addresses: &[String]) -> Result<Vec<std::net::IpAddr>, String> {
+    let mut out = Vec::new();
+    for raw in addresses.iter().map(|a| a.trim()).filter(|a| !a.is_empty()) {
+        if raw == "localhost" {
+            out.push(std::net::Ipv4Addr::LOCALHOST.into());
+            out.push(std::net::Ipv6Addr::LOCALHOST.into());
+            continue;
+        }
+        let ip = raw
             .parse()
-            .map_err(|err: std::num::ParseIntError| format!("port: {err}"))?;
-        Ok((port, port))
+            .map_err(|_| format!("{raw} is not a valid IP address or localhost"))?;
+        out.push(ip);
+    }
+    if out.is_empty() {
+        out.push(std::net::Ipv4Addr::LOCALHOST.into());
+    }
+    out.dedup();
+    Ok(out)
+}
+
+fn workload_path(namespace: &str, kind: &str, name: &str) -> Option<(String, &'static str)> {
+    let (path, kind) = match kind.to_ascii_lowercase().as_str() {
+        "pod" | "pods" | "po" => (format!("/api/v1/namespaces/{namespace}/pods/{name}"), "pod"),
+        "service" | "services" | "svc" => {
+            (format!("/api/v1/namespaces/{namespace}/services/{name}"), "service")
+        }
+        "deployment" | "deployments" | "deploy" => {
+            (format!("/apis/apps/v1/namespaces/{namespace}/deployments/{name}"), "workload")
+        }
+        "replicaset" | "replicasets" | "rs" => {
+            (format!("/apis/apps/v1/namespaces/{namespace}/replicasets/{name}"), "workload")
+        }
+        "statefulset" | "statefulsets" | "sts" => {
+            (format!("/apis/apps/v1/namespaces/{namespace}/statefulsets/{name}"), "workload")
+        }
+        "daemonset" | "daemonsets" | "ds" => {
+            (format!("/apis/apps/v1/namespaces/{namespace}/daemonsets/{name}"), "workload")
+        }
+        _ => return None,
+    };
+    Some((path, kind))
+}
+
+fn selector_matches(selector: &serde_json::Value, labels: &serde_json::Value) -> bool {
+    let label = |key: &str| labels.get(key).and_then(|v| v.as_str());
+    let labels_ok = selector["matchLabels"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .all(|(key, want)| label(key) == want.as_str());
+    let expressions_ok = selector
+        .get("matchExpressions")
+        .and_then(|e| e.as_array())
+        .into_iter()
+        .flatten()
+        .all(|expr| {
+            let key = expr["key"].as_str().unwrap_or_default();
+            let values: Vec<&str> = expr["values"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str())
+                .collect();
+            match expr["operator"].as_str().unwrap_or_default() {
+                "In" => label(key).is_some_and(|v| values.contains(&v)),
+                "NotIn" => !label(key).is_some_and(|v| values.contains(&v)),
+                "Exists" => label(key).is_some(),
+                "DoesNotExist" => label(key).is_none(),
+                _ => false,
+            }
+        });
+    labels_ok && expressions_ok
+}
+
+fn pick_pod(pods: &serde_json::Value, selector: &serde_json::Value) -> Option<serde_json::Value> {
+    let mut matching: Vec<&serde_json::Value> = pods["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|pod| pod["metadata"]["deletionTimestamp"].is_null())
+        .filter(|pod| selector_matches(selector, &pod["metadata"]["labels"]))
+        .collect();
+    matching.sort_by_key(|pod| {
+        (
+            pod["status"]["phase"].as_str() != Some("Running"),
+            pod["metadata"]["name"].as_str().unwrap_or_default().to_string(),
+        )
+    });
+    matching.first().map(|pod| (*pod).clone())
+}
+
+fn container_port(pod: &serde_json::Value, name: &str) -> Option<u16> {
+    pod["spec"]["containers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|c| c["ports"].as_array().into_iter().flatten())
+        .find(|p| p["name"].as_str() == Some(name))
+        .and_then(|p| p["containerPort"].as_u64())
+        .and_then(|p| u16::try_from(p).ok())
+}
+
+/// Map REMOTE to a pod port: through the service's targetPort when forwarding to a service,
+/// and through named container ports otherwise.
+fn resolve_remote_port(
+    pod: &serde_json::Value,
+    service: Option<&serde_json::Value>,
+    remote: &str,
+) -> Result<u16, String> {
+    let pod_name = pod["metadata"]["name"].as_str().unwrap_or_default();
+    let Some(service) = service else {
+        return remote
+            .parse()
+            .ok()
+            .or_else(|| container_port(pod, remote))
+            .ok_or_else(|| format!("pod {pod_name} does not have a named port {remote:?}"));
+    };
+    let svc_name = service["metadata"]["name"].as_str().unwrap_or_default();
+    let port = service["spec"]["ports"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|p| {
+            p["name"].as_str() == Some(remote)
+                || remote.parse::<u64>().ok().is_some_and(|n| p["port"].as_u64() == Some(n))
+        })
+        .ok_or_else(|| format!("Service {svc_name} does not have a service port {remote}"))?;
+    match &port["targetPort"] {
+        serde_json::Value::Number(n) => n
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .ok_or_else(|| format!("Service {svc_name} has an invalid targetPort {n}")),
+        serde_json::Value::String(name) => name
+            .parse()
+            .ok()
+            .or_else(|| container_port(pod, name))
+            .ok_or_else(|| format!("pod {pod_name} does not have a named port {name:?}")),
+        _ => port["port"]
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .ok_or_else(|| format!("Service {svc_name} has an invalid port")),
     }
 }
 
-fn listen_forward(
+fn port_forward(
     kubeconfig: &std::path::Path,
     namespace: &str,
-    pod: &str,
-    local: u16,
-    remote: u16,
+    resource: &str,
+    specs: &[String],
+    addresses: &[String],
 ) -> Result<(), String> {
-    let listener = TcpListener::bind(("127.0.0.1", local)).map_err(|err| err.to_string())?;
-    let addr = listener.local_addr().map_err(|err| err.to_string())?;
-    eprintln!("Forwarding from {addr} -> 127.0.0.1:{remote}");
     let client = k8s_api::Client::from_kubeconfig_file(kubeconfig).map_err(|err| err.to_string())?;
-    for incoming in listener.incoming() {
-        let mut socket = incoming.map_err(|err| err.to_string())?;
-        let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
-        let mut payload = Vec::new();
-        let mut buf = [0u8; 4096];
-        loop {
-            match socket.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => payload.extend_from_slice(&buf[..n]),
-                Err(err)
-                    if err.kind() == std::io::ErrorKind::TimedOut
-                        || err.kind() == std::io::ErrorKind::WouldBlock =>
-                {
-                    break;
-                }
-                Err(err) => return Err(err.to_string()),
-            }
-            if payload.len() > 1024 * 1024 {
-                break;
-            }
+    let (kind, name) = resource.split_once('/').unwrap_or(("pod", resource));
+    let (path, kind) = workload_path(namespace, kind, name)
+        .ok_or_else(|| format!("cannot port-forward to {kind}; use pod, service, deployment, replicaset, statefulset or daemonset"))?;
+    let object = client.get_json(&path).map_err(|err| match err {
+        k8s_api::ApiError::Status { code: 404, .. } => format!("{resource} not found in namespace {namespace}"),
+        other => other.to_string(),
+    })?;
+    let (pod, service) = if kind == "pod" {
+        (object, None)
+    } else {
+        let selector = if kind == "service" {
+            serde_json::json!({ "matchLabels": object["spec"]["selector"] })
+        } else {
+            object["spec"]["selector"].clone()
+        };
+        let empty = |field: &str| selector[field].as_object().map_or(true, |m| m.is_empty())
+            && selector[field].as_array().map_or(true, |a| a.is_empty());
+        if empty("matchLabels") && empty("matchExpressions") {
+            return Err(format!("{resource} has no pod selector"));
         }
-        let response = client
-            .port_forward(namespace, pod, remote, &payload)
+        let pods = client
+            .get_json(&format!("/api/v1/namespaces/{namespace}/pods"))
             .map_err(|err| err.to_string())?;
-        socket.write_all(&response).map_err(|err| err.to_string())?;
+        let pod = pick_pod(&pods, &selector).ok_or_else(|| format!("no pods found for {resource}"))?;
+        (pod, (kind == "service").then_some(object))
+    };
+    if matches!(pod["status"]["phase"].as_str(), Some("Succeeded" | "Failed")) {
+        return Err(format!(
+            "cannot forward to pod {} in phase {}",
+            pod["metadata"]["name"].as_str().unwrap_or_default(),
+            pod["status"]["phase"].as_str().unwrap_or_default()
+        ));
+    }
+    let pod_name = pod["metadata"]["name"].as_str().unwrap_or(name).to_string();
+    let ips = listen_addresses(addresses)?;
+
+    let mut workers = Vec::new();
+    for spec in specs {
+        let (local, remote_spec) = parse_forward(spec)?;
+        let remote = resolve_remote_port(&pod, service.as_ref(), &remote_spec)?;
+        let mut port = match local {
+            LocalPort::Port(port) => port,
+            LocalPort::Any => 0,
+            LocalPort::Same => remote_spec.parse().unwrap_or(remote),
+        };
+        let mut bound = 0;
+        for ip in &ips {
+            let listener = match TcpListener::bind((*ip, port)) {
+                Ok(listener) => listener,
+                Err(err) if ip.is_ipv6() && ips.len() > 1 => {
+                    eprintln!("Unable to listen on [{ip}]:{port}: {err}");
+                    continue;
+                }
+                Err(err) => return Err(format!("unable to listen on {ip}:{port}: {err}")),
+            };
+            let addr = listener.local_addr().map_err(|err| err.to_string())?;
+            port = addr.port();
+            println!("Forwarding from {addr} -> {remote}");
+            bound += 1;
+            let client = client.clone();
+            let namespace = namespace.to_string();
+            let pod_name = pod_name.clone();
+            workers.push(std::thread::spawn(move || {
+                serve_forward(listener, client, namespace, pod_name, remote)
+            }));
+        }
+        if bound == 0 {
+            return Err(format!("unable to listen on any address for port {port}"));
+        }
+    }
+    let _ = std::io::stdout().flush();
+    for worker in workers {
+        let _ = worker.join();
     }
     Ok(())
 }
 
-/// Move `-n` / `--namespace` that appear before the subcommand to just after it.
-/// Upstream kubectl accepts `kubectl -n ns exec ...`; clap rejects unknown top-level `-n`.
+fn serve_forward(
+    listener: TcpListener,
+    client: k8s_api::Client,
+    namespace: String,
+    pod: String,
+    remote: u16,
+) {
+    let local = listener.local_addr().map(|a| a.port()).unwrap_or_default();
+    for incoming in listener.incoming() {
+        let socket = match incoming {
+            Ok(socket) => socket,
+            Err(err) => {
+                eprintln!("error accepting connection on port {local}: {err}");
+                continue;
+            }
+        };
+        println!("Handling connection for {local}");
+        let _ = std::io::stdout().flush();
+        let client = client.clone();
+        let namespace = namespace.clone();
+        let pod = pod.clone();
+        std::thread::spawn(move || {
+            if let Err(err) = forward_connection(socket, &client, &namespace, &pod, remote) {
+                eprintln!("error forwarding port {remote} to pod {pod}: {err}");
+            }
+        });
+    }
+}
+
+fn forward_connection(
+    mut socket: std::net::TcpStream,
+    client: &k8s_api::Client,
+    namespace: &str,
+    pod: &str,
+    remote: u16,
+) -> Result<(), String> {
+    // Wait for the client to speak, then treat a short pause as the end of its request.
+    let _ = socket.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut payload = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match socket.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if payload.is_empty() {
+                    let _ = socket.set_read_timeout(Some(Duration::from_millis(150)));
+                }
+                payload.extend_from_slice(&buf[..n]);
+            }
+            Err(err)
+                if err.kind() == std::io::ErrorKind::TimedOut
+                    || err.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                break;
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+        if payload.len() > 1024 * 1024 {
+            break;
+        }
+    }
+    let response = client
+        .port_forward(namespace, pod, remote, &payload)
+        .map_err(|err| err.to_string())?;
+    socket.write_all(&response).map_err(|err| err.to_string())?;
+    let _ = socket.shutdown(std::net::Shutdown::Write);
+    Ok(())
+}
+
+/// Move `-n` / `--namespace` / `--address` that appear before the subcommand to just after it.
+/// Upstream kubectl accepts `kubectl -n ns --address 127.0.0.1 port-forward ...`; clap rejects
+/// unknown top-level flags.
 fn hoist_global_flags(args: Vec<String>) -> Vec<String> {
     const COMMANDS: &[&str] = &[
         "version",
@@ -713,23 +990,22 @@ fn hoist_global_flags(args: Vec<String>) -> Vec<String> {
     };
 
     let mut before = Vec::new();
-    let mut moved_ns = Vec::new();
+    let mut moved = Vec::new();
     let mut i = 0;
     while i < cmd_idx {
         let arg = &args[i];
-        if arg == "-n" || arg == "--namespace" {
-            moved_ns.push(arg.clone());
+        if arg == "-n" || arg == "--namespace" || arg == "--address" {
+            moved.push(arg.clone());
             if i + 1 < cmd_idx && !args[i + 1].starts_with('-') {
-                moved_ns.push(args[i + 1].clone());
+                moved.push(args[i + 1].clone());
                 i += 2;
             } else {
                 i += 1;
             }
             continue;
         }
-        if let Some(value) = arg.strip_prefix("--namespace=") {
-            moved_ns.push("--namespace".into());
-            moved_ns.push(value.to_string());
+        if arg.starts_with("--namespace=") || arg.starts_with("--address=") {
+            moved.push(arg.clone());
             i += 1;
             continue;
         }
@@ -739,7 +1015,7 @@ fn hoist_global_flags(args: Vec<String>) -> Vec<String> {
 
     let mut out = before;
     out.push(args[cmd_idx].clone());
-    out.extend(moved_ns);
+    out.extend(moved);
     out.extend(args[cmd_idx + 1..].iter().cloned());
     out
 }
@@ -794,4 +1070,94 @@ fn resolve_kubeconfig_env() -> Option<PathBuf> {
         })
         .or_else(|| existing.first())
         .cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn address_and_namespace_before_port_forward_are_hoisted() {
+        let hoisted = hoist_global_flags(args(&[
+            "-n", "apps", "--address", "127.0.0.1", "port-forward", "service/web", "8080:80",
+        ]));
+        assert_eq!(
+            hoisted,
+            args(&["port-forward", "-n", "apps", "--address", "127.0.0.1", "service/web", "8080:80"])
+        );
+        let cli = Cli::try_parse_from(std::iter::once("kubectl".to_string()).chain(hoisted)).unwrap();
+        let Command::PortForward { namespace, resource, ports, address, .. } = cli.command else {
+            panic!("expected port-forward");
+        };
+        assert_eq!((namespace.as_str(), resource.as_str()), ("apps", "service/web"));
+        assert_eq!(ports, args(&["8080:80"]));
+        assert_eq!(address, args(&["127.0.0.1"]));
+    }
+
+    #[test]
+    fn port_specs_follow_kubectl() {
+        assert_eq!(parse_forward("8080:80").unwrap(), (LocalPort::Port(8080), "80".into()));
+        assert_eq!(parse_forward("5432").unwrap(), (LocalPort::Same, "5432".into()));
+        assert_eq!(parse_forward(":80").unwrap(), (LocalPort::Any, "80".into()));
+        assert_eq!(parse_forward("0:http").unwrap(), (LocalPort::Any, "http".into()));
+        assert!(parse_forward("x:80").is_err());
+        assert!(parse_forward("8080:").is_err());
+        assert!(parse_forward("8080:a b").is_err());
+    }
+
+    #[test]
+    fn addresses_expand_localhost_and_reject_names() {
+        let ips = listen_addresses(&args(&["localhost", "0.0.0.0"])).unwrap();
+        assert_eq!(ips.len(), 3);
+        assert!(listen_addresses(&args(&["example.com"])).is_err());
+    }
+
+    #[test]
+    fn services_pick_a_running_selected_pod_and_map_target_ports() {
+        let pods = json!({"items": [
+            {"metadata": {"name": "web-b", "labels": {"app": "web"}}, "status": {"phase": "Pending"}},
+            {"metadata": {"name": "web-c", "labels": {"app": "web"}}, "status": {"phase": "Running"},
+             "spec": {"containers": [{"ports": [{"name": "http", "containerPort": 8080}]}]}},
+            {"metadata": {"name": "web-a", "labels": {"app": "web"}, "deletionTimestamp": "x"},
+             "status": {"phase": "Running"}},
+            {"metadata": {"name": "db", "labels": {"app": "db"}}, "status": {"phase": "Running"}},
+        ]});
+        let selector = json!({"matchLabels": {"app": "web"}});
+        let pod = pick_pod(&pods, &selector).unwrap();
+        assert_eq!(pod["metadata"]["name"], "web-c");
+
+        let service = json!({"metadata": {"name": "web"}, "spec": {"ports": [
+            {"name": "http", "port": 80, "targetPort": "http"},
+            {"name": "admin", "port": 9000, "targetPort": 9001},
+            {"name": "plain", "port": 7000},
+        ]}});
+        assert_eq!(resolve_remote_port(&pod, Some(&service), "80").unwrap(), 8080);
+        assert_eq!(resolve_remote_port(&pod, Some(&service), "admin").unwrap(), 9001);
+        assert_eq!(resolve_remote_port(&pod, Some(&service), "7000").unwrap(), 7000);
+        let err = resolve_remote_port(&pod, Some(&service), "443").unwrap_err();
+        assert!(err.contains("does not have a service port 443"), "{err}");
+        assert_eq!(resolve_remote_port(&pod, None, "http").unwrap(), 8080);
+        assert!(resolve_remote_port(&pod, None, "grpc").is_err());
+    }
+
+    #[test]
+    fn workload_selectors_support_match_expressions() {
+        let labels = json!({"app": "web", "tier": "front"});
+        assert!(selector_matches(
+            &json!({"matchLabels": {"app": "web"},
+                    "matchExpressions": [{"key": "tier", "operator": "In", "values": ["front"]}]}),
+            &labels
+        ));
+        assert!(!selector_matches(
+            &json!({"matchExpressions": [{"key": "tier", "operator": "DoesNotExist"}]}),
+            &labels
+        ));
+        assert!(workload_path("ns", "deploy", "web").unwrap().0.ends_with("/deployments/web"));
+        assert!(workload_path("ns", "job", "x").is_none());
+    }
 }

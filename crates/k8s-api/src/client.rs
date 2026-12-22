@@ -145,7 +145,7 @@ impl Client {
                 (crate::exec::PROTOCOL_HEADER, crate::exec::port_forward_protocol()),
                 ("content-type", "application/octet-stream"),
             ],
-            Duration::from_secs(5),
+            Duration::from_secs(30),
         )?;
         if status >= 400 {
             return Err(ApiError::Status {

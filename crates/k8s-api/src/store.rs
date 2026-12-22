@@ -1266,18 +1266,35 @@ impl Store {
         if should_coalesce_writes(resource) {
             return Ok(());
         }
-        let mut old: Option<Option<Value>> = None;
-        for kind in [WebhookKind::Mutating, WebhookKind::Validating] {
-            for cfg in webhook_configs(self, kind) {
+        let configs = [WebhookKind::Mutating, WebhookKind::Validating]
+            .map(|kind| (kind, webhook_configs(self, kind)));
+        let any_match = |op: &str| {
+            configs.iter().any(|(_, cfgs)| {
+                cfgs.iter().any(|cfg| {
+                    cfg["webhooks"]
+                        .as_array()
+                        .is_some_and(|whs| whs.iter().any(|wh| webhook_matches(wh, op, resource)))
+                })
+            })
+        };
+        if !any_match(operation) && !(operation == "UPDATE" && any_match("CREATE")) {
+            return Ok(());
+        }
+        // A PUT that creates the object is a CREATE to webhooks, as upstream;
+        // cert-manager rejects an UPDATE without `oldObject`.
+        let old = if operation == "UPDATE" {
+            self.get(resource, namespace, name).ok().flatten()
+        } else {
+            None
+        };
+        let operation = if operation == "UPDATE" && old.is_none() { "CREATE" } else { operation };
+        for (kind, cfgs) in &configs {
+            let kind = *kind;
+            for cfg in cfgs {
                 for wh in cfg["webhooks"].as_array().into_iter().flatten() {
                     if !webhook_matches(wh, operation, resource) {
                         continue;
                     }
-                    let old = old.get_or_insert_with(|| {
-                        (operation == "UPDATE")
-                            .then(|| self.get(resource, namespace, name).ok().flatten())
-                            .flatten()
-                    });
                     let review = admission_review(resource, namespace, name, operation, object, old.as_ref());
                     let wh_name = wh["name"].as_str().unwrap_or("unknown");
                     match self.call_webhook(wh, &review) {
@@ -1661,31 +1678,20 @@ impl Store {
         // Cap rejects caused a 1s reconnect storm (503 → retry) that pegged CPU
         // and starved pod/log watches for the UI backend.
         const MAX_WATCHERS: usize = 1024;
-        // Secret/Ingress/CiliumNode watchers leak or churn hardest; keep their
-        // per-(kind,ns) cap tight so fan-out cannot dominate apiserver CPU.
+        // Per-(kind,ns) cap bounds fan-out from leaked watchers. At the cap the
+        // NEW watch is refused (clients back off); evicting the oldest live one
+        // instead made N+1 clients evict each other in a tight relist loop.
+        // Watches end at `timeoutSeconds` (≤10m), so leaked ones free slots.
         let max_per_kind_ns: usize = match kind {
-            "Secret" => 8,
-            "CiliumNode" | "CiliumIdentity" | "CiliumEndpoint" | "EndpointSlice" => 12,
-            _ => 24,
+            "Secret" => 32,
+            "CiliumNode" | "CiliumIdentity" | "CiliumEndpoint" | "EndpointSlice" => 48,
+            _ => 64,
         };
-        let mut same = 0usize;
-        for (k, ns, _) in watchers.iter() {
-            if k == kind && ns == namespace {
-                same += 1;
-            }
-        }
-        while same >= max_per_kind_ns {
-            if let Some(idx) = watchers
-                .iter()
-                .position(|(k, ns, _)| k == kind && ns == namespace)
-            {
-                watchers.remove(idx);
-                same -= 1;
-            } else {
-                break;
-            }
-        }
-        if watchers.len() >= MAX_WATCHERS {
+        let same = watchers
+            .iter()
+            .filter(|(k, ns, _)| k == kind && ns == namespace)
+            .count();
+        if same >= max_per_kind_ns || watchers.len() >= MAX_WATCHERS {
             // Throttle logs: reject storms previously wrote ~50 lines/sec.
             static LAST_REJECT_LOG: std::sync::atomic::AtomicU64 =
                 std::sync::atomic::AtomicU64::new(0);
@@ -1705,13 +1711,16 @@ impl Store {
                     .is_ok()
             {
                 eprintln!(
-                    "[watch] watchers={} at cap; rejecting {kind} ns={namespace}",
+                    "[watch] watchers={} ({same} {kind} ns={namespace}) at cap; rejecting",
                     watchers.len()
                 );
             }
             return Err(status(
                 503,
-                format!("too many watches (max {MAX_WATCHERS}); retry later"),
+                format!(
+                    "too many watches ({same}/{max_per_kind_ns} for {kind}, {}/{MAX_WATCHERS} total); retry later",
+                    watchers.len()
+                ),
             ));
         }
         watchers.push((kind.to_string(), namespace.to_string(), tx));
@@ -1795,6 +1804,7 @@ fn feed_change(event: crate::etcd::WatchEvent) -> Option<(&'static str, Value)> 
 
 fn fan_out(watchers: &Mutex<Vec<(String, String, Sender<Change>)>>, action: &'static str, object: &Value) {
     note_webhook_config_change(object);
+    crate::authz::note_rbac_change(object);
     let obj_kind = object["kind"].as_str().unwrap_or("");
     let obj_ns = object["metadata"]["namespace"].as_str().unwrap_or("");
     // Never fan-out raw Helm release Secret payloads (500KB–1MB × N watchers).
@@ -2817,6 +2827,7 @@ fn storage_key(resource: Resource, namespace: &str, name: &str) -> String {
 /// only set stringData (loki-promtail) leave .data empty and volume mounts fail.
 fn normalize_secret_for_storage(object: &mut Value) {
     use base64::Engine as _;
+    default_secret_type(object);
     let Some(string_data) = object
         .as_object_mut()
         .and_then(|o| o.remove("stringData"))
@@ -2840,8 +2851,20 @@ fn normalize_secret_for_storage(object: &mut Value) {
     }
 }
 
+/// Upstream defaults `type: Opaque`. emberstack/reflector does
+/// `item.Type.StartsWith(..)` on every Secret and re-watches instantly on the
+/// NRE, which filled the Secret watch cap (~750k failed watches/min).
+fn default_secret_type(object: &mut Value) {
+    if object["type"].as_str().unwrap_or("").is_empty() {
+        object["type"] = json!("Opaque");
+    }
+}
+
 fn stamp(mut object: Value, revision: u64) -> Value {
     normalize_quantities(&mut object);
+    if object["kind"] == "Secret" {
+        default_secret_type(&mut object);
+    }
     if object["kind"] == "Namespace" {
         if !object["status"].is_object() {
             object["status"] = json!({});
@@ -4821,12 +4844,20 @@ mod tests {
         use base64::Engine;
         static SAW_OLD_OBJECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         static SAW_USER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        static SAW_PUT_CREATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        static UPDATE_WITHOUT_OLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let (mutate_url, mutate_ca) = crate::webhook::test_webhook(|req| {
             if req["operation"] == "CREATE" && req["userInfo"]["username"] == "jane" {
                 SAW_USER.store(true, std::sync::atomic::Ordering::SeqCst);
             }
             if req["operation"] == "UPDATE" && req["oldObject"]["metadata"]["name"] == "c1" {
                 SAW_OLD_OBJECT.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            if req["operation"] == "UPDATE" && req["oldObject"].is_null() {
+                UPDATE_WITHOUT_OLD.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            if req["operation"] == "CREATE" && req["name"] == "c3" {
+                SAW_PUT_CREATE.store(true, std::sync::atomic::Ordering::SeqCst);
             }
             let patch = json!([{"op": "add", "path": "/metadata/labels", "value": {"mutated": "yes"}}]);
             json!({
@@ -4876,6 +4907,12 @@ mod tests {
         let (code, _) = store.handle("PUT", &format!("{cms}/c1"), br#"{"metadata":{"name":"c1"},"data":{"a":"2"}}"#);
         assert_eq!(code, 200);
         assert!(SAW_OLD_OBJECT.load(std::sync::atomic::Ordering::SeqCst), "UPDATE carries oldObject");
+
+        // kubectl apply creates with PUT: webhooks must see CREATE, not an UPDATE without oldObject.
+        let (code, _) = store.handle("PUT", &format!("{cms}/c3"), br#"{"metadata":{"name":"c3"}}"#);
+        assert_eq!(code, 201);
+        assert!(SAW_PUT_CREATE.load(std::sync::atomic::Ordering::SeqCst), "PUT-create is a CREATE");
+        assert!(!UPDATE_WITHOUT_OLD.load(std::sync::atomic::Ordering::SeqCst));
 
         // Removing the mutating webhook applies to the next write, not after the cache TTL.
         let (code, _) = store.handle("DELETE", &format!("{base}/mutatingwebhookconfigurations/label"), b"");
@@ -5181,6 +5218,26 @@ mod tests {
     }
 
     #[test]
+    fn watch_cap_refuses_new_watchers_instead_of_evicting_live_ones() {
+        let store = Store::default();
+        let mut live: Vec<_> = (0..64).map(|_| store.subscribe("CovCapKind", "").unwrap()).collect();
+        let (code, body) = store.subscribe("CovCapKind", "").unwrap_err();
+        assert_eq!(code, 503);
+        assert!(String::from_utf8_lossy(&body).contains("64/64 for CovCapKind"));
+        assert!(
+            live.iter_mut().all(|rx| matches!(
+                rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            )),
+            "live watchers kept"
+        );
+
+        // A closed watcher frees its slot.
+        drop(live.remove(0));
+        assert!(store.subscribe("CovCapKind", "").is_ok());
+    }
+
+    #[test]
     fn apiservers_sharing_etcd_see_each_others_writes_once() {
         let (server, _local) = crate::etcd::ephemeral().unwrap();
         let a = Store::connect(server.addr()).unwrap();
@@ -5270,6 +5327,10 @@ mod tests {
             .decode(token)
             .unwrap();
         assert_eq!(decoded, b"plain-token");
+        assert_eq!(created["type"], "Opaque");
+        let (_, list) = store.handle("GET", "/api/v1/secrets", b"");
+        let list: Value = serde_json::from_slice(&list).unwrap();
+        assert!(list["items"].as_array().unwrap().iter().all(|s| s["type"] == "Opaque"));
 
         let (code, svc) = store.handle(
             "PUT",

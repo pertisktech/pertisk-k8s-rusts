@@ -273,19 +273,17 @@ fn query_value(query: &str, key: &str) -> Option<String> {
     })
 }
 
-pub fn forward_tcp(port: u16, payload: &[u8]) -> Result<Vec<u8>, String> {
+/// Send `payload` to `ip:port` and collect the reply. The first byte may take a while
+/// (a slow handler); after that, a short pause means the reply is complete.
+pub fn forward_tcp(ip: std::net::IpAddr, port: u16, payload: &[u8]) -> Result<Vec<u8>, String> {
     use std::io::Read;
-    use std::net::{TcpStream, ToSocketAddrs};
+    use std::net::{SocketAddr, TcpStream};
     use std::time::Duration;
-    let addr = format!("127.0.0.1:{port}")
-        .to_socket_addrs()
-        .map_err(|err| err.to_string())?
-        .next()
-        .ok_or_else(|| format!("no address for port {port}"))?;
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(400))
-        .map_err(|err| format!("connect 127.0.0.1:{port}: {err}"))?;
+    let addr = SocketAddr::new(ip, port);
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+        .map_err(|err| format!("connect {addr}: {err}"))?;
     stream
-        .set_read_timeout(Some(Duration::from_millis(400)))
+        .set_read_timeout(Some(Duration::from_secs(10)))
         .map_err(|err| err.to_string())?;
     stream
         .set_write_timeout(Some(Duration::from_millis(400)))
@@ -297,7 +295,12 @@ pub fn forward_tcp(port: u16, payload: &[u8]) -> Result<Vec<u8>, String> {
     loop {
         match stream.read(&mut buf) {
             Ok(0) => break,
-            Ok(n) => out.extend_from_slice(&buf[..n]),
+            Ok(n) => {
+                if out.is_empty() {
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
             Err(err) if err.kind() == std::io::ErrorKind::TimedOut || err.kind() == std::io::ErrorKind::WouldBlock => {
                 break;
             }
@@ -308,6 +311,14 @@ pub fn forward_tcp(port: u16, payload: &[u8]) -> Result<Vec<u8>, String> {
         }
     }
     Ok(out)
+}
+
+/// The address a port-forward reaches: the pod's CNI IP, or loopback for host-network pods.
+pub fn port_forward_ip(namespace: &str, pod: &str) -> std::net::IpAddr {
+    let (v4, v6) = crate::cri::sandbox_network_ips(namespace, pod);
+    v4.or(v6)
+        .and_then(|ip| ip.parse().ok())
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
 }
 
 pub fn port_forward_protocol() -> &'static str {

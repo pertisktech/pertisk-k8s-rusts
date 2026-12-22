@@ -2457,7 +2457,9 @@ async fn terminate_pod(
                 return (400, "text/plain", b"portforward requires port=\n".to_vec());
             };
             let stdin = stdin.to_vec();
-            match tokio::task::spawn_blocking(move || exec::forward_tcp(port, &stdin)).await {
+            let (namespace, name) = (namespace.to_string(), name.to_string());
+            let forward = move || exec::forward_tcp(exec::port_forward_ip(&namespace, &name), port, &stdin);
+            match tokio::task::spawn_blocking(forward).await {
                 Ok(Ok(body)) => (200, "application/octet-stream", body),
                 Ok(Err(err)) => (502, "text/plain", format!("{err}\n").into_bytes()),
                 Err(err) => (500, "text/plain", format!("{err}\n").into_bytes()),
