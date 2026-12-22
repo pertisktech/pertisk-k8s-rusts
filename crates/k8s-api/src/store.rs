@@ -883,7 +883,15 @@ impl Store {
             }
             Err(err) => return etcd_status(err),
         };
-        merge_patch(&mut current, &patch);
+        match request_patch_kind(&patch) {
+            PatchKind::Json => {
+                if let Err(err) = crate::kubectl::apply_json_patch(&mut current, &patch) {
+                    return status(422, format!("json patch: {err}"));
+                }
+            }
+            PatchKind::Merge => merge_patch(&mut current, &patch),
+            PatchKind::Strategic | PatchKind::Apply => strategic_merge(&mut current, &patch),
+        }
         let merged = match serde_json::to_vec(&current) {
             Ok(bytes) => bytes,
             Err(err) => return status(500, format!("encode patched object: {err}")),
@@ -3386,15 +3394,144 @@ pub(crate) fn write_coalesce_gc() -> usize {
 
 thread_local! {
     static REQUEST_USER: std::cell::RefCell<Option<(String, Vec<String>)>> = const { std::cell::RefCell::new(None) };
+    static REQUEST_CONTENT_TYPE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Runs `f` (a synchronous `Store::handle`) with the authenticated user that
 /// admission reviews report as `userInfo`.
 pub(crate) fn with_request_user<R>(user: Option<(&str, &[String])>, f: impl FnOnce() -> R) -> R {
+    with_request_context(user, None, f)
+}
+
+/// Like [`with_request_user`], also carrying the request `Content-Type` so
+/// PATCH can tell JSON Patch, merge patch, strategic merge and apply apart.
+pub(crate) fn with_request_context<R>(
+    user: Option<(&str, &[String])>,
+    content_type: Option<&str>,
+    f: impl FnOnce() -> R,
+) -> R {
     REQUEST_USER.with(|cell| *cell.borrow_mut() = user.map(|(name, groups)| (name.to_string(), groups.to_vec())));
+    REQUEST_CONTENT_TYPE.with(|cell| *cell.borrow_mut() = content_type.map(str::to_ascii_lowercase));
     let out = f();
     REQUEST_USER.with(|cell| *cell.borrow_mut() = None);
+    REQUEST_CONTENT_TYPE.with(|cell| *cell.borrow_mut() = None);
     out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PatchKind {
+    Json,
+    Merge,
+    Strategic,
+    Apply,
+}
+
+fn request_patch_kind(patch: &Value) -> PatchKind {
+    let content_type = REQUEST_CONTENT_TYPE.with(|cell| cell.borrow().clone()).unwrap_or_default();
+    if content_type.contains("json-patch") || patch.is_array() {
+        PatchKind::Json
+    } else if content_type.contains("strategic-merge-patch") {
+        PatchKind::Strategic
+    } else if content_type.contains("apply-patch") {
+        PatchKind::Apply
+    } else {
+        PatchKind::Merge
+    }
+}
+
+/// Key that strategic merge patch and server-side apply use to merge the
+/// elements of a well-known list field; other lists are replaced atomically.
+fn list_merge_key(field: &str, patch_items: &[Value]) -> Option<&'static str> {
+    Some(match field {
+        "containers" | "initContainers" | "ephemeralContainers" | "volumes" | "env"
+        | "imagePullSecrets" | "webhooks" | "resourceClaims" => "name",
+        "volumeMounts" => "mountPath",
+        "volumeDevices" => "devicePath",
+        "conditions" => "type",
+        "ownerReferences" => "uid",
+        "hostAliases" => "ip",
+        "topologySpreadConstraints" => "topologyKey",
+        "ports" => {
+            if patch_items.iter().all(|item| item.get("containerPort").is_some()) {
+                "containerPort"
+            } else if patch_items.iter().all(|item| item.get("port").is_some()) {
+                "port"
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    })
+}
+
+fn strip_patch_directives(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(k, _)| !k.starts_with('$'))
+                .map(|(k, v)| (k.clone(), strip_patch_directives(v)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(strip_patch_directives).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Strategic merge patch / server-side apply: like a JSON merge patch, but
+/// keyed lists (containers, env, webhooks, …) merge element-by-element so a
+/// patch that names one element leaves the others — and that element's
+/// unmentioned fields — intact.
+fn strategic_merge(target: &mut Value, patch: &Value) {
+    let Value::Object(p) = patch else {
+        *target = strip_patch_directives(patch);
+        return;
+    };
+    if p.get("$patch").and_then(Value::as_str) == Some("replace") || !target.is_object() {
+        *target = strip_patch_directives(patch);
+        return;
+    }
+    let t = target.as_object_mut().expect("checked object");
+    for (k, v) in p {
+        if k.starts_with('$') {
+            continue;
+        }
+        if v.is_null() {
+            t.remove(k);
+            continue;
+        }
+        match (t.get_mut(k), v) {
+            (Some(Value::Array(existing)), Value::Array(items)) => {
+                match list_merge_key(k, items) {
+                    Some(key) => merge_keyed_list(existing, items, key),
+                    None => *existing = items.iter().map(strip_patch_directives).collect(),
+                }
+            }
+            (Some(existing @ Value::Object(_)), Value::Object(_)) => strategic_merge(existing, v),
+            _ => {
+                t.insert(k.clone(), strip_patch_directives(v));
+            }
+        }
+    }
+}
+
+fn merge_keyed_list(existing: &mut Vec<Value>, items: &[Value], key: &str) {
+    for item in items {
+        let Some(id) = item.get(key).cloned() else {
+            existing.push(strip_patch_directives(item));
+            continue;
+        };
+        let pos = existing.iter().position(|e| e.get(key) == Some(&id));
+        if item.get("$patch").and_then(Value::as_str) == Some("delete") {
+            if let Some(pos) = pos {
+                existing.remove(pos);
+            }
+            continue;
+        }
+        match pos {
+            Some(pos) => strategic_merge(&mut existing[pos], item),
+            None => existing.push(strip_patch_directives(item)),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -5155,6 +5292,75 @@ mod tests {
         assert_eq!(code, 201);
         let headless: Value = serde_json::from_slice(&headless).unwrap();
         assert_eq!(headless["spec"]["clusterIP"], "None");
+    }
+
+    #[test]
+    fn patch_content_types_merge_keyed_lists() {
+        let store = Store::default();
+        let path = "/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations/cov-patch-kinds";
+        let config = json!({
+            "metadata": {"name": "cov-patch-kinds"},
+            "webhooks": [
+                {"name": "a.example.com", "clientConfig": {"url": "https://a.invalid/v"},
+                 "rules": [{"apiGroups": ["example.com"], "apiVersions": ["v1"],
+                            "operations": ["CREATE"], "resources": ["widgets"]}]},
+                {"name": "b.example.com", "clientConfig": {"url": "https://b.invalid/v"}}
+            ]
+        });
+        let (code, _) = store.handle("PUT", path, config.to_string().as_bytes());
+        assert_eq!(code, 201);
+        let get = |store: &Store| -> Value {
+            let (code, body) = store.handle("GET", path, b"");
+            assert_eq!(code, 200);
+            serde_json::from_slice(&body).unwrap()
+        };
+
+        // cert-manager's cainjector: server-side apply naming only the caBundle.
+        let apply = json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingWebhookConfiguration",
+            "metadata": {"name": "cov-patch-kinds"},
+            "webhooks": [{"name": "a.example.com", "clientConfig": {"caBundle": "Q0E="}}]
+        });
+        let (code, body) = with_request_context(None, Some("application/apply-patch+yaml"), || {
+            store.handle("PATCH", path, apply.to_string().as_bytes())
+        });
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let obj = get(&store);
+        let hooks = obj["webhooks"].as_array().unwrap();
+        assert_eq!(hooks.len(), 2);
+        assert_eq!(hooks[0]["clientConfig"]["caBundle"], "Q0E=");
+        assert_eq!(hooks[0]["clientConfig"]["url"], "https://a.invalid/v");
+        assert_eq!(hooks[0]["rules"][0]["resources"][0], "widgets");
+
+        // Strategic merge: `$patch: delete` removes one keyed element.
+        let smp = json!({"webhooks": [{"name": "b.example.com", "$patch": "delete"}]});
+        let (code, _) = with_request_context(None, Some("application/strategic-merge-patch+json"), || {
+            store.handle("PATCH", path, smp.to_string().as_bytes())
+        });
+        assert_eq!(code, 200);
+        let obj = get(&store);
+        assert_eq!(obj["webhooks"].as_array().unwrap().len(), 1);
+        assert_eq!(obj["webhooks"][0]["rules"][0]["resources"][0], "widgets");
+
+        // JSON Patch.
+        let ops = json!([{"op": "replace", "path": "/webhooks/0/clientConfig/url", "value": "https://c.invalid/v"}]);
+        let (code, _) = with_request_context(None, Some("application/json-patch+json"), || {
+            store.handle("PATCH", path, ops.to_string().as_bytes())
+        });
+        assert_eq!(code, 200);
+        assert_eq!(get(&store)["webhooks"][0]["clientConfig"]["url"], "https://c.invalid/v");
+
+        // JSON merge patch still replaces lists wholesale.
+        let merge = json!({"webhooks": [{"name": "d.example.com"}]});
+        let (code, _) = with_request_context(None, Some("application/merge-patch+json"), || {
+            store.handle("PATCH", path, merge.to_string().as_bytes())
+        });
+        assert_eq!(code, 200);
+        assert_eq!(get(&store)["webhooks"], json!([{"name": "d.example.com"}]));
+
+        let (code, _) = store.handle("DELETE", path, b"");
+        assert_eq!(code, 200);
     }
 
     #[test]

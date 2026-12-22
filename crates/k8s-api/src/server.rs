@@ -477,6 +477,11 @@ where
         .get("accept")
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
+    let request_content_type = request
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
     match dispatch(
         &service,
         cert_user,
@@ -486,6 +491,7 @@ where
         authorization.as_deref(),
         protocol.as_deref(),
         accept.as_deref(),
+        request_content_type.as_deref(),
         &body,
     )
     .await
@@ -650,6 +656,7 @@ async fn dispatch(
     authorization: Option<&str>,
     protocol: Option<&str>,
     accept: Option<&str>,
+    content_type: Option<&str>,
     body: &[u8],
 ) -> Dispatch {
     if method == "POST" && path == "/api/v1/bootstrap/kubelet" {
@@ -884,8 +891,9 @@ async fn dispatch(
         } else {
             format!("{path}?{query}")
         };
-        let (status, mut payload) = crate::store::with_request_user(
+        let (status, mut payload) = crate::store::with_request_context(
             user.as_ref().map(|u| (u.username.as_str(), u.groups.as_slice())),
+            content_type,
             || service.store.handle(method, &store_path, body),
         );
         if (200..300).contains(&status) {
@@ -993,6 +1001,11 @@ async fn serve_h2_connection(
                 .get("accept")
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
+            let request_content_type = request
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
             let target = if query.is_empty() { path.clone() } else { format!("{path}?{query}") };
             let mut body_stream = request.into_body();
             let mut body = Vec::new();
@@ -1015,6 +1028,7 @@ async fn serve_h2_connection(
                 authorization.as_deref(),
                 protocol.as_deref(),
                 accept.as_deref(),
+                request_content_type.as_deref(),
                 &body,
             )
             .await
@@ -1232,6 +1246,7 @@ async fn serve_h1_connection(
     let mut authorization = None;
     let mut protocol = None;
     let mut accept = None;
+    let mut request_content_type = None;
     let mut connection_close = false;
     let mut headers: Vec<(String, String)> = Vec::new();
     loop {
@@ -1254,6 +1269,8 @@ async fn serve_h1_connection(
                 protocol = Some(v.clone());
             } else if k.eq_ignore_ascii_case("accept") {
                 accept = Some(v.clone());
+            } else if k.eq_ignore_ascii_case("content-type") {
+                request_content_type = Some(v.clone());
             } else if k.eq_ignore_ascii_case("connection") {
                 if v.eq_ignore_ascii_case("close") {
                     connection_close = true;
@@ -1337,6 +1354,7 @@ async fn serve_h1_connection(
         authorization.as_deref(),
         protocol.as_deref(),
         accept.as_deref(),
+        request_content_type.as_deref(),
         &body,
     )
     .await
