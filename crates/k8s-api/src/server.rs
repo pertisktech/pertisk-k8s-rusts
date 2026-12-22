@@ -1037,6 +1037,7 @@ async fn serve_h2_connection(
                     drop_managed_fields,
                 } => {
                     let replay = watch_replay_current_objects(&query);
+                    let selectors = crate::store::Selectors::from_query(&query);
                     let (initial, list_rv, kind, api_version, mut updates) =
                         match service.store.open_watch_with_items(&path, replay) {
                             Ok(opened) => opened,
@@ -1066,6 +1067,9 @@ async fn serve_h2_connection(
                     if replay {
                         for item in initial {
                             if node.as_deref().is_some_and(|n| !crate::authz::node_sees(&item, n)) {
+                                continue;
+                            }
+                            if !selectors.matches(&item) {
                                 continue;
                             }
                             if let Some(rv) = item["metadata"]["resourceVersion"]
@@ -1126,6 +1130,9 @@ async fn serve_h2_connection(
                                 match update {
                                     Some(change) => {
                                         if node.as_deref().is_some_and(|n| !crate::authz::node_sees(&change.object, n)) {
+                                            continue;
+                                        }
+                                        if !change.matches(&path) || (!selectors.is_empty() && !selectors.matches(&change.object)) {
                                             continue;
                                         }
                                         let projected = crate::store::project_event_for_api(
@@ -1357,6 +1364,7 @@ async fn serve_h1_connection(
             drop_managed_fields,
         } => {
             let replay = watch_replay_current_objects(&query);
+            let selectors = crate::store::Selectors::from_query(&query);
             let (initial, list_rv, kind, api_version, mut updates) =
                 match service.store.open_watch_with_items(&path, replay) {
                     Ok(opened) => opened,
@@ -1383,6 +1391,9 @@ async fn serve_h1_connection(
             if replay {
                 for item in initial {
                     if node.as_deref().is_some_and(|n| !crate::authz::node_sees(&item, n)) {
+                        continue;
+                    }
+                    if !selectors.matches(&item) {
                         continue;
                     }
                     if let Some(rv) = item["metadata"]["resourceVersion"]
@@ -1458,6 +1469,9 @@ async fn serve_h1_connection(
                         match update {
                             Some(change) => {
                                 if node.as_deref().is_some_and(|n| !crate::authz::node_sees(&change.object, n)) {
+                                    continue;
+                                }
+                                if !change.matches(&path) || (!selectors.is_empty() && !selectors.matches(&change.object)) {
                                     continue;
                                 }
                                 if let Some(rv) = change.object["metadata"]["resourceVersion"]
