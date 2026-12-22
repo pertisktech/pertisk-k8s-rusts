@@ -154,6 +154,11 @@ for name in "${BINS[@]}"; do
   assert_elf_arch "$bin" "$ARCH"
   cp "$bin" "$OUT/$name"
   chmod 755 "$OUT/$name"
+  # pertisk-kos runs these from an initramfs held in RAM. Stripping here rather
+  # than in the release profile keeps macOS proc-macro dylibs loadable.
+  if command -v strip >/dev/null 2>&1 && [[ "$(uname -s)" == "Linux" ]]; then
+    strip "$OUT/$name" 2>/dev/null || true
+  fi
 done
 
 echo "wrote ${#BINS[@]} binaries to $OUT ($ARCH)"

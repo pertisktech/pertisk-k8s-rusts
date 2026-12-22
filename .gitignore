@@ -2,3 +2,4 @@
 **/*.rs.bk
 /kubernetes/
 build_rs_cov.profraw
+dist/

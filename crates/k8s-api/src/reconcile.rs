@@ -128,8 +128,12 @@ pub fn sync_scheduler(client: &Client) -> Result<String, ApiError> {
     let mut node_used_mem: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
     let mut node_used_host_ports: std::collections::HashMap<String, std::collections::HashSet<u16>> =
         std::collections::HashMap::new();
+    let mut node_pod_count: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
     for pod in &pods {
         if let Some(n) = pod["spec"]["nodeName"].as_str().filter(|s| !s.is_empty()) {
+            if !pod_terminated(pod) {
+                *node_pod_count.entry(n.to_string()).or_default() += 1;
+            }
             let (c, m) = pod_requests(pod);
             *node_used_cpu.entry(n.to_string()).or_default() += c;
             *node_used_mem.entry(n.to_string()).or_default() += m;
@@ -163,6 +167,10 @@ pub fn sync_scheduler(client: &Client) -> Result<String, ApiError> {
                     .as_str()
                     .and_then(crate::cri::parse_mem_bytes)
                     .unwrap_or(u64::MAX);
+                let alloc_pods = n["status"]["allocatable"]["pods"]
+                    .as_str()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(u64::MAX);
                 let used_cpu = node_used_cpu.get(nname).copied().unwrap_or(0);
                 let used_mem = node_used_mem.get(nname).copied().unwrap_or(0);
                 let ports_free = want_ports.iter().all(|p| {
@@ -173,6 +181,7 @@ pub fn sync_scheduler(client: &Client) -> Result<String, ApiError> {
                 used_cpu.saturating_add(req_cpu) <= alloc_cpu
                     && used_mem.saturating_add(req_mem) <= alloc_mem
                     && ports_free
+                    && node_pod_count.get(nname).copied().unwrap_or(0) < alloc_pods
                     && node_matches_selector(n, &pod["spec"]["nodeSelector"])
                     && pod_tolerates_taints(&pod["spec"]["tolerations"], &n["spec"]["taints"])
             })
@@ -185,12 +194,13 @@ pub fn sync_scheduler(client: &Client) -> Result<String, ApiError> {
                 "Pod",
                 &name,
                 "FailedScheduling",
-                "0 nodes available: insufficient cpu/memory, hostPort conflict, tainted, or nodeSelector mismatch",
+                "0 nodes available: insufficient cpu/memory/pods, hostPort conflict, tainted, or nodeSelector mismatch",
                 "default-scheduler",
             );
             continue;
         };
         rr += 1;
+        *node_pod_count.entry(node.to_string()).or_default() += 1;
         *node_used_cpu.entry(node.to_string()).or_default() += req_cpu;
         *node_used_mem.entry(node.to_string()).or_default() += req_mem;
         let ports = node_used_host_ports.entry(node.to_string()).or_default();
@@ -219,6 +229,11 @@ pub fn sync_scheduler(client: &Client) -> Result<String, ApiError> {
     } else {
         Ok(format!("scheduler bound {}", bound.join(", ")))
     }
+}
+
+/// Succeeded and Failed pods no longer count against a node's `pods` capacity.
+fn pod_terminated(pod: &Value) -> bool {
+    matches!(pod["status"]["phase"].as_str(), Some("Succeeded" | "Failed"))
 }
 
 fn pod_requests(pod: &Value) -> (u64, u64) {
@@ -407,6 +422,21 @@ pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiE
         let restart_policy = pod["spec"]["restartPolicy"].as_str().unwrap_or("Always");
         let exited = runtime_state.as_ref().is_some_and(|s| !s.running);
         let exit_code = runtime_state.as_ref().and_then(|s| s.exit_code);
+        let mut last_state = match &pod["status"]["containerStatuses"][0]["lastState"] {
+            Value::Null => json!({}),
+            prev => prev.clone(),
+        };
+        let previous_start = pod["status"]["containerStatuses"][0]["state"]["running"]["startedAt"].clone();
+        let mut record_restart = |count: &mut u64| {
+            *count = count.saturating_add(1);
+            let code = exit_code.unwrap_or(1);
+            last_state = json!({"terminated": {
+                "exitCode": code,
+                "reason": if code == 0 { "Completed" } else { "Error" },
+                "startedAt": previous_start,
+                "finishedAt": crate::store::now_rfc3339(),
+            }});
+        };
         // Succeeded/Failed are final unless the pod restarts Always; never
         // start their containers again (e.g. once the runtime removed them).
         if restart_policy != "Always" && matches!(pod["status"]["phase"].as_str(), Some("Succeeded" | "Failed")) {
@@ -416,103 +446,60 @@ pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiE
         // Static/mirror control-plane pods (etcd, kube-apiserver, …) are owned by
         // systemd/native supervise — CRI deliberately returns NoRuntime for them.
         // Do not treat that as CreateContainerError or they stay Pending forever.
-        let start_error: Option<(&'static str, String)> = if host_managed {
+        let wants_restart = exited
+            && (restart_policy == "Always" || (restart_policy == "OnFailure" && exit_code != Some(0)));
+        let start_error: Option<(&'static str, String)> = if host_managed || already {
             None
-        } else if !already {
-            if exited && restart_policy == "Always" {
-                restart_count = restart_count.saturating_add(1);
-                // Tear down so recreate picks up fixed env/args (e.g. $(CILIUM_DEBUG)).
-                crate::cri::stop_pod(&ns, &name);
-            }
-            if exited && restart_policy == "OnFailure" && exit_code != Some(0) {
-                // Job pods use OnFailure: tear down and recreate like Always.
-                restart_count = restart_count.saturating_add(1);
-                crate::cri::stop_pod(&ns, &name);
-                match crate::cri::start_container(&ns, &name, &pod) {
-                    crate::cri::StartOutcome::Started {
-                        image,
-                        pod_ip: cni_ip,
-                        pod_ipv6: cni_v6,
-                    } => {
-                        if let Some(real_ip) = cni_ip {
-                            ip = real_ip;
-                        }
-                        if let Some(real_v6) = cni_v6 {
-                            ipv6 = real_v6;
-                        }
+        } else if wants_restart {
+            let backing_off = pod["status"]["containerStatuses"][0]["state"]["waiting"]["reason"].as_str()
+                == Some("CrashLoopBackOff");
+            let key = pod["metadata"]["uid"]
+                .as_str()
+                .filter(|u| !u.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{ns}/{name}"));
+            let gate = {
+                let mut map = crash_backoffs().lock().unwrap_or_else(|e| e.into_inner());
+                restart_gate(map.entry(key).or_default(), backing_off, std::time::Instant::now())
+            };
+            match gate {
+                RestartGate::Wait { delay, newly_exited } => {
+                    if newly_exited {
+                        record_restart(&mut restart_count);
+                        let cname = pod["spec"]["containers"][0]["name"].as_str().unwrap_or("app");
                         emit_event(
                             client,
                             &ns,
                             "Pod",
                             &name,
-                            "Pulled",
-                            &format!("Container image \"{image}\" restarted (OnFailure)"),
+                            "BackOff",
+                            &format!("Back-off restarting failed container {cname} in pod {name}"),
                             "kubelet",
                         );
-                        None
                     }
-                    crate::cri::StartOutcome::ImagePullError(msg) => {
-                        emit_event(client, &ns, "Pod", &name, "Failed", &msg, "kubelet");
-                        Some(("ImagePullBackOff", msg))
-                    }
-                    crate::cri::StartOutcome::CreateError(msg) => {
-                        emit_event(client, &ns, "Pod", &name, "Failed", &msg, "kubelet");
-                        Some(("CreateContainerError", msg))
-                    }
-                    crate::cri::StartOutcome::NoRuntime => Some((
-                        "CreateContainerError",
-                        "no container runtime available for this pod".into(),
-                    )),
+                    let cname = pod["spec"]["containers"][0]["name"].as_str().unwrap_or("app");
+                    Some((
+                        "CrashLoopBackOff",
+                        format!(
+                            "back-off {}s restarting failed container={cname} pod={name}",
+                            delay.as_secs()
+                        ),
+                    ))
                 }
-            } else if exited && restart_policy != "Always" {
-                let code = exit_code.unwrap_or(-1);
-                Some((
-                    if code == 0 { "Completed" } else { "Error" },
-                    format!("container exited with code {code} (restartPolicy={restart_policy})"),
-                ))
-            } else {
-                match crate::cri::start_container(&ns, &name, &pod) {
-                    crate::cri::StartOutcome::Started {
-                        image,
-                        pod_ip: cni_ip,
-                        pod_ipv6: cni_v6,
-                    } => {
-                        if let Some(real_ip) = cni_ip {
-                            ip = real_ip;
-                        }
-                        if let Some(real_v6) = cni_v6 {
-                            ipv6 = real_v6;
-                        }
-                        emit_event(
-                            client,
-                            &ns,
-                            "Pod",
-                            &name,
-                            "Pulled",
-                            &format!("Container image \"{image}\" started via host runtime"),
-                            "kubelet",
-                        );
-                        None
-                    }
-                    crate::cri::StartOutcome::ImagePullError(msg) => {
-                        emit_event(client, &ns, "Pod", &name, "Failed", &msg, "kubelet");
-                        Some(("ImagePullBackOff", msg))
-                    }
-                    crate::cri::StartOutcome::CreateError(msg) => {
-                        emit_event(client, &ns, "Pod", &name, "Failed", &msg, "kubelet");
-                        Some(("CreateContainerError", msg))
-                    }
-                    crate::cri::StartOutcome::NoRuntime => {
-                        // Image pods must not be marked Running without a runtime.
-                        Some((
-                            "CreateContainerError",
-                            "no container runtime available for this pod".into(),
-                        ))
-                    }
+                RestartGate::Restart => {
+                    // Tear down so recreate picks up fixed env/args (e.g. $(CILIUM_DEBUG)).
+                    crate::cri::stop_pod(&ns, &name);
+                    start_app_container(client, &ns, &name, &pod, &mut ip, &mut ipv6, "restarted")
                 }
             }
+        } else if exited && restart_policy != "Always" {
+            let code = exit_code.unwrap_or(-1);
+            Some((
+                if code == 0 { "Completed" } else { "Error" },
+                format!("container exited with code {code} (restartPolicy={restart_policy})"),
+            ))
         } else {
-            None
+            start_app_container(client, &ns, &name, &pod, &mut ip, &mut ipv6, "started via host runtime")
         };
 
         let probe_ready = if start_error.is_some() {
@@ -556,6 +543,7 @@ pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiE
                         "ready": false,
                         "started": false,
                         "restartCount": restart_count,
+                        "lastState": last_state,
                         "state": state
                     })
                 } else {
@@ -566,6 +554,7 @@ pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiE
                         "ready": probe_ready,
                         "started": true,
                         "restartCount": restart_count,
+                        "lastState": last_state,
                         "state": {
                             "running": {
                                 "startedAt": started_at
@@ -579,7 +568,7 @@ pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiE
             "Failed"
         } else if start_error.as_ref().is_some_and(|(r, _)| *r == "Completed") {
             "Succeeded"
-        } else if start_error.is_some() {
+        } else if start_error.as_ref().is_some_and(|(r, _)| *r != "CrashLoopBackOff") {
             "Pending"
         } else {
             "Running"
@@ -1878,9 +1867,148 @@ fn pod_ip(name: &str) -> String {
     format!("10.244.0.{}", (hash % 200) + 2)
 }
 
+/// Upstream kubelet crash backoff: 10s doubling to 5m, reset after 10m of uptime.
+const BACKOFF_INITIAL: std::time::Duration = std::time::Duration::from_secs(10);
+const BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(300);
+const BACKOFF_RESET: std::time::Duration = std::time::Duration::from_secs(600);
+
+#[derive(Debug, Default)]
+struct CrashBackoff {
+    streak: u32,
+    /// Set while the exited container waits for its restart.
+    exited_at: Option<std::time::Instant>,
+    started_at: Option<std::time::Instant>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RestartGate {
+    Wait { delay: std::time::Duration, newly_exited: bool },
+    Restart,
+}
+
+fn crash_backoffs() -> &'static std::sync::Mutex<std::collections::HashMap<String, CrashBackoff>> {
+    static MAP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, CrashBackoff>>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(Default::default)
+}
+
+fn backoff_delay(streak: u32) -> std::time::Duration {
+    let shift = streak.saturating_sub(1).min(10);
+    (BACKOFF_INITIAL * (1u32 << shift)).min(BACKOFF_MAX)
+}
+
+/// Decide what to do with an exited container that its restartPolicy wants
+/// running again. `backing_off` is the published status (survives a kubelet
+/// restart, which loses this in-memory state, so the exit is not counted twice).
+fn restart_gate(entry: &mut CrashBackoff, backing_off: bool, now: std::time::Instant) -> RestartGate {
+    let newly_exited = entry.exited_at.is_none();
+    if newly_exited {
+        let ran_long = entry
+            .started_at
+            .is_some_and(|t| now.saturating_duration_since(t) >= BACKOFF_RESET);
+        entry.streak = if ran_long { 1 } else { entry.streak.saturating_add(1).max(1) };
+        entry.exited_at = Some(now);
+    }
+    let delay = backoff_delay(entry.streak);
+    let exited_at = entry.exited_at.unwrap_or(now);
+    if now.saturating_duration_since(exited_at) >= delay {
+        entry.exited_at = None;
+        entry.started_at = Some(now);
+        return RestartGate::Restart;
+    }
+    RestartGate::Wait {
+        delay,
+        newly_exited: newly_exited && !backing_off,
+    }
+}
+
+fn start_app_container(
+    client: &Client,
+    ns: &str,
+    name: &str,
+    pod: &Value,
+    ip: &mut String,
+    ipv6: &mut String,
+    verb: &str,
+) -> Option<(&'static str, String)> {
+    match crate::cri::start_container(ns, name, pod) {
+        crate::cri::StartOutcome::Started {
+            image,
+            pod_ip,
+            pod_ipv6,
+        } => {
+            if let Some(real) = pod_ip {
+                *ip = real;
+            }
+            if let Some(real) = pod_ipv6 {
+                *ipv6 = real;
+            }
+            emit_event(
+                client,
+                ns,
+                "Pod",
+                name,
+                "Pulled",
+                &format!("Container image \"{image}\" {verb}"),
+                "kubelet",
+            );
+            None
+        }
+        crate::cri::StartOutcome::ImagePullError(msg) => {
+            emit_event(client, ns, "Pod", name, "Failed", &msg, "kubelet");
+            Some(("ImagePullBackOff", msg))
+        }
+        crate::cri::StartOutcome::CreateError(msg) => {
+            emit_event(client, ns, "Pod", name, "Failed", &msg, "kubelet");
+            Some(("CreateContainerError", msg))
+        }
+        // Image pods must not be marked Running without a runtime.
+        crate::cri::StartOutcome::NoRuntime => Some((
+            "CreateContainerError",
+            "no container runtime available for this pod".into(),
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crash_backoff_doubles_caps_and_resets() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let mut e = CrashBackoff::default();
+        assert_eq!(
+            restart_gate(&mut e, false, t0),
+            RestartGate::Wait { delay: Duration::from_secs(10), newly_exited: true }
+        );
+        assert_eq!(
+            restart_gate(&mut e, true, t0 + Duration::from_secs(5)),
+            RestartGate::Wait { delay: Duration::from_secs(10), newly_exited: false }
+        );
+        assert_eq!(restart_gate(&mut e, true, t0 + Duration::from_secs(10)), RestartGate::Restart);
+        // Crashes again quickly: 20s, then up to the 5m cap.
+        let t1 = t0 + Duration::from_secs(12);
+        assert_eq!(
+            restart_gate(&mut e, false, t1),
+            RestartGate::Wait { delay: Duration::from_secs(20), newly_exited: true }
+        );
+        assert_eq!(backoff_delay(6), Duration::from_secs(300));
+        assert_eq!(backoff_delay(60), Duration::from_secs(300));
+        // A kubelet restart mid-backoff must not count the same exit twice.
+        let mut fresh = CrashBackoff::default();
+        assert!(matches!(
+            restart_gate(&mut fresh, true, t0),
+            RestartGate::Wait { newly_exited: false, .. }
+        ));
+        // Ran 10 minutes since the last restart: streak resets to 10s.
+        let mut long = CrashBackoff { streak: 5, exited_at: None, started_at: Some(t0) };
+        assert_eq!(
+            restart_gate(&mut long, false, t0 + Duration::from_secs(601)),
+            RestartGate::Wait { delay: Duration::from_secs(10), newly_exited: true }
+        );
+    }
 
     #[test]
     fn pod_requests_and_host_ports() {

@@ -46,6 +46,20 @@ pub fn supervise(pod_dir: &Path, node_name: &str, client: &Client) -> Result<Vec
         };
         for container in containers {
             let container_name = container["name"].as_str().unwrap_or("container");
+            if host_process_managed(&pod) && !owns_pid(pod_dir, namespace, name, container_name) {
+                if let Some(pid) = string_list(&container["command"])
+                    .first()
+                    .and_then(|bin| running_binary_pid(bin))
+                {
+                    note_once(
+                        pod_dir,
+                        namespace,
+                        name,
+                        &format!("skipped: already running as pid {pid} (host supervisor)"),
+                    )?;
+                    continue;
+                }
+            }
             if start_container(
                 pod_dir,
                 namespace,
@@ -177,6 +191,36 @@ fn note_once(pod_dir: &Path, namespace: &str, name: &str, message: &str) -> Resu
         }
     }
     note(pod_dir, namespace, name, message)
+}
+
+/// The pid file `launch` wrote for this container points at a live process.
+fn owns_pid(pod_dir: &Path, namespace: &str, name: &str, container: &str) -> bool {
+    fs::read_to_string(pod_dir.join(namespace).join(name).join(format!("{container}.pid")))
+        .ok()
+        .and_then(|text| text.trim().parse::<u32>().ok())
+        .is_some_and(|pid| pid > 0 && process_alive(pid))
+}
+
+/// A live process whose executable has the same file name as `bin`, e.g. a
+/// control-plane component the OS supervisor (pertiskd, systemd) already runs.
+/// Without this the kubelet starts a second copy from the static-pod manifest.
+fn running_binary_pid(bin: &str) -> Option<u32> {
+    let want = Path::new(bin).file_name()?;
+    for entry in fs::read_dir("/proc").ok()?.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid == std::process::id() {
+            continue;
+        }
+        if fs::read_link(entry.path().join("exe"))
+            .ok()
+            .is_some_and(|exe| exe.file_name() == Some(want))
+        {
+            return Some(pid);
+        }
+    }
+    None
 }
 
 fn launch(

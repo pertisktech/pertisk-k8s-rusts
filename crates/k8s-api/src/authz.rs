@@ -89,6 +89,22 @@ fn bootstrap_objects() -> Vec<(String, Value)> {
     ));
     // Drop the default User binding — callers bind ServiceAccounts explicitly.
     objects.retain(|(path, _)| path != &format!("{RBAC}/clusterrolebindings/system:auth-delegator"));
+    // Upstream bootstrap Role that aggregated API servers bind (RoleBinding
+    // `<name>-auth-reader`) to read the request-header CA ConfigMap.
+    objects.push((
+        format!("{RBAC}/namespaces/kube-system/roles/extension-apiserver-authentication-reader"),
+        json!({
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "Role",
+            "metadata": {"name": "extension-apiserver-authentication-reader", "namespace": "kube-system"},
+            "rules": [{
+                "apiGroups": [""],
+                "resources": ["configmaps"],
+                "resourceNames": ["extension-apiserver-authentication"],
+                "verbs": ["get", "list", "watch"]
+            }]
+        }),
+    ));
     objects
 }
 
@@ -766,6 +782,31 @@ mod tests {
         let text = String::from_utf8(err).unwrap();
         assert!(text.contains("forbidden"), "{text}");
         assert!(text.contains("cannot update nodes"), "{text}");
+    }
+
+    #[test]
+    fn auth_reader_role_is_seeded_for_aggregated_apiservers() {
+        let store = Store::default();
+        seed_bootstrap_roles(&store);
+        let user = "system:serviceaccount:kube-system:metrics-server";
+        let groups = vec!["system:serviceaccounts".into(), "system:authenticated".into()];
+        let cm = "/api/v1/namespaces/kube-system/configmaps/extension-apiserver-authentication";
+        assert!(!allowed(&store, user, &groups, "GET", cm, "", b""));
+        store.handle(
+            "PUT",
+            "/apis/rbac.authorization.k8s.io/v1/namespaces/kube-system/rolebindings/metrics-server-auth-reader",
+            br#"{"metadata":{"name":"metrics-server-auth-reader","namespace":"kube-system"},"subjects":[{"kind":"ServiceAccount","name":"metrics-server","namespace":"kube-system"}],"roleRef":{"kind":"Role","name":"extension-apiserver-authentication-reader"}}"#,
+        );
+        assert!(allowed(&store, user, &groups, "GET", cm, "", b""));
+        assert!(!allowed(
+            &store,
+            user,
+            &groups,
+            "GET",
+            "/api/v1/namespaces/kube-system/configmaps/coredns",
+            "",
+            b""
+        ));
     }
 
     #[test]

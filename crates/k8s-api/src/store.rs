@@ -1073,6 +1073,11 @@ impl Store {
                 meta.insert("uid".into(), json!(uid));
             }
         }
+        if resource.kind == "Node" {
+            if let Err(err) = self.ensure_node_pod_cidrs(&mut object, stored_existing.as_ref(), &name) {
+                return etcd_status(err);
+            }
+        }
         let persisted = without_version(&object);
         if let (Some(existing), Some(stored)) = (&existing, &stored_existing) {
             if without_version(stored) == persisted {
@@ -2513,22 +2518,7 @@ fn host_usage() -> (u64, u64, u64) {
         .unwrap_or(4.0);
     // Prefer /proc/stat busy fraction when we have a prior sample; else loadavg.
     let cpu_nano = host_cpu_nano(nproc);
-    let mut total_ki = 4 * 1024 * 1024u64;
-    let mut avail_ki = 3 * 1024 * 1024u64;
-    if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
-        for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("MemTotal:") {
-                if let Some(v) = rest.split_whitespace().next().and_then(|n| n.parse::<u64>().ok()) {
-                    total_ki = v;
-                }
-            } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
-                if let Some(v) = rest.split_whitespace().next().and_then(|n| n.parse::<u64>().ok()) {
-                    avail_ki = v;
-                }
-            }
-        }
-    }
-    let used_ki = total_ki.saturating_sub(avail_ki);
+    let (used_ki, avail_ki) = crate::kubelet_sync::host_memory_ki();
     let sample = Sample {
         at: Instant::now(),
         cpu_nano,
@@ -3030,6 +3020,71 @@ pub(crate) fn project_event_for_api(mut object: Value, api_version: &str) -> Val
     }
     out["deprecatedCount"] = count;
     out
+}
+
+/// Pod networks: one `10.244.N.0/24` + `fd00:10:244:N::/64` per node, N in 1..=254.
+fn pod_cidr_index(cidr: &str) -> Option<u8> {
+    let rest = cidr.strip_prefix("10.244.")?;
+    let (n, tail) = rest.split_once('.')?;
+    (tail == "0/24").then(|| n.parse::<u8>().ok()).flatten()
+}
+
+fn lowest_free_pod_cidr_index(used: &std::collections::HashSet<u8>) -> Option<u8> {
+    (1..=254u8).find(|n| !used.contains(n))
+}
+
+fn node_pod_cidrs(index: u8) -> (String, String) {
+    (format!("10.244.{index}.0/24"), format!("fd00:10:244:{index:x}::/64"))
+}
+
+impl Store {
+    /// Node IPAM: keep a node's pod CIDRs once assigned, otherwise give it the
+    /// lowest /24 no other node holds. Runs under this apiserver's write gate.
+    fn ensure_node_pod_cidrs(&self, node: &mut Value, stored: Option<&Value>, name: &str) -> Result<(), String> {
+        let has = |v: &Value| v["spec"]["podCIDRs"].as_array().is_some_and(|a| !a.is_empty());
+        if !node["spec"].is_object() {
+            node["spec"] = json!({});
+        }
+        if let Some(stored) = stored.filter(|s| has(s)) {
+            node["spec"]["podCIDR"] = stored["spec"]["podCIDR"].clone();
+            node["spec"]["podCIDRs"] = stored["spec"]["podCIDRs"].clone();
+            return Ok(());
+        }
+        let mut used = std::collections::HashSet::new();
+        for kv in self.etcd.range_prefix("/registry/nodes/")? {
+            let Ok(other) = serde_json::from_slice::<Value>(&kv.value) else { continue };
+            if other["metadata"]["name"].as_str() == Some(name) {
+                continue;
+            }
+            for cidr in other["spec"]["podCIDRs"].as_array().into_iter().flatten() {
+                if let Some(n) = cidr.as_str().and_then(pod_cidr_index) {
+                    used.insert(n);
+                }
+            }
+        }
+        if has(node) && !requested_pod_cidrs_taken(node, &used) {
+            return Ok(());
+        }
+        let Some(index) = lowest_free_pod_cidr_index(&used) else {
+            eprintln!("node {name}: no free pod CIDR in 10.244.0.0/16 (254 nodes)");
+            return Ok(());
+        };
+        let (v4, v6) = node_pod_cidrs(index);
+        node["spec"]["podCIDR"] = json!(v4);
+        node["spec"]["podCIDRs"] = json!([v4, v6]);
+        Ok(())
+    }
+}
+
+/// Node writes that carry pod CIDRs (older kubelets set them from a name hash)
+/// keep them only when no other node already holds the same range.
+fn requested_pod_cidrs_taken(node: &Value, used: &std::collections::HashSet<u8>) -> bool {
+    node["spec"]["podCIDRs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c.as_str().and_then(pod_cidr_index))
+        .any(|n| used.contains(&n))
 }
 
 fn ensure_service_dual_stack(object: &mut Value) {
@@ -4315,6 +4370,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pod_cidr_index_parses_and_allocates_lowest_free() {
+        assert_eq!(pod_cidr_index("10.244.112.0/24"), Some(112));
+        assert_eq!(pod_cidr_index("fd00:10:244:70::/64"), None);
+        assert_eq!(pod_cidr_index("10.245.1.0/24"), None);
+        let used: std::collections::HashSet<u8> = [1, 2, 4].into_iter().collect();
+        assert_eq!(lowest_free_pod_cidr_index(&used), Some(3));
+        let full: std::collections::HashSet<u8> = (1..=254).collect();
+        assert_eq!(lowest_free_pod_cidr_index(&full), None);
+        assert_eq!(node_pod_cidrs(112).1, "fd00:10:244:70::/64");
+    }
+
+    #[test]
     fn failure_statuses_carry_upstream_reasons() {
         let (code, body) = status(404, "leases \"x\" not found".into());
         let body: Value = serde_json::from_slice(&body).unwrap();
@@ -4520,6 +4587,50 @@ mod tests {
         assert_eq!(listed["items"][0]["metadata"]["name"], "control-plane");
         let (code, _) = store.handle("GET", "/healthz", b"");
         assert_eq!(code, 200);
+    }
+
+    #[test]
+    fn nodes_get_unique_stable_pod_cidrs() {
+        let store = Store::default();
+        let cidrs = |name: &str| {
+            let (_, body) = store.handle("GET", &format!("/api/v1/nodes/{name}"), b"");
+            let node: Value = serde_json::from_slice(&body).unwrap();
+            node["spec"]["podCIDRs"].clone()
+        };
+        for name in ["a", "b", "c"] {
+            let body = format!(r#"{{"metadata":{{"name":"{name}"}}}}"#);
+            let (code, _) = store.handle("PUT", &format!("/api/v1/nodes/{name}"), body.as_bytes());
+            assert_eq!(code, 201);
+        }
+        assert_eq!(cidrs("a"), json!(["10.244.1.0/24", "fd00:10:244:1::/64"]));
+        assert_eq!(cidrs("b"), json!(["10.244.2.0/24", "fd00:10:244:2::/64"]));
+        assert_eq!(cidrs("c")[0], "10.244.3.0/24");
+        // A kubelet status PUT without spec keeps the assignment.
+        let (code, _) = store.handle("PUT", "/api/v1/nodes/b", br#"{"metadata":{"name":"b"},"status":{}}"#);
+        assert_eq!(code, 200);
+        assert_eq!(cidrs("b")[0], "10.244.2.0/24");
+        // A freed /24 is reused by the next new node.
+        let (code, _) = store.handle("DELETE", "/api/v1/nodes/a", b"");
+        assert_eq!(code, 200);
+        let (code, _) = store.handle("PUT", "/api/v1/nodes/d", br#"{"metadata":{"name":"d"}}"#);
+        assert_eq!(code, 201);
+        assert_eq!(cidrs("d")[0], "10.244.1.0/24");
+        // A requested CIDR is kept when free, replaced when another node holds it,
+        // and cannot change once assigned.
+        let req = |name: &str, n: u8| {
+            format!(
+                r#"{{"metadata":{{"name":"{name}"}},"spec":{{"podCIDR":"10.244.{n}.0/24","podCIDRs":["10.244.{n}.0/24","fd00:10:244:{n:x}::/64"]}}}}"#
+            )
+        };
+        let (code, _) = store.handle("PUT", "/api/v1/nodes/e", req("e", 131).as_bytes());
+        assert_eq!(code, 201);
+        assert_eq!(cidrs("e")[0], "10.244.131.0/24");
+        let (code, _) = store.handle("PUT", "/api/v1/nodes/f", req("f", 2).as_bytes());
+        assert_eq!(code, 201);
+        assert_eq!(cidrs("f"), json!(["10.244.4.0/24", "fd00:10:244:4::/64"]));
+        let (code, _) = store.handle("PUT", "/api/v1/nodes/f", req("f", 200).as_bytes());
+        assert_eq!(code, 200);
+        assert_eq!(cidrs("f")[0], "10.244.4.0/24");
     }
 
     #[test]

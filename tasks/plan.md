@@ -47,6 +47,7 @@ Checked against the code and the two live clusters (pertisk-vms on CRI-O, Proxmo
 - [x] Controllers, scheduler, kubelet, and kube-proxy follow watches instead of `--once`
 - [x] kube-proxy programs host forwarding, not only a rules file (userspace TCP/UDP; ClusterIP aliases are opt-in)
 - [x] Leader election with `--leader-elect`: holder identity is `<hostname>_<pid>`, renewal every 10s with a 15s TTL, conflicts mean "not leader", creation uses POST so two candidates cannot both create the Lease
+- [x] Node IPAM (2026-12-22): the store assigns `spec.podCIDR(s)` when a Node is written. Stored CIDRs never change; requested CIDRs (older kubelets send a name hash) are kept only if no other node holds them; otherwise the lowest free `10.244.N.0/24` + `fd00:10:244:N::/64`. The hash in `kubelet_sync` is gone. Verified on mk-lab-p8 (OS 0.1.4): a Node asking for a taken /24 got `10.244.1.0/24`. Cluster CIDR is fixed, not taken from kubeadm `podSubnet`
 
 ## 5. Kubelet and node streams
 
@@ -65,6 +66,16 @@ Checked against the code and the two live clusters (pertisk-vms on CRI-O, Proxmo
 - [x] Rust `kubectl top nodes` prints `CPU(%)` and `MEMORY(%)` of allocatable, like upstream
 - [x] Pod sandbox DNS follows `dnsPolicy` / `dnsConfig` (`Default` = node resolvers, `None`, `ClusterFirst`, `ClusterFirstWithHostNet`). CoreDNS used to get the cluster DNS as upstream and crash-loop on `plugin/loop`
 - [x] TCP listener (`--allow-tcp`) parity so `kube-api-gateway` is not needed: anonymous `GET /healthz|/livez|/readyz|/version` (upstream `system:public-info-viewer`), protobuf OpenAPI v2 served as `application/octet-stream` (the `@` Accept name is not a valid Content-Type for Go), label/field selectors on HTTP/2 and HTTP/1.1 watches. `kube-api-gateway` forwards every request as its own kubeconfig identity and accepts clients without certs; do not expose it
+- [x] kubectl `get` tables match upstream printers (columns, `-o wide`, `-A` NAMESPACE, pod STATUS/RESTARTS, ordering, empty message); pertisk-quic-kos mgmt uses it because the apiserver has no server-side Table
+- [x] Kubelet volume perms without host `chmod`/`chown` (KOS rootfs has neither): emptyDir 0777, SA a+rX, fsGroup g+rwX via std. Fixes non-root pods writing emptyDir (metrics-server)
+- [x] Kubelet publishes `containerStatuses[].lastState.terminated` on restart
+- [x] Kubelet `supervise` skips a host-managed static pod (etcd, apiserver, controller-manager, scheduler) whose binary is already running under the OS supervisor; before, controller-manager/scheduler (no bound port to detect) ran twice on pertisk-kos control planes
+- [x] Seed upstream Role `kube-system/extension-apiserver-authentication-reader` (metrics-server panicked: cannot get configmaps)
+- [x] Node memory usage is upstream's working set (`MemTotal - MemFree - Inactive(file)`, cAdvisor root on cgroup v2), not `MemTotal - MemAvailable`, which adds the kernel watermark reserve (~160MiB on 8GiB) and read higher than `kubectl top` on upstream nodes
+- [x] `scripts/release-build.sh` strips Linux release binaries (`strip` in the build container); not via `[profile.release] strip`, which breaks proc-macro dylibs on macOS. Pertisk KOS keeps every shipped byte in RAM
+- [ ] Kubelet HTTPS server: `/metrics/resource` + `/stats/summary` on `status.daemonEndpoints.kubeletEndpoint.Port` (metrics-server gets connection refused today)
+- [x] Kubelet restart backoff (2026-12-22): exited `Always`/`OnFailure` containers wait 10s doubling to 5m (reset after 10m up) before the restart, status `waiting: CrashLoopBackOff` with the upstream message, phase stays Running, `BackOff` event once per crash; the exited container is kept until restart so its logs stay readable. Verified on mk-lab-p8 (OS 0.1.2): 10s/20s/40s/80s, Rust kubectl STATUS `CrashLoopBackOff`, RESTARTS `4 (1m ago)`
+- [ ] Kubelet serving cert SANs are `localhost`/`127.0.0.1` only (CN `kubelet`); add node name + node IPs (needed with the HTTPS server item above)
 
 ## 6. A cluster you can start from this checkout
 

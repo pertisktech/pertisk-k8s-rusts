@@ -15,6 +15,10 @@ struct Cli {
     /// Seconds to wait before reopening watches after the API disconnects.
     #[arg(long, default_value_t = 10)]
     sync_interval: u64,
+    /// Pods this node accepts (node `pods` capacity). Overrides `maxPods` in
+    /// `<root-dir>/kubelet.yaml`; default 110.
+    #[arg(long)]
+    max_pods: Option<u32>,
 }
 
 
@@ -32,6 +36,9 @@ fn main() {
 }
 
 fn run(cli: Cli) -> Result<(), i32> {
+    if let Some(n) = cli.max_pods.filter(|n| *n > 0) {
+        k8s_api::kubelet_set_max_pods(n);
+    }
     // Bind on all interfaces so the apiserver can proxy logs/exec to this
     // node's InternalIP:Port (loopback-only made remote `kubectl logs` hang).
     let exec_server = match k8s_api::kubelet_server_config(

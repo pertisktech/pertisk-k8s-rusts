@@ -20,6 +20,33 @@ fn go_arch() -> &'static str {
     }
 }
 
+const DEFAULT_MAX_PODS: u32 = 110;
+
+static MAX_PODS_FLAG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+/// `kubelet --max-pods`; takes precedence over `maxPods` in `<root>/kubelet.yaml`.
+pub fn set_max_pods(max_pods: u32) {
+    let _ = MAX_PODS_FLAG.set(max_pods);
+}
+
+fn max_pods(root: &Path) -> u32 {
+    if let Some(n) = MAX_PODS_FLAG.get() {
+        return *n;
+    }
+    std::fs::read_to_string(root.join("kubelet.yaml"))
+        .ok()
+        .and_then(|text| config_max_pods(&text))
+        .unwrap_or(DEFAULT_MAX_PODS)
+}
+
+/// Top-level `maxPods:` of a KubeletConfiguration document.
+fn config_max_pods(text: &str) -> Option<u32> {
+    text.lines()
+        .find_map(|line| line.strip_prefix("maxPods:"))
+        .and_then(|v| v.trim().trim_matches('"').parse::<u32>().ok())
+        .filter(|n| *n > 0)
+}
+
 /// Register this node and publish the static pod manifests under `root/manifests`.
 pub fn sync_once(root: &Path) -> Result<String, ApiError> {
     sync_inner(root, None)
@@ -38,7 +65,7 @@ fn sync_inner(root: &Path, kubelet_port: Option<u16>) -> Result<String, ApiError
     let node_name = config
         .node_name()
         .ok_or_else(|| ApiError::message("kubelet.conf user is not system:node:<name>"))?;
-    let node = upsert_node(&client, &node_name, kubelet_port)?;
+    let node = upsert_node(&client, &node_name, kubelet_port, max_pods(root))?;
     let pods = publish_static_pods(&client, root, &node_name)?;
     let running = crate::reconcile::mark_pods_running(&client, &node_name)?;
     let processes = crate::runtime::supervise(&root.join("pods"), &node_name, &client)?;
@@ -49,7 +76,7 @@ fn sync_inner(root: &Path, kubelet_port: Option<u16>) -> Result<String, ApiError
     ))
 }
 
-fn upsert_node(client: &Client, name: &str, kubelet_port: Option<u16>) -> Result<String, ApiError> {
+fn upsert_node(client: &Client, name: &str, kubelet_port: Option<u16>, max_pods: u32) -> Result<String, ApiError> {
     let path = format!("/api/v1/nodes/{name}");
     let mut node = match client.get_json(&path) {
         Ok(node) => node,
@@ -106,12 +133,7 @@ fn upsert_node(client: &Client, name: &str, kubelet_port: Option<u16>) -> Result
     if !node["spec"].is_object() {
         node["spec"] = json!({});
     }
-    if node["spec"]["podCIDRs"].as_array().map(|a| a.len()).unwrap_or(0) < 2 {
-        let (v4_cidr, v6_cidr) = node_pod_cidrs(name);
-        node["spec"]["podCIDR"] = json!(v4_cidr);
-        node["spec"]["podCIDRs"] = json!([v4_cidr, v6_cidr]);
-    }
-    let capacity = detect_capacity();
+    let capacity = detect_capacity(max_pods);
     status["capacity"] = capacity.clone();
     status["allocatable"] = capacity;
     status["nodeInfo"] = json!({
@@ -131,7 +153,7 @@ fn upsert_node(client: &Client, name: &str, kubelet_port: Option<u16>) -> Result
     Ok(name.to_string())
 }
 
-fn detect_capacity() -> Value {
+fn detect_capacity(max_pods: u32) -> Value {
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
@@ -151,7 +173,7 @@ fn detect_capacity() -> Value {
     json!({
         "cpu": cpus,
         "memory": format!("{mem_ki}Ki"),
-        "pods": "110",
+        "pods": max_pods.to_string(),
         "ephemeral-storage": format!("{fs_ki}Ki")
     })
 }
@@ -283,15 +305,6 @@ pub(crate) fn detect_node_ipv6() -> Option<String> {
         }
     }
     None
-}
-
-fn node_pod_cidrs(name: &str) -> (String, String) {
-    let mut hash = 0u32;
-    for byte in name.bytes() {
-        hash = hash.wrapping_mul(31).wrapping_add(u32::from(byte));
-    }
-    let idx = (hash % 250) + 1;
-    (format!("10.244.{idx}.0/24"), format!("fd00:10:244:{idx:x}::/64"))
 }
 
 /// Pods from `root/manifests`, named and annotated like their mirror pods.
@@ -458,24 +471,32 @@ fn detect_cpu_nano() -> u64 {
     10_000_000
 }
 
+/// Node memory `(working set, available)` in KiB, as upstream (cAdvisor root on
+/// cgroup v2): working set = `MemTotal - MemFree - Inactive(file)`, available =
+/// `MemTotal - working set`. `MemTotal - MemAvailable` also counts the kernel's
+/// watermark reserve (~160MiB on 8GiB) and reads higher than upstream `kubectl top`.
+pub(crate) fn node_memory_ki(meminfo: &str) -> (u64, u64) {
+    let field = |name: &str| {
+        meminfo.lines().find_map(|l| {
+            l.strip_prefix(name)
+                .and_then(|r| r.split_whitespace().next())
+                .and_then(|n| n.parse::<u64>().ok())
+        })
+    };
+    let total = field("MemTotal:").unwrap_or(4 * 1024 * 1024);
+    let free = field("MemFree:").unwrap_or(total / 4 * 3);
+    let inactive_file = field("Inactive(file):").unwrap_or(0);
+    let working_set = total.saturating_sub(free).saturating_sub(inactive_file);
+    (working_set, total.saturating_sub(working_set))
+}
+
+pub(crate) fn host_memory_ki() -> (u64, u64) {
+    node_memory_ki(&std::fs::read_to_string("/proc/meminfo").unwrap_or_default())
+}
+
 fn detect_host_metrics() -> (u64, u64, u64, u64, u64, u64) {
     let cpu_nano = detect_cpu_nano();
-    let mut total_ki = 4 * 1024 * 1024u64;
-    let mut avail_ki = 3 * 1024 * 1024u64;
-    if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
-        for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("MemTotal:") {
-                if let Some(v) = rest.split_whitespace().next().and_then(|n| n.parse::<u64>().ok()) {
-                    total_ki = v;
-                }
-            } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
-                if let Some(v) = rest.split_whitespace().next().and_then(|n| n.parse::<u64>().ok()) {
-                    avail_ki = v;
-                }
-            }
-        }
-    }
-    let used_ki = total_ki.saturating_sub(avail_ki);
+    let (used_ki, avail_ki) = host_memory_ki();
     let fs = node_fs_bytes().unwrap_or((
         50 * 1024 * 1024 * 1024u64,
         10 * 1024 * 1024 * 1024u64,
@@ -506,4 +527,30 @@ fn fs_bytes(path: &str) -> Option<(u64, u64, u64)> {
     }
     let used = (st.f_blocks as u64).saturating_sub(st.f_bfree as u64) * frsize;
     Some((cap, used, st.f_bavail as u64 * frsize))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{config_max_pods, node_memory_ki};
+
+    #[test]
+    fn kubelet_config_max_pods() {
+        let yaml = "apiVersion: kubelet.config.k8s.io/v1beta1\nkind: KubeletConfiguration\nmaxPods: 250\n";
+        assert_eq!(config_max_pods(yaml), Some(250));
+        assert_eq!(config_max_pods("maxPods: \"64\"\n"), Some(64));
+        assert_eq!(config_max_pods("kind: KubeletConfiguration\n"), None);
+        assert_eq!(config_max_pods("maxPods: 0\n"), None);
+    }
+
+    #[test]
+    fn node_memory_is_upstream_working_set() {
+        // wk-2 on Pertisk KOS: MemTotal - MemAvailable = 761Mi, upstream 597Mi.
+        let meminfo = "MemTotal:        8074664 kB\nMemFree:         7034160 kB\n\
+            MemAvailable:    7295584 kB\nBuffers:           62392 kB\n\
+            Active(file):      17408 kB\nInactive(file):   429200 kB\n";
+        let (ws, avail) = node_memory_ki(meminfo);
+        assert_eq!(ws, 8074664 - 7034160 - 429200);
+        assert_eq!(avail, 8074664 - ws);
+        assert_eq!(node_memory_ki("MemTotal: 1000 kB\nMemFree: 100 kB\n"), (900, 100));
+    }
 }

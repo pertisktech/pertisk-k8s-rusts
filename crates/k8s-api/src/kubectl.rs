@@ -39,26 +39,30 @@ pub fn get_with_output(
         }
     };
     let object = client.get_json(&path)?;
+    let show_namespace = namespaced && namespace.is_empty();
+    let as_table = |wide: bool| {
+        let list = if name.is_some() {
+            json!({"kind": format!("{}List", object["kind"].as_str().unwrap_or("")), "items": [object.clone()]})
+        } else {
+            object.clone()
+        };
+        if list["items"].as_array().is_some_and(Vec::is_empty) {
+            return if namespaced && !namespace.is_empty() {
+                format!("No resources found in {namespace} namespace.")
+            } else {
+                "No resources found".to_string()
+            };
+        }
+        table(&list, wide, show_namespace)
+    };
     match output {
         Some("json") => serde_json::to_string_pretty(&object).map_err(ApiError::message),
         Some("yaml") => serde_yaml::to_string(&object).map_err(ApiError::message),
-        Some("wide") => {
-            if name.is_some() {
-                Ok(table(&serde_json::json!({"kind": format!("{}List", object["kind"].as_str().unwrap_or("")), "items": [object]}), true))
-            } else {
-                Ok(table(&object, true))
-            }
-        }
+        Some("wide") => Ok(as_table(true)),
         Some(other) => Err(ApiError::message(format!(
             "unsupported output format {other}; expected wide, json, or yaml"
         ))),
-        None => {
-            if name.is_some() {
-                serde_yaml::to_string(&object).map_err(ApiError::message)
-            } else {
-                Ok(table(&object, false))
-            }
-        }
+        None => Ok(as_table(false)),
     }
 }
 
@@ -86,11 +90,12 @@ pub fn watch_get(
         );
         seen.insert(key);
     }
+    let show_namespace = namespaced && namespace.is_empty();
+    let wide = output == Some("wide");
     let initial = match output {
         Some("json") => serde_json::to_string_pretty(&initial_obj).map_err(ApiError::message)?,
         Some("yaml") => serde_yaml::to_string(&initial_obj).map_err(ApiError::message)?,
-        Some("wide") => table(&initial_obj, true),
-        _ => table(&initial_obj, false),
+        _ => table(&initial_obj, wide, show_namespace),
     };
     println!("{initial}");
     let mut stream = client.open_watch(&path)?;
@@ -112,16 +117,11 @@ pub fn watch_get(
                     continue;
                 }
                 seen.insert(key);
-                if plural == "events" {
-                    println!("{}", format_event_row(obj));
-                    continue;
+                let mut obj = obj.clone();
+                if obj["kind"].as_str().unwrap_or("").is_empty() {
+                    obj["kind"] = json!(initial_obj["kind"].as_str().unwrap_or("").trim_end_matches("List"));
                 }
-                let phase = obj["status"]["phase"].as_str().unwrap_or("");
-                if ns.is_empty() {
-                    println!("{kind:<10} {name} {phase}");
-                } else {
-                    println!("{kind:<10} {ns}/{name} {phase}");
-                }
+                println!("{}", watch_row(&obj, wide, show_namespace));
             }
             Err(err) if err.to_string().contains("timed out") => continue,
             Err(err) if err.to_string().contains("Timeout") || err.to_string().contains("watch closed") => {
@@ -1101,157 +1101,448 @@ fn resolve_resource(resource: &str) -> Result<(&'static str, &'static str, bool)
     Ok((plural, prefix, namespaced))
 }
 
-fn table(list: &Value, wide: bool) -> String {
-    let items = list["items"].as_array();
-    let Some(items) = items else {
+/// Render a list (or a `{kind: XList, items: [obj]}` wrapper) like upstream kubectl's
+/// server-side printers: same columns, wide-only columns behind `-o wide`, and a
+/// leading NAMESPACE column only for `-A`.
+fn table(list: &Value, wide: bool, show_namespace: bool) -> String {
+    let Some(items) = list["items"].as_array() else {
         return list.to_string();
     };
-    let kind = list["kind"].as_str().unwrap_or("");
-    let mut lines = Vec::new();
-    if kind == "NodeList" {
-        if wide {
-            lines.push("NAME\tSTATUS\tROLES\tAGE\tVERSION\tINTERNAL-IP\tOS-IMAGE\tKERNEL-VERSION\tCONTAINER-RUNTIME".to_string());
-        } else {
-            lines.push("NAME\tSTATUS\tROLES".to_string());
-        }
-        for item in items {
-            if wide {
-                let info = &item["status"]["nodeInfo"];
-                lines.push(format!(
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                    item["metadata"]["name"].as_str().unwrap_or(""),
-                    node_status(item),
-                    node_roles(item),
-                    format_age(item["metadata"]["creationTimestamp"].as_str().unwrap_or("")),
-                    info["kubeletVersion"].as_str().unwrap_or("<none>"),
-                    node_internal_ip(item),
-                    info["osImage"].as_str().unwrap_or("<unknown>"),
-                    info["kernelVersion"].as_str().unwrap_or("<unknown>"),
-                    info["containerRuntimeVersion"].as_str().unwrap_or("<unknown>"),
-                ));
-            } else {
-                lines.push(format!(
-                    "{}\t{}\t{}",
-                    item["metadata"]["name"].as_str().unwrap_or(""),
-                    node_status(item),
-                    node_roles(item)
-                ));
-            }
-        }
-    } else if kind == "NamespaceList" {
-        lines.push("NAME\tSTATUS\tAGE".to_string());
-        for item in items {
-            let phase = item["status"]["phase"].as_str().filter(|s| !s.is_empty()).unwrap_or("Active");
-            let age = format_age(item["metadata"]["creationTimestamp"].as_str().unwrap_or(""));
-            lines.push(format!(
-                "{}\t{}\t{}",
-                item["metadata"]["name"].as_str().unwrap_or(""),
-                phase,
-                age
-            ));
-        }
-    } else if kind == "EventList" {
-        lines.push("NAMESPACE\tLAST SEEN\tTYPE\tREASON\tOBJECT\tMESSAGE".to_string());
-        let mut sorted: Vec<&Value> = items.iter().collect();
+    let kind = list["kind"].as_str().unwrap_or("").trim_end_matches("List");
+    let mut sorted: Vec<&Value> = items.iter().collect();
+    if kind == "Event" {
         sorted.sort_by_key(|item| event_sort_key(item));
-        for item in sorted {
-            lines.push(event_columns(item));
-        }
-    } else if kind == "PodList" {
-        if wide {
-            lines.push("NAMESPACE\tNAME\tREADY\tSTATUS\tAGE\tIP\tNODE".to_string());
-        } else {
-            lines.push("NAMESPACE\tNAME\tREADY\tSTATUS\tAGE\tNODE".to_string());
-        }
-        for item in items {
-            let age = format_age(
-                item["metadata"]["creationTimestamp"]
-                    .as_str()
-                    .unwrap_or(""),
-            );
-            let ready = pod_ready_cells(item);
-            if wide {
-                lines.push(format!(
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                    item["metadata"]["namespace"].as_str().unwrap_or(""),
-                    item["metadata"]["name"].as_str().unwrap_or(""),
-                    ready,
-                    item["status"]["phase"].as_str().unwrap_or("Pending"),
-                    age,
-                    item["status"]["podIP"].as_str().unwrap_or("<none>"),
-                    item["spec"]["nodeName"].as_str().unwrap_or("<none>")
-                ));
-            } else {
-                lines.push(format!(
-                    "{}\t{}\t{}\t{}\t{}\t{}",
-                    item["metadata"]["namespace"].as_str().unwrap_or(""),
-                    item["metadata"]["name"].as_str().unwrap_or(""),
-                    ready,
-                    item["status"]["phase"].as_str().unwrap_or("Pending"),
-                    age,
-                    item["spec"]["nodeName"].as_str().unwrap_or("<none>")
-                ));
-            }
-        }
-    } else if kind == "DaemonSetList" {
-        lines.push("NAMESPACE\tNAME\tDESIRED\tCURRENT\tREADY\tUP-TO-DATE\tAVAILABLE\tAGE".to_string());
-        for item in items {
-            let status = &item["status"];
-            lines.push(format!(
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                item["metadata"]["namespace"].as_str().unwrap_or(""),
-                item["metadata"]["name"].as_str().unwrap_or(""),
-                status["desiredNumberScheduled"].as_u64().unwrap_or(0),
-                status["currentNumberScheduled"].as_u64().unwrap_or(0),
-                status["numberReady"].as_u64().unwrap_or(0),
-                status["updatedNumberScheduled"].as_u64().unwrap_or(0),
-                status["numberAvailable"].as_u64().unwrap_or(0),
-                format_age(item["metadata"]["creationTimestamp"].as_str().unwrap_or(""))
-            ));
-        }
-    } else if kind == "StatefulSetList" {
-        lines.push("NAMESPACE\tNAME\tREADY\tAGE".to_string());
-        for item in items {
-            let desired = item["spec"]["replicas"].as_u64().unwrap_or(1);
-            let ready = item["status"]["readyReplicas"].as_u64().unwrap_or(0);
-            lines.push(format!(
-                "{}\t{}\t{ready}/{desired}\t{}",
-                item["metadata"]["namespace"].as_str().unwrap_or(""),
-                item["metadata"]["name"].as_str().unwrap_or(""),
-                format_age(item["metadata"]["creationTimestamp"].as_str().unwrap_or(""))
-            ));
-        }
-    } else if kind == "DeploymentList" || kind == "ReplicaSetList" {
-        lines.push("NAMESPACE\tNAME\tREADY\tUP-TO-DATE\tAVAILABLE\tAGE".to_string());
-        for item in items {
-            let desired = item["spec"]["replicas"]
-                .as_u64()
-                .or_else(|| item["status"]["replicas"].as_u64())
-                .unwrap_or(1);
-            let ready = item["status"]["readyReplicas"].as_u64().unwrap_or(0);
-            let updated = item["status"]["updatedReplicas"].as_u64().unwrap_or(ready);
-            let available = item["status"]["availableReplicas"].as_u64().unwrap_or(ready);
-            lines.push(format!(
-                "{}\t{}\t{ready}/{desired}\t{updated}\t{available}\t{}",
-                item["metadata"]["namespace"].as_str().unwrap_or(""),
-                item["metadata"]["name"].as_str().unwrap_or(""),
-                format_age(item["metadata"]["creationTimestamp"].as_str().unwrap_or(""))
-            ));
-        }
     } else {
-        lines.push("NAMESPACE\tNAME".to_string());
-        for item in items {
-            lines.push(format!(
-                "{}\t{}",
-                item["metadata"]["namespace"].as_str().unwrap_or(""),
-                item["metadata"]["name"].as_str().unwrap_or("")
-            ));
-        }
+        sorted.sort_by_key(|item| {
+            let meta = &item["metadata"];
+            (
+                meta["namespace"].as_str().unwrap_or(""),
+                meta["name"].as_str().unwrap_or(""),
+            )
+        });
     }
-    if items.is_empty() {
-        lines.push(String::new());
+    let mut lines = Vec::new();
+    let (headers, _) = object_row(kind, &Value::Null, wide);
+    lines.push(join_row(show_namespace, "NAMESPACE", &headers));
+    for item in sorted {
+        let (_, cells) = object_row(kind, item, wide);
+        let ns = item["metadata"]["namespace"].as_str().unwrap_or("");
+        lines.push(join_row(show_namespace, ns, &cells));
     }
     align_columns(&lines)
+}
+
+/// One watch event as an aligned row without a header (upstream `kubectl get -w`).
+fn watch_row(object: &Value, wide: bool, show_namespace: bool) -> String {
+    let kind = object["kind"].as_str().unwrap_or("");
+    let (_, cells) = object_row(kind, object, wide);
+    let ns = object["metadata"]["namespace"].as_str().unwrap_or("");
+    join_row(show_namespace, ns, &cells).replace('\t', "   ")
+}
+
+fn join_row<S: AsRef<str>>(show_namespace: bool, namespace: &str, cells: &[S]) -> String {
+    let mut out: Vec<&str> = Vec::with_capacity(cells.len() + 1);
+    if show_namespace {
+        out.push(namespace);
+    }
+    out.extend(cells.iter().map(AsRef::as_ref));
+    out.join("\t")
+}
+
+fn str_or<'a>(v: &'a Value, default: &'a str) -> &'a str {
+    v.as_str().filter(|s| !s.is_empty()).unwrap_or(default)
+}
+
+fn count(v: &Value) -> String {
+    v.as_u64().unwrap_or(0).to_string()
+}
+
+/// Headers and cells for one object of `kind`; `item` may be `Null` to get headers only.
+fn object_row(kind: &str, item: &Value, wide: bool) -> (Vec<&'static str>, Vec<String>) {
+    let meta = &item["metadata"];
+    let name = meta["name"].as_str().unwrap_or("").to_string();
+    let age = format_age(meta["creationTimestamp"].as_str().unwrap_or(""));
+    let spec = &item["spec"];
+    let status = &item["status"];
+    let (mut headers, mut cells, wide_headers, wide_cells): (Vec<&str>, Vec<String>, Vec<&str>, Vec<String>) =
+        match kind {
+            "Node" => {
+                let info = &status["nodeInfo"];
+                let mut st = node_status(item);
+                if spec["unschedulable"].as_bool() == Some(true) {
+                    st.push_str(",SchedulingDisabled");
+                }
+                (
+                    vec!["NAME", "STATUS", "ROLES", "AGE", "VERSION"],
+                    vec![name, st, node_roles(item), age, str_or(&info["kubeletVersion"], "").into()],
+                    vec!["INTERNAL-IP", "EXTERNAL-IP", "OS-IMAGE", "KERNEL-VERSION", "CONTAINER-RUNTIME"],
+                    vec![
+                        node_internal_ip(item).into(),
+                        node_address(item, "ExternalIP"),
+                        str_or(&info["osImage"], "<unknown>").into(),
+                        str_or(&info["kernelVersion"], "<unknown>").into(),
+                        str_or(&info["containerRuntimeVersion"], "<unknown>").into(),
+                    ],
+                )
+            }
+            "Pod" => {
+                let gates = spec["readinessGates"].as_array().map(Vec::len).unwrap_or(0);
+                let gates = if gates == 0 {
+                    "<none>".to_string()
+                } else {
+                    let ready = spec["readinessGates"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|g| {
+                            status["conditions"].as_array().into_iter().flatten().any(|c| {
+                                c["type"] == g["conditionType"] && c["status"] == "True"
+                            })
+                        })
+                        .count();
+                    format!("{ready}/{gates}")
+                };
+                (
+                    vec!["NAME", "READY", "STATUS", "RESTARTS", "AGE"],
+                    vec![name, pod_ready_cells(item), pod_status(item), pod_restarts(item), age],
+                    vec!["IP", "NODE", "NOMINATED NODE", "READINESS GATES"],
+                    vec![
+                        str_or(&status["podIP"], "<none>").into(),
+                        str_or(&spec["nodeName"], "<none>").into(),
+                        str_or(&status["nominatedNodeName"], "<none>").into(),
+                        gates,
+                    ],
+                )
+            }
+            "Namespace" => (
+                vec!["NAME", "STATUS", "AGE"],
+                vec![name, str_or(&status["phase"], "Active").into(), age],
+                vec![],
+                vec![],
+            ),
+            "Deployment" => {
+                let desired = spec["replicas"].as_u64().unwrap_or(1);
+                (
+                    vec!["NAME", "READY", "UP-TO-DATE", "AVAILABLE", "AGE"],
+                    vec![
+                        name,
+                        format!("{}/{desired}", status["readyReplicas"].as_u64().unwrap_or(0)),
+                        count(&status["updatedReplicas"]),
+                        count(&status["availableReplicas"]),
+                        age,
+                    ],
+                    vec!["CONTAINERS", "IMAGES", "SELECTOR"],
+                    workload_wide(item, true),
+                )
+            }
+            "ReplicaSet" => (
+                vec!["NAME", "DESIRED", "CURRENT", "READY", "AGE"],
+                vec![
+                    name,
+                    spec["replicas"].as_u64().unwrap_or(1).to_string(),
+                    count(&status["replicas"]),
+                    count(&status["readyReplicas"]),
+                    age,
+                ],
+                vec!["CONTAINERS", "IMAGES", "SELECTOR"],
+                workload_wide(item, true),
+            ),
+            "StatefulSet" => (
+                vec!["NAME", "READY", "AGE"],
+                vec![
+                    name,
+                    format!(
+                        "{}/{}",
+                        status["readyReplicas"].as_u64().unwrap_or(0),
+                        spec["replicas"].as_u64().unwrap_or(1)
+                    ),
+                    age,
+                ],
+                vec!["CONTAINERS", "IMAGES"],
+                workload_wide(item, false),
+            ),
+            "DaemonSet" => (
+                vec!["NAME", "DESIRED", "CURRENT", "READY", "UP-TO-DATE", "AVAILABLE", "NODE SELECTOR", "AGE"],
+                vec![
+                    name,
+                    count(&status["desiredNumberScheduled"]),
+                    count(&status["currentNumberScheduled"]),
+                    count(&status["numberReady"]),
+                    count(&status["updatedNumberScheduled"]),
+                    count(&status["numberAvailable"]),
+                    key_values(&spec["template"]["spec"]["nodeSelector"]),
+                    age,
+                ],
+                vec!["CONTAINERS", "IMAGES", "SELECTOR"],
+                workload_wide(item, true),
+            ),
+            "Service" => (
+                vec!["NAME", "TYPE", "CLUSTER-IP", "EXTERNAL-IP", "PORT(S)", "AGE"],
+                vec![
+                    name,
+                    str_or(&spec["type"], "ClusterIP").into(),
+                    str_or(&spec["clusterIP"], "<none>").into(),
+                    service_external_ip(item),
+                    service_ports(item),
+                    age,
+                ],
+                vec!["SELECTOR"],
+                vec![key_values(&spec["selector"])],
+            ),
+            "ConfigMap" => {
+                let n = item["data"].as_object().map(|m| m.len()).unwrap_or(0)
+                    + item["binaryData"].as_object().map(|m| m.len()).unwrap_or(0);
+                (vec!["NAME", "DATA", "AGE"], vec![name, n.to_string(), age], vec![], vec![])
+            }
+            "Secret" => {
+                let n = item["data"].as_object().map(|m| m.len()).unwrap_or(0);
+                (
+                    vec!["NAME", "TYPE", "DATA", "AGE"],
+                    vec![name, str_or(&item["type"], "Opaque").into(), n.to_string(), age],
+                    vec![],
+                    vec![],
+                )
+            }
+            "Ingress" => {
+                let hosts: Vec<&str> = spec["rules"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|r| r["host"].as_str())
+                    .collect();
+                let ports = if spec["tls"].as_array().is_some_and(|t| !t.is_empty()) {
+                    "80, 443"
+                } else {
+                    "80"
+                };
+                (
+                    vec!["NAME", "CLASS", "HOSTS", "ADDRESS", "PORTS", "AGE"],
+                    vec![
+                        name,
+                        str_or(&spec["ingressClassName"], "<none>").into(),
+                        if hosts.is_empty() { "*".into() } else { hosts.join(",") },
+                        lb_addresses(item).unwrap_or_default(),
+                        ports.into(),
+                        age,
+                    ],
+                    vec![],
+                    vec![],
+                )
+            }
+            "Event" => (
+                vec!["LAST SEEN", "TYPE", "REASON", "OBJECT", "MESSAGE"],
+                event_cells(item),
+                vec![],
+                vec![],
+            ),
+            _ => (vec!["NAME", "AGE"], vec![name, age], vec![], vec![]),
+        };
+    if wide {
+        headers.extend(wide_headers);
+        cells.extend(wide_cells);
+    }
+    (headers, cells)
+}
+
+fn node_address(node: &Value, kind: &str) -> String {
+    node["status"]["addresses"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|a| a["type"] == kind)
+        .filter_map(|a| a["address"].as_str())
+        .next()
+        .unwrap_or("<none>")
+        .to_string()
+}
+
+fn key_values(map: &Value) -> String {
+    let Some(map) = map.as_object().filter(|m| !m.is_empty()) else {
+        return "<none>".into();
+    };
+    let mut pairs: Vec<String> = map
+        .iter()
+        .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or("")))
+        .collect();
+    pairs.sort();
+    pairs.join(",")
+}
+
+/// CONTAINERS, IMAGES and (optionally) SELECTOR for workload `-o wide`.
+fn workload_wide(item: &Value, with_selector: bool) -> Vec<String> {
+    let containers = item["spec"]["template"]["spec"]["containers"].as_array();
+    let names: Vec<&str> = containers
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c["name"].as_str())
+        .collect();
+    let images: Vec<&str> = containers
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c["image"].as_str())
+        .collect();
+    let mut cells = vec![names.join(","), images.join(",")];
+    if with_selector {
+        cells.push(key_values(&item["spec"]["selector"]["matchLabels"]));
+    }
+    cells
+}
+
+fn lb_addresses(item: &Value) -> Option<String> {
+    let ingress: Vec<&str> = item["status"]["loadBalancer"]["ingress"]
+        .as_array()?
+        .iter()
+        .filter_map(|i| i["ip"].as_str().or_else(|| i["hostname"].as_str()))
+        .collect();
+    (!ingress.is_empty()).then(|| ingress.join(","))
+}
+
+fn service_external_ip(svc: &Value) -> String {
+    let spec = &svc["spec"];
+    let external: Vec<&str> = spec["externalIPs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    match spec["type"].as_str().unwrap_or("ClusterIP") {
+        "ExternalName" => str_or(&spec["externalName"], "<none>").into(),
+        "LoadBalancer" => {
+            let mut all: Vec<String> = lb_addresses(svc).into_iter().collect();
+            all.extend(external.iter().map(|s| s.to_string()));
+            if all.is_empty() {
+                "<pending>".into()
+            } else {
+                all.join(",")
+            }
+        }
+        _ if !external.is_empty() => external.join(","),
+        _ => "<none>".into(),
+    }
+}
+
+fn service_ports(svc: &Value) -> String {
+    let ports: Vec<String> = svc["spec"]["ports"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|p| {
+            let proto = p["protocol"].as_str().unwrap_or("TCP");
+            match p["nodePort"].as_u64() {
+                Some(node) => format!("{}:{node}/{proto}", p["port"]),
+                None => format!("{}/{proto}", p["port"]),
+            }
+        })
+        .collect();
+    if ports.is_empty() {
+        "<none>".into()
+    } else {
+        ports.join(",")
+    }
+}
+
+/// Pod STATUS as upstream `printPod` reports it (waiting/terminated reasons, Init:…, Terminating).
+pub(crate) fn pod_status(pod: &Value) -> String {
+    let status = &pod["status"];
+    let mut reason = str_or(&status["reason"], str_or(&status["phase"], "Pending")).to_string();
+    let init_total = pod["spec"]["initContainers"].as_array().map(Vec::len).unwrap_or(0);
+    let mut initializing = false;
+    for (i, c) in status["initContainerStatuses"].as_array().into_iter().flatten().enumerate() {
+        let state = &c["state"];
+        if state["terminated"]["exitCode"].as_i64() == Some(0) {
+            continue;
+        }
+        initializing = true;
+        if state["terminated"].is_object() {
+            let t = &state["terminated"];
+            reason = match t["reason"].as_str().filter(|r| !r.is_empty()) {
+                Some(r) => format!("Init:{r}"),
+                None if t["signal"].as_i64().unwrap_or(0) != 0 => format!("Init:Signal:{}", t["signal"]),
+                None => format!("Init:ExitCode:{}", t["exitCode"]),
+            };
+        } else if let Some(r) = state["waiting"]["reason"]
+            .as_str()
+            .filter(|r| !r.is_empty() && *r != "PodInitializing")
+        {
+            reason = format!("Init:{r}");
+        } else {
+            reason = format!("Init:{i}/{init_total}");
+        }
+        break;
+    }
+    if !initializing {
+        let mut has_running = false;
+        for c in status["containerStatuses"].as_array().into_iter().flatten().rev() {
+            let state = &c["state"];
+            if let Some(r) = state["waiting"]["reason"].as_str().filter(|r| !r.is_empty()) {
+                reason = r.to_string();
+            } else if state["terminated"].is_object() {
+                let t = &state["terminated"];
+                reason = match t["reason"].as_str().filter(|r| !r.is_empty()) {
+                    Some(r) => r.to_string(),
+                    None if t["signal"].as_i64().unwrap_or(0) != 0 => format!("Signal:{}", t["signal"]),
+                    None => format!("ExitCode:{}", t["exitCode"]),
+                };
+            } else if state["running"].is_object() && c["ready"] == true {
+                has_running = true;
+            }
+        }
+        if reason == "Completed" && has_running {
+            let ready = status["conditions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|c| c["type"] == "Ready" && c["status"] == "True");
+            reason = if ready { "Running" } else { "NotReady" }.into();
+        }
+    }
+    if pod["metadata"]["deletionTimestamp"].is_string() {
+        reason = if status["reason"] == "NodeLost" { "Unknown" } else { "Terminating" }.into();
+    }
+    reason
+}
+
+/// RESTARTS as upstream prints it: total restarts, plus `(5m ago)` for the latest one.
+fn pod_restarts(pod: &Value) -> String {
+    let mut total = 0;
+    let mut last: Option<u64> = None;
+    for c in pod["status"]["containerStatuses"].as_array().into_iter().flatten() {
+        total += c["restartCount"].as_u64().unwrap_or(0);
+        if let Some(t) = c["lastState"]["terminated"]["finishedAt"]
+            .as_str()
+            .and_then(parse_rfc3339_secs)
+        {
+            last = Some(last.map_or(t, |l| l.max(t)));
+        }
+    }
+    match last {
+        Some(t) if total > 0 => {
+            let ts = format_rfc3339_secs(t);
+            format!("{total} ({} ago)", format_age(&ts))
+        }
+        _ => total.to_string(),
+    }
+}
+
+fn format_rfc3339_secs(secs: u64) -> String {
+    let days = (secs / 86400) as i64;
+    let rem = secs % 86400;
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
 }
 
 fn event_last_seen(item: &Value) -> &str {
@@ -1267,8 +1558,7 @@ fn event_sort_key(item: &Value) -> u64 {
     parse_rfc3339_secs(event_last_seen(item)).unwrap_or(0)
 }
 
-fn event_columns(item: &Value) -> String {
-    let ns = item["metadata"]["namespace"].as_str().unwrap_or("");
+fn event_cells(item: &Value) -> Vec<String> {
     let age = format_age(event_last_seen(item));
     let typ = item["type"].as_str().unwrap_or("Normal");
     let reason = item["reason"].as_str().unwrap_or("");
@@ -1287,11 +1577,7 @@ fn event_columns(item: &Value) -> String {
         .as_str()
         .or_else(|| item["note"].as_str())
         .unwrap_or("");
-    format!("{ns}\t{age}\t{typ}\t{reason}\t{obj}\t{msg}")
-}
-
-fn format_event_row(item: &Value) -> String {
-    event_columns(item).replace('\t', "   ")
+    vec![age, typ.into(), reason.into(), obj, msg.into()]
 }
 
 fn pod_ready_cells(pod: &Value) -> String {
@@ -1527,13 +1813,19 @@ mod tests {
                 }
             }]
         });
-        let narrow = table(&nodes, false);
-        assert!(narrow.contains("worker"));
+        let narrow = table(&nodes, false, false);
+        assert_eq!(
+            narrow.lines().next().unwrap().split_whitespace().collect::<Vec<_>>(),
+            ["NAME", "STATUS", "ROLES", "AGE", "VERSION"]
+        );
+        assert!(narrow.contains("v1.0.0"));
         assert!(narrow.contains("Ready"));
         assert!(narrow.contains("worker"));
-        let wide = table(&nodes, true);
+        let wide = table(&nodes, true, false);
         assert!(wide.contains("10.0.0.1"));
-        assert!(wide.contains("v1.0.0"));
+        assert!(wide.starts_with("NAME"));
+        assert!(wide.contains("INTERNAL-IP   EXTERNAL-IP   OS-IMAGE"));
+        assert!(wide.contains("<none>"));
 
         let pods = json!({
             "kind": "PodList",
@@ -1551,15 +1843,20 @@ mod tests {
                 }
             }]
         });
-        let out = table(&pods, true);
+        let out = table(&pods, true, false);
         assert!(out.contains("web"));
         assert!(out.contains("1/1"));
         assert!(out.contains("10.244.0.2"));
+        assert!(out.contains("NOMINATED NODE   READINESS GATES"));
+        assert!(!out.contains("NAMESPACE"));
+        let narrow = table(&pods, false, true);
+        assert!(narrow.starts_with("NAMESPACE   NAME   READY   STATUS    RESTARTS   AGE"));
+        assert!(!narrow.contains("10.244.0.2"));
 
-        let empty = table(&json!({"kind": "PodList", "items": []}), false);
+        let empty = table(&json!({"kind": "PodList", "items": []}), false, true);
         assert!(empty.contains("NAMESPACE"));
 
-        let fallback = table(&json!({"kind": "Status", "message": "nope"}), false);
+        let fallback = table(&json!({"kind": "Status", "message": "nope"}), false, false);
         assert!(fallback.contains("nope"));
     }
 
@@ -1614,7 +1911,7 @@ mod tests {
                 "status": {"phase": "Active"}
             }]
         });
-        let out = table(&ns, false);
+        let out = table(&ns, false, false);
         assert!(out.contains("default"));
         assert!(out.contains("Active"));
 
@@ -1629,7 +1926,7 @@ mod tests {
                 "message": "boom"
             }]
         });
-        let out = table(&events, false);
+        let out = table(&events, false, false);
         assert!(out.contains("Warning"));
         assert!(out.contains("Failed"));
         assert!(out.contains("pod/web"));
@@ -1638,7 +1935,8 @@ mod tests {
             event_last_seen(&events["items"][0]),
             "2020-01-02T00:00:00Z"
         );
-        assert!(format_event_row(&events["items"][0]).contains("Warning"));
+        assert!(out.starts_with("LAST SEEN"));
+        assert!(watch_row(&events["items"][0], false, true).starts_with("default   "));
 
         let ds = json!({
             "kind": "DaemonSetList",
@@ -1657,7 +1955,7 @@ mod tests {
                 }
             }]
         });
-        assert!(table(&ds, false).contains("agent"));
+        assert!(table(&ds, false, false).contains("agent"));
 
         let deploy = json!({
             "kind": "DeploymentList",
@@ -1675,7 +1973,7 @@ mod tests {
                 }
             }]
         });
-        let out = table(&deploy, false);
+        let out = table(&deploy, false, false);
         assert!(out.contains("2/3"));
 
         let sts = json!({
@@ -1690,13 +1988,46 @@ mod tests {
                 "status": {"readyReplicas": 1}
             }]
         });
-        assert!(table(&sts, false).contains("1/2"));
+        assert!(table(&sts, false, false).contains("1/2"));
 
         let generic = json!({
             "kind": "SecretList",
             "items": [{"metadata": {"namespace": "ns", "name": "tok"}}]
         });
-        assert!(table(&generic, false).contains("tok"));
+        assert!(table(&generic, false, false).contains("tok"));
+    }
+
+    #[test]
+    fn pod_status_and_restarts_follow_upstream() {
+        let crash = json!({
+            "status": {"phase": "Running", "containerStatuses": [{
+                "restartCount": 3,
+                "state": {"waiting": {"reason": "CrashLoopBackOff"}},
+                "lastState": {"terminated": {"finishedAt": "2020-01-01T00:00:00Z"}}
+            }]}
+        });
+        assert_eq!(pod_status(&crash), "CrashLoopBackOff");
+        assert!(pod_restarts(&crash).starts_with("3 ("));
+        assert!(pod_restarts(&crash).ends_with(" ago)"));
+
+        let init = json!({
+            "spec": {"initContainers": [{}, {}]},
+            "status": {"phase": "Pending", "initContainerStatuses": [
+                {"state": {"terminated": {"exitCode": 0}}},
+                {"state": {"running": {}}}
+            ]}
+        });
+        assert_eq!(pod_status(&init), "Init:1/2");
+
+        let done = json!({"status": {"phase": "Succeeded", "containerStatuses": [
+            {"state": {"terminated": {"reason": "Completed", "exitCode": 0}}}
+        ]}});
+        assert_eq!(pod_status(&done), "Completed");
+        assert_eq!(pod_restarts(&done), "0");
+
+        let deleting = json!({"metadata": {"deletionTimestamp": "x"}, "status": {"phase": "Running"}});
+        assert_eq!(pod_status(&deleting), "Terminating");
+        assert_eq!(format_rfc3339_secs(1_577_836_800), "2020-01-01T00:00:00Z");
     }
 
     #[test]

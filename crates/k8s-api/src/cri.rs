@@ -753,6 +753,41 @@ pub fn refresh_service_account_token(namespace: &str, pod_name: &str, pod: &Valu
     }
 }
 
+/// `chmod -R <who>+rw?X` without a `chmod` binary (KOS rootfs has none): OR
+/// `bits` into every mode, plus `exec_bits` on directories and already-executable files.
+fn grant_mode_recursive(path: &Path, bits: u32, exec_bits: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    let mode = meta.permissions().mode() & 0o7777;
+    let mut want = mode | bits;
+    if meta.is_dir() || mode & 0o111 != 0 {
+        want |= exec_bits;
+    }
+    if want != mode {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(want));
+    }
+    if meta.is_dir() {
+        for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+            grant_mode_recursive(&entry.path(), bits, exec_bits);
+        }
+    }
+}
+
+/// `chown -R :gid` without a `chown` binary.
+fn chown_group_recursive(path: &Path, gid: u32) {
+    let _ = std::os::unix::fs::lchown(path, None, Some(gid));
+    if fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+        for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+            chown_group_recursive(&entry.path(), gid);
+        }
+    }
+}
+
 /// Materialize host paths for every pod volume (emptyDir, hostPath, …) once so
 /// init and app containers share the same directories.
 fn prepare_volume_roots(dir: &Path, namespace: &str, pod: &Value) -> HashMap<String, PathBuf> {
@@ -769,7 +804,7 @@ fn prepare_volume_roots(dir: &Path, namespace: &str, pod: &Value) -> HashMap<Str
         // Containers often run non-root; projected SA files must be readable.
         // Use shared MCS level s0 (not a private :Z category) so every sandbox
         // can read the token — private labels cause "permission denied".
-        let _ = run_ok("chmod", &["-R", "a+rX", &sa_dir.to_string_lossy()]);
+        grant_mode_recursive(&sa_dir, 0o444, 0o111);
         let _ = run_ok(
             "chcon",
             &[
@@ -804,7 +839,7 @@ fn prepare_volume_roots(dir: &Path, namespace: &str, pod: &Value) -> HashMap<Str
         {
             let ed = dir.join("volumes").join(vname);
             if fs::create_dir_all(&ed).is_ok() {
-                let _ = run_ok("chmod", &["-R", "a+rwX", &ed.to_string_lossy()]);
+                grant_mode_recursive(&ed, 0o666, 0o111);
                 let _ = run_ok(
                     "chcon",
                     &[
@@ -886,11 +921,8 @@ fn prepare_volume_roots(dir: &Path, namespace: &str, pod: &Value) -> HashMap<Str
                 // Match pod fsGroup so non-root containers can write (NFS often
                 // ignores fsGroup; explicit chown covers static NFS PVs).
                 if let Some(gid) = pod["spec"]["securityContext"]["fsGroup"].as_u64() {
-                    let _ = run_ok(
-                        "chown",
-                        &["-R", &format!(":{gid}"), &target.to_string_lossy()],
-                    );
-                    let _ = run_ok("chmod", &["-R", "g+rwX", &target.to_string_lossy()]);
+                    chown_group_recursive(&target, gid as u32);
+                    grant_mode_recursive(&target, 0o060, 0o010);
                 }
                 roots.insert(vname.to_string(), target);
             }
@@ -2815,6 +2847,23 @@ mod tests {
         assert_eq!(cfg["log_directory"], "/tmp/x");
         assert_eq!(cfg["linux"]["security_context"]["namespace_options"]["network"], 2);
         assert!(cfg.get("hostname").is_none());
+    }
+
+    #[test]
+    fn grant_mode_recursive_matches_chmod_symbolic_x() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("pertisk-grant-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(dir.join("sub/data"), "x").unwrap();
+        fs::set_permissions(dir.join("sub/data"), fs::Permissions::from_mode(0o600)).unwrap();
+        grant_mode_recursive(&dir, 0o666, 0o111);
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dir), 0o777);
+        assert_eq!(mode(&dir.join("sub")), 0o777);
+        assert_eq!(mode(&dir.join("sub/data")), 0o666);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

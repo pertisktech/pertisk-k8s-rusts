@@ -644,6 +644,72 @@ fn scheduler_binds_a_pod_when_its_watch_fires() {
 }
 
 #[test]
+fn scheduler_respects_node_pods_capacity() {
+    let material = certs();
+    let server = k8s_api::spawn_background(ServerConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        cert_pem: material.server_cert,
+        key_pem: material.server_key,
+        client_ca_pem: material.ca_cert.clone(),
+        role: ExecRole::Terminate,
+        pod_dir: None,
+        ca_key_pem: None,
+        etcd_dir: None,
+    })
+    .unwrap();
+    let client = Client {
+        addr: server.addr,
+        server_name: "localhost".into(),
+        ca_pem: material.ca_cert,
+        cert_pem: material.client_cert,
+        key_pem: material.client_key,
+    };
+    client
+        .put_json(
+            "/api/v1/nodes/tiny",
+            &serde_json::json!({
+                "metadata": {"name": "tiny"},
+                "status": {
+                    "conditions": [{"type": "Ready", "status": "True"}],
+                    "allocatable": {"pods": "1"}
+                }
+            }),
+        )
+        .unwrap();
+    for name in ["one", "two"] {
+        client
+            .put_json(
+                &format!("/api/v1/namespaces/default/pods/{name}"),
+                &serde_json::json!({
+                    "metadata": {"name": name, "namespace": "default"},
+                    "spec": {"containers": [{"name": "c", "image": "local"}]},
+                    "status": {"phase": "Pending"}
+                }),
+            )
+            .unwrap();
+    }
+    let node_of = |name: &str| {
+        client.get_json(&format!("/api/v1/namespaces/default/pods/{name}")).unwrap()["spec"]["nodeName"]
+            .as_str()
+            .unwrap_or("")
+            .to_string()
+    };
+    k8s_api::sync_scheduler(&client).unwrap();
+    let bound: Vec<_> = ["one", "two"].into_iter().filter(|n| node_of(n) == "tiny").collect();
+    assert_eq!(bound.len(), 1, "a node with pods=1 took {bound:?}");
+
+    let mut done = client
+        .get_json(&format!("/api/v1/namespaces/default/pods/{}", bound[0]))
+        .unwrap();
+    done["status"]["phase"] = serde_json::json!("Succeeded");
+    client
+        .put_json(&format!("/api/v1/namespaces/default/pods/{}", bound[0]), &done)
+        .unwrap();
+    k8s_api::sync_scheduler(&client).unwrap();
+    assert!(["one", "two"].iter().all(|n| node_of(n) == "tiny"));
+}
+
+#[test]
 fn a_kubelet_sees_only_its_node_and_pods() {
     let material = certs();
     let server = k8s_api::spawn_background(ServerConfig {
