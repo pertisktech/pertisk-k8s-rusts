@@ -60,6 +60,9 @@ Checked against the code and the two live clusters (pertisk-vms on CRI-O, Proxmo
 - [x] CRI runtimes: CRI-O and containerd (`PERTISK_CRI`), CNI pod networking, probes, restarts, volumes (hostPath, emptyDir, NFS, CSI, PVC)
 - [x] Start host-network static pods (etcd, kube-apiserver, controller-manager, scheduler) without fighting a process that is already bound to the same port; the "already bound" skip is written to the pod log once, not on every sync
 - [x] Attach, resize, and separate QUIC streams per channel (stdin, stdout, stderr, error, resize, close)
+- [x] Exec `command=` query decodes `+` as a space (Go `url.Values`); `kubectl exec -- sh -c "a b"` used to run `a+b`
+- [x] Node metrics (`metrics.k8s.io`, `stats/summary`, `ephemeral-storage`): disk is the filesystem holding `/var/lib/kubelet` / `/var/lib/containerd` (statvfs), not `/`. On Pertisk KOS `/` is the RAM rootfs and the data disk is mounted over `/var`
+- [x] Rust `kubectl top nodes` prints `CPU(%)` and `MEMORY(%)` of allocatable, like upstream
 
 ## 6. A cluster you can start from this checkout
 
