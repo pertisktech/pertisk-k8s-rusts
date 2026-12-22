@@ -759,7 +759,7 @@ fn read_manifest_source(file: &Path) -> Result<String, ApiError> {
         .map_err(|err| ApiError::message(format!("read {}: {err}", file.display())))
 }
 
-fn apply_json_patch(target: &mut Value, patch: &Value) -> Result<(), ApiError> {
+pub(crate) fn apply_json_patch(target: &mut Value, patch: &Value) -> Result<(), ApiError> {
     let ops = patch
         .as_array()
         .ok_or_else(|| ApiError::message("json patch must be a JSON array"))?;

@@ -884,7 +884,10 @@ async fn dispatch(
         } else {
             format!("{path}?{query}")
         };
-        let (status, mut payload) = service.store.handle(method, &store_path, body);
+        let (status, mut payload) = crate::store::with_request_user(
+            user.as_ref().map(|u| (u.username.as_str(), u.groups.as_slice())),
+            || service.store.handle(method, &store_path, body),
+        );
         if (200..300).contains(&status) {
             if let Some(user) = &user {
                 if let Some(node) = crate::authz::node_identity(&user.username, &user.groups) {

@@ -982,8 +982,11 @@ impl Store {
             && resource.kind != "MutatingWebhookConfiguration"
         {
             let op = if create_only { "CREATE" } else { "UPDATE" };
-            if let Err(reason) = self.run_validating_webhooks(resource, &namespace, &name, op, &object) {
+            if let Err(reason) = self.run_admission_webhooks(resource, &namespace, &name, op, &mut object) {
                 return status(403, format!("admission webhook denied the request: {reason}"));
+            }
+            if !object.is_object() {
+                return status(500, "admission webhook patch replaced the object".into());
             }
         }
         {
@@ -1239,106 +1242,87 @@ impl Store {
         Ok(Some(stamp(object, found.mod_revision)))
     }
 
-    fn run_validating_webhooks(
+    /// Mutating webhooks run first and may rewrite `object` with a JSONPatch;
+    /// validating webhooks then see the result.
+    fn run_admission_webhooks(
         &self,
         resource: Resource,
         namespace: &str,
         name: &str,
         operation: &str,
-        object: &Value,
+        object: &mut Value,
     ) -> Result<(), String> {
         // High-churn controllers (Cilium, leases, endpoints) were forking `curl`
-        // and re-listing ValidatingWebhookConfigurations on every PUT — that alone
+        // and re-listing webhook configurations on every PUT — that alone
         // pegged kube-apiserver at ~140% CPU while metrics showed ~0.04 cores.
         if should_coalesce_writes(resource) {
             return Ok(());
         }
-        let configs = validating_webhook_configs(self);
-        if configs.is_empty() {
-            return Ok(());
-        }
-        let (group, version) = resource
-            .api_version
-            .split_once('/')
-            .unwrap_or(("", resource.api_version));
-        for cfg in &configs {
-            let Some(webhooks) = cfg["webhooks"].as_array() else { continue };
-            for wh in webhooks {
-                let matches = wh["rules"]
-                    .as_array()
-                    .map(|rules| {
-                        rules.iter().any(|rule| {
-                            let op_ok = rule["operations"]
-                                .as_array()
-                                .map(|a| a.iter().any(|v| v == "*" || v == operation))
-                                .unwrap_or(false);
-                            let grp_ok = rule["apiGroups"]
-                                .as_array()
-                                .map(|a| a.iter().any(|v| v == "*" || v == group))
-                                .unwrap_or(false);
-                            let res_ok = rule["resources"]
-                                .as_array()
-                                .map(|a| a.iter().any(|v| v == "*" || v == resource.plural))
-                                .unwrap_or(false);
-                            op_ok && grp_ok && res_ok
-                        })
-                    })
-                    .unwrap_or(false);
-                if !matches {
-                    continue;
-                }
-                let fail_closed = wh["failurePolicy"].as_str().unwrap_or("Fail") == "Fail";
-                let Some(url) = wh["clientConfig"]["url"].as_str() else {
-                    continue;
-                };
-                let review = json!({
-                    "apiVersion": "admission.k8s.io/v1",
-                    "kind": "AdmissionReview",
-                    "request": {
-                        "uid": format!("{namespace}-{name}-{operation}"),
-                        "kind": {"group": group, "version": version, "kind": resource.kind},
-                        "resource": {"group": group, "version": version, "resource": resource.plural},
-                        "name": name,
-                        "namespace": namespace,
-                        "operation": operation,
-                        "object": object
+        let mut old: Option<Option<Value>> = None;
+        for kind in [WebhookKind::Mutating, WebhookKind::Validating] {
+            for cfg in webhook_configs(self, kind) {
+                for wh in cfg["webhooks"].as_array().into_iter().flatten() {
+                    if !webhook_matches(wh, operation, resource) {
+                        continue;
                     }
-                });
-                let payload = serde_json::to_string(&review).unwrap_or_default();
-                let out = std::process::Command::new("curl")
-                    .args([
-                        "-sk",
-                        "--max-time",
-                        "3",
-                        "-H",
-                        "Content-Type: application/json",
-                        "-d",
-                        &payload,
-                        url,
-                    ])
-                    .output();
-                match out {
-                    Ok(res) if res.status.success() => {
-                        if let Ok(resp) = serde_json::from_slice::<Value>(&res.stdout) {
-                            if resp["response"]["allowed"].as_bool() == Some(false) {
-                                let msg = resp["response"]["status"]["message"]
+                    let old = old.get_or_insert_with(|| {
+                        (operation == "UPDATE")
+                            .then(|| self.get(resource, namespace, name).ok().flatten())
+                            .flatten()
+                    });
+                    let review = admission_review(resource, namespace, name, operation, object, old.as_ref());
+                    let wh_name = wh["name"].as_str().unwrap_or("unknown");
+                    match self.call_webhook(wh, &review) {
+                        Ok(response) => {
+                            if response["allowed"].as_bool() == Some(false) {
+                                let msg = response["status"]["message"]
                                     .as_str()
-                                    .unwrap_or("denied by validating webhook");
+                                    .unwrap_or(kind.denied_message());
                                 return Err(msg.to_string());
                             }
+                            if kind == WebhookKind::Mutating {
+                                apply_webhook_patch(object, &response)
+                                    .map_err(|err| format!("webhook {wh_name} returned a bad patch: {err}"))?;
+                            }
                         }
+                        Err(err) if wh["failurePolicy"].as_str().unwrap_or("Fail") == "Fail" => {
+                            return Err(format!("webhook {wh_name} failed and failurePolicy is Fail: {err}"));
+                        }
+                        Err(err) => eprintln!("webhook {wh_name} failed (failurePolicy Ignore): {err}"),
                     }
-                    _ if fail_closed => {
-                        return Err(format!(
-                            "webhook {} failed and failurePolicy is Fail",
-                            wh["name"].as_str().unwrap_or("unknown")
-                        ));
-                    }
-                    _ => {}
                 }
             }
         }
         Ok(())
+    }
+
+    /// The `response` of the webhook's AdmissionReview.
+    fn call_webhook(&self, wh: &Value, review: &Value) -> Result<Value, String> {
+        let payload = serde_json::to_vec(review).unwrap_or_default();
+        let timeout = std::time::Duration::from_secs(wh["timeoutSeconds"].as_u64().unwrap_or(10).clamp(1, 30));
+        let target = self.webhook_target(&wh["clientConfig"])?;
+        let body = crate::webhook::post(&target, wh["clientConfig"]["caBundle"].as_str(), timeout, &payload)?;
+        let reply: Value = serde_json::from_slice(&body).map_err(|err| format!("bad AdmissionReview reply: {err}"))?;
+        if !reply["response"].is_object() {
+            return Err("AdmissionReview reply has no response".into());
+        }
+        Ok(reply["response"].clone())
+    }
+
+    fn webhook_target(&self, client_config: &Value) -> Result<crate::webhook::Target, String> {
+        if let Some(url) = client_config["url"].as_str() {
+            return crate::webhook::target_from_url(url);
+        }
+        let svc_ref = &client_config["service"];
+        let (Some(ns), Some(svc)) = (svc_ref["namespace"].as_str(), svc_ref["name"].as_str()) else {
+            return Err("clientConfig has neither url nor service".into());
+        };
+        let core = |kind: &str| *RESOURCES.iter().find(|r| r.kind == kind && r.api_version == "v1").expect("core kind");
+        let service = self
+            .get(core("Service"), ns, svc)?
+            .ok_or_else(|| format!("service {ns}/{svc} not found"))?;
+        let endpoints = self.get(core("Endpoints"), ns, svc)?.unwrap_or(Value::Null);
+        crate::webhook::target_from_service(svc_ref, &service, &endpoints)
     }
 
     fn delete(
@@ -1802,6 +1786,7 @@ fn feed_change(event: crate::etcd::WatchEvent) -> Option<(&'static str, Value)> 
 }
 
 fn fan_out(watchers: &Mutex<Vec<(String, String, Sender<Change>)>>, action: &'static str, object: &Value) {
+    note_webhook_config_change(object);
     let obj_kind = object["kind"].as_str().unwrap_or("");
     let obj_ns = object["metadata"]["namespace"].as_str().unwrap_or("");
     // Never fan-out raw Helm release Secret payloads (500KB–1MB × N watchers).
@@ -3399,46 +3384,151 @@ pub(crate) fn write_coalesce_gc() -> usize {
     before.saturating_sub(guard.len())
 }
 
-fn validating_webhook_configs(store: &Store) -> Vec<Value> {
+thread_local! {
+    static REQUEST_USER: std::cell::RefCell<Option<(String, Vec<String>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` (a synchronous `Store::handle`) with the authenticated user that
+/// admission reviews report as `userInfo`.
+pub(crate) fn with_request_user<R>(user: Option<(&str, &[String])>, f: impl FnOnce() -> R) -> R {
+    REQUEST_USER.with(|cell| *cell.borrow_mut() = user.map(|(name, groups)| (name.to_string(), groups.to_vec())));
+    let out = f();
+    REQUEST_USER.with(|cell| *cell.borrow_mut() = None);
+    out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WebhookKind {
+    Mutating,
+    Validating,
+}
+
+impl WebhookKind {
+    fn plural(self) -> &'static str {
+        match self {
+            Self::Mutating => "mutatingwebhookconfigurations",
+            Self::Validating => "validatingwebhookconfigurations",
+        }
+    }
+
+    fn denied_message(self) -> &'static str {
+        match self {
+            Self::Mutating => "denied by mutating webhook",
+            Self::Validating => "denied by validating webhook",
+        }
+    }
+}
+
+/// Bumped whenever a webhook configuration changes on any apiserver (local
+/// writes and the etcd feed both fan out), so the cache below is dropped at once.
+static WEBHOOK_CONFIG_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn note_webhook_config_change(object: &Value) {
+    if matches!(
+        object["kind"].as_str(),
+        Some("MutatingWebhookConfiguration" | "ValidatingWebhookConfiguration")
+    ) {
+        WEBHOOK_CONFIG_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Webhook configurations of one kind, ordered by name like upstream.
+fn webhook_configs(store: &Store, kind: WebhookKind) -> Vec<Value> {
     use std::time::{Duration, Instant};
     struct Cache {
         at: Instant,
+        generation: u64,
         items: Vec<Value>,
     }
-    static CACHE: std::sync::OnceLock<Mutex<Cache>> = std::sync::OnceLock::new();
-    {
-        let guard = CACHE
-            .get_or_init(|| {
-                Mutex::new(Cache {
-                    at: Instant::now() - Duration::from_secs(60),
-                    items: Vec::new(),
-                })
-            })
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if guard.at.elapsed() < Duration::from_secs(30) {
-            return guard.items.clone();
+    static CACHE: std::sync::OnceLock<Mutex<std::collections::HashMap<(usize, &'static str), Cache>>> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let generation = WEBHOOK_CONFIG_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
+    let key = (store as *const Store as usize, kind.plural());
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        if hit.generation == generation && hit.at.elapsed() < Duration::from_secs(30) {
+            return hit.items.clone();
         }
     }
-    let items = (|| {
-        let wh_res = find(
-            "validatingwebhookconfigurations",
-            "admissionregistration.k8s.io/v1",
-        )?;
-        let list = store.list(wh_res, "").ok()?;
-        Some(
-            list["items"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default(),
-        )
-    })()
-    .unwrap_or_default();
-    if let Ok(mut guard) = CACHE.get().unwrap().lock() {
-        guard.at = Instant::now();
-        guard.items = items.clone();
-    }
+    let mut items = find(kind.plural(), "admissionregistration.k8s.io/v1")
+        .and_then(|res| store.list(res, "").ok())
+        .and_then(|list| list["items"].as_array().cloned())
+        .unwrap_or_default();
+    items.sort_by(|a, b| a["metadata"]["name"].as_str().cmp(&b["metadata"]["name"].as_str()));
+    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        key,
+        Cache { at: Instant::now(), generation, items: items.clone() },
+    );
     items
+}
+
+fn webhook_matches(wh: &Value, operation: &str, resource: Resource) -> bool {
+    let group = resource.api_version.split_once('/').map_or("", |(g, _)| g);
+    let any = |list: &Value, want: &str| {
+        list.as_array()
+            .is_some_and(|a| a.iter().any(|v| v == "*" || v == want))
+    };
+    wh["rules"].as_array().is_some_and(|rules| {
+        rules.iter().any(|rule| {
+            any(&rule["operations"], operation)
+                && any(&rule["apiGroups"], group)
+                && rule["resources"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|v| v == "*" || v == "*/*" || v == resource.plural))
+        })
+    })
+}
+
+fn admission_review(
+    resource: Resource,
+    namespace: &str,
+    name: &str,
+    operation: &str,
+    object: &Value,
+    old: Option<&Value>,
+) -> Value {
+    let (group, version) = resource
+        .api_version
+        .split_once('/')
+        .unwrap_or(("", resource.api_version));
+    let mut request = json!({
+        "uid": deterministic_uid(&format!("{namespace}/{name}/{operation}/{}", now_rfc3339())),
+        "kind": {"group": group, "version": version, "kind": resource.kind},
+        "resource": {"group": group, "version": version, "resource": resource.plural},
+        "requestKind": {"group": group, "version": version, "kind": resource.kind},
+        "requestResource": {"group": group, "version": version, "resource": resource.plural},
+        "name": name,
+        "namespace": namespace,
+        "operation": operation,
+        "object": object,
+        "dryRun": false
+    });
+    if let Some(old) = old {
+        request["oldObject"] = old.clone();
+    }
+    REQUEST_USER.with(|cell| {
+        if let Some((username, groups)) = cell.borrow().as_ref() {
+            request["userInfo"] = json!({"username": username, "groups": groups});
+        }
+    });
+    json!({"apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview", "request": request})
+}
+
+/// Applies `response.patch` (base64 JSONPatch) from a mutating webhook.
+fn apply_webhook_patch(object: &mut Value, response: &Value) -> Result<(), String> {
+    use base64::Engine;
+    let Some(patch) = response["patch"].as_str().filter(|p| !p.is_empty()) else {
+        return Ok(());
+    };
+    if let Some(kind) = response["patchType"].as_str() {
+        if kind != "JSONPatch" {
+            return Err(format!("unsupported patchType {kind}"));
+        }
+    }
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(patch)
+        .map_err(|err| format!("patch is not base64: {err}"))?;
+    let ops: Value = serde_json::from_slice(&raw).map_err(|err| format!("patch is not JSON: {err}"))?;
+    crate::kubectl::apply_json_patch(object, &ops).map_err(|err| err.to_string())
 }
 
 /// `labelSelector` / `fieldSelector` from a list or watch query string.
@@ -3512,7 +3602,7 @@ fn apply_list_query(list: &mut Value, query: &str) {
     list["items"] = json!(filtered);
 }
 
-fn percent_decode(input: &str) -> String {
+pub(crate) fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -4587,6 +4677,108 @@ mod tests {
         assert_eq!(listed["items"][0]["metadata"]["name"], "control-plane");
         let (code, _) = store.handle("GET", "/healthz", b"");
         assert_eq!(code, 200);
+    }
+
+    #[test]
+    fn mutating_then_validating_webhooks() {
+        use base64::Engine;
+        static SAW_OLD_OBJECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        static SAW_USER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let (mutate_url, mutate_ca) = crate::webhook::test_webhook(|req| {
+            if req["operation"] == "CREATE" && req["userInfo"]["username"] == "jane" {
+                SAW_USER.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            if req["operation"] == "UPDATE" && req["oldObject"]["metadata"]["name"] == "c1" {
+                SAW_OLD_OBJECT.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            let patch = json!([{"op": "add", "path": "/metadata/labels", "value": {"mutated": "yes"}}]);
+            json!({
+                "allowed": true,
+                "patchType": "JSONPatch",
+                "patch": base64::engine::general_purpose::STANDARD.encode(patch.to_string())
+            })
+        });
+        let (validate_url, validate_ca) = crate::webhook::test_webhook(|req| {
+            let ok = req["object"]["metadata"]["labels"]["mutated"] == "yes";
+            json!({"allowed": ok, "status": {"message": "not mutated"}})
+        });
+        let config = |kind: &str, name: &str, url: &str, ca: &str| {
+            json!({
+                "apiVersion": "admissionregistration.k8s.io/v1",
+                "kind": kind,
+                "metadata": {"name": name},
+                "webhooks": [{
+                    "name": format!("{name}.test.io"),
+                    "failurePolicy": "Fail",
+                    "clientConfig": {"url": url, "caBundle": ca},
+                    "rules": [{"apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE", "UPDATE"], "resources": ["configmaps"]}]
+                }]
+            })
+            .to_string()
+        };
+        let store = Store::default();
+        let base = "/apis/admissionregistration.k8s.io/v1";
+        let body = config("ValidatingWebhookConfiguration", "check", &validate_url, &validate_ca);
+        let (code, _) = store.handle("POST", &format!("{base}/validatingwebhookconfigurations"), body.as_bytes());
+        assert_eq!(code, 201);
+        let body = config("MutatingWebhookConfiguration", "label", &mutate_url, &mutate_ca);
+        let (code, _) = store.handle("POST", &format!("{base}/mutatingwebhookconfigurations"), body.as_bytes());
+        assert_eq!(code, 201);
+
+        let cms = "/api/v1/namespaces/default/configmaps";
+        let groups = vec!["system:authenticated".to_string()];
+        let (code, body) = with_request_user(Some(("jane", groups.as_slice())), || {
+            store.handle("POST", cms, br#"{"metadata":{"name":"c1"},"data":{"a":"1"}}"#)
+        });
+        assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+        assert!(SAW_USER.load(std::sync::atomic::Ordering::SeqCst), "review carries userInfo");
+        let (_, body) = store.handle("GET", &format!("{cms}/c1"), b"");
+        let c1: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(c1["metadata"]["labels"]["mutated"], "yes");
+
+        let (code, _) = store.handle("PUT", &format!("{cms}/c1"), br#"{"metadata":{"name":"c1"},"data":{"a":"2"}}"#);
+        assert_eq!(code, 200);
+        assert!(SAW_OLD_OBJECT.load(std::sync::atomic::Ordering::SeqCst), "UPDATE carries oldObject");
+
+        // Removing the mutating webhook applies to the next write, not after the cache TTL.
+        let (code, _) = store.handle("DELETE", &format!("{base}/mutatingwebhookconfigurations/label"), b"");
+        assert_eq!(code, 200);
+        let (code, body) = store.handle("POST", cms, br#"{"metadata":{"name":"c2"}}"#);
+        assert_eq!(code, 403);
+        assert!(String::from_utf8_lossy(&body).contains("not mutated"));
+        let (code, _) = store.handle("DELETE", &format!("{base}/validatingwebhookconfigurations/check"), b"");
+        assert_eq!(code, 200);
+    }
+
+    #[test]
+    fn webhook_patch_and_rule_matching() {
+        use base64::Engine;
+        let mut object = json!({"metadata": {"name": "x"}, "spec": {"replicas": 1}});
+        let patch = base64::engine::general_purpose::STANDARD
+            .encode(r#"[{"op":"replace","path":"/spec/replicas","value":3}]"#);
+        apply_webhook_patch(&mut object, &json!({"patchType": "JSONPatch", "patch": patch})).unwrap();
+        assert_eq!(object["spec"]["replicas"], 3);
+        assert!(apply_webhook_patch(&mut object, &json!({"allowed": true})).is_ok());
+        assert!(apply_webhook_patch(&mut object, &json!({"patchType": "MergePatch", "patch": "e30="})).is_err());
+
+        let deploy = find("deployments", "apps/v1").unwrap();
+        let wh = json!({"rules": [{"apiGroups": ["apps"], "operations": ["CREATE"], "resources": ["deployments"]}]});
+        assert!(webhook_matches(&wh, "CREATE", deploy));
+        assert!(!webhook_matches(&wh, "UPDATE", deploy));
+        let cm = find("configmaps", "v1").unwrap();
+        assert!(!webhook_matches(&wh, "CREATE", cm));
+        let any = json!({"rules": [{"apiGroups": ["*"], "operations": ["*"], "resources": ["*"]}]});
+        assert!(webhook_matches(&any, "DELETE", cm));
+        // cert-manager's validating webhook: every resource and subresource in its groups.
+        let all = json!({"rules": [{"apiGroups": ["cert-manager.io"], "operations": ["CREATE"], "resources": ["*/*"]}]});
+        let certificates = find("certificates", "cert-manager.io/v1").unwrap_or(Resource {
+            plural: "certificates",
+            kind: "Certificate",
+            api_version: "cert-manager.io/v1",
+            namespaced: true,
+        });
+        assert!(webhook_matches(&all, "CREATE", certificates));
+        assert!(!webhook_matches(&all, "CREATE", cm));
     }
 
     #[test]

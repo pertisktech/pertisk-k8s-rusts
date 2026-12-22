@@ -646,12 +646,33 @@ fn attributes(method: &str, path: &str, query: &str) -> Option<Attrs> {
         [plural, name, sub] => ("", format!("{plural}/{sub}"), false, *name),
         _ => return None,
     };
+    let verb = verb(method, collection, query);
+    // Like upstream, a list/watch pinned to one object by
+    // `fieldSelector=metadata.name=<n>` is checked against `resourceNames`.
+    let name = match (collection, verb) {
+        (true, "list" | "watch") => field_selector_name(query).unwrap_or_default(),
+        _ => name.to_string(),
+    };
     Some(Attrs {
-        verb: verb(method, collection, query).to_string(),
+        verb: verb.to_string(),
         group: group.to_string(),
         resource,
         namespace: namespace.to_string(),
-        name: name.to_string(),
+        name,
+    })
+}
+
+fn field_selector_name(query: &str) -> Option<String> {
+    let selector = query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("fieldSelector="))
+        .map(crate::store::percent_decode)?;
+    selector.split(',').find_map(|req| {
+        let value = req
+            .trim()
+            .strip_prefix("metadata.name==")
+            .or_else(|| req.trim().strip_prefix("metadata.name="))?;
+        (!value.is_empty()).then(|| value.to_string())
     })
 }
 
@@ -1252,6 +1273,13 @@ mod tests {
         assert!(!can("GET", &format!("{leases}/rn-other")));
         assert!(!can("PUT", &format!("{leases}/rn-other")));
         assert!(!can("GET", leases));
+        let list = |query: &str| allowed(&store, user, &groups, "GET", leases, query, b"");
+        assert!(list("fieldSelector=metadata.name%3Drn-mine"));
+        assert!(list("fieldSelector=metadata.name%3D%3Drn-mine&limit=500"));
+        assert!(!list("fieldSelector=metadata.name%3Drn-other"));
+        assert!(!list("labelSelector=app%3Dx"));
+        // No watch verb in the rule.
+        assert!(!list("fieldSelector=metadata.name%3Drn-mine&watch=true"));
         assert!(!can("POST", leases));
 
         assert!(names_cover(None, ""));

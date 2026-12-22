@@ -27,6 +27,7 @@ mod sa_token;
 mod server;
 mod store;
 mod watch;
+mod webhook;
 
 pub use client::Client;
 pub use compat_cli::filter_component_args;
