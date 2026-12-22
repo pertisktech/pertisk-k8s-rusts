@@ -3863,8 +3863,11 @@ pub(crate) fn openapi_v2() -> Value {
     .clone()
 }
 
-pub(crate) const OPENAPI_V2_PROTOBUF: &str =
-    "application/com.github.proto-openapi.spec.v2@v1.0+protobuf";
+/// Response type for the protobuf OpenAPI v2 document. Clients ask for it with
+/// `Accept: application/com.github.proto-openapi.spec.v2@v1.0+protobuf`, but `@` is not
+/// valid in a media type (Go `mime.ParseMediaType` rejects it), so kube-openapi answers
+/// `application/octet-stream`.
+pub(crate) const OPENAPI_V2_PROTOBUF: &str = "application/octet-stream";
 
 /// `GET /openapi/v2` encoded as a gnostic `openapi_v2.Document` protobuf.
 /// client-go (kubectl/helm validation) only accepts this encoding. No
