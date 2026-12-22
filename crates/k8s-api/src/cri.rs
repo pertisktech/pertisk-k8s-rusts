@@ -291,6 +291,7 @@ fn start_cri(namespace: &str, pod_name: &str, pod: &Value, image: &str, cname: &
     }
     let sandbox_path = dir.join("sandbox.json");
     let mut sandbox = sandbox_config_for(namespace, pod_name, uid, &log_dir, use_cni, privileged_sandbox);
+    apply_pod_dns(&mut sandbox, pod, namespace, use_cni);
     if host_pid(pod) {
         sandbox["linux"]["security_context"]["namespace_options"]["pid"] = json!(NAMESPACE_MODE_NODE);
     }
@@ -1752,6 +1753,60 @@ fn sandbox_config_for(
     cfg
 }
 
+/// Apply `spec.dnsPolicy` / `spec.dnsConfig` to the sandbox `dns_config`.
+///
+/// `Default` must inherit the node resolvers: CoreDNS forwards to its own
+/// `/etc/resolv.conf`, so pointing it at the cluster DNS is a forwarding loop.
+fn apply_pod_dns(sandbox: &mut Value, pod: &Value, namespace: &str, use_cni: bool) {
+    let spec = &pod["spec"];
+    let policy = spec["dnsPolicy"].as_str().unwrap_or("ClusterFirst");
+    let strings = |v: &Value| -> Vec<Value> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .filter(|s| s.as_str().is_some_and(|s| !s.is_empty()))
+            .cloned()
+            .collect()
+    };
+    let options: Vec<Value> = spec["dnsConfig"]["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|o| {
+            let name = o["name"].as_str().filter(|n| !n.is_empty())?;
+            Some(json!(match o["value"].as_str() {
+                Some(v) => format!("{name}:{v}"),
+                None => name.to_string(),
+            }))
+        })
+        .collect();
+    let extra_servers = strings(&spec["dnsConfig"]["nameservers"]);
+    let extra_searches = strings(&spec["dnsConfig"]["searches"]);
+    let cluster_first = match policy {
+        "ClusterFirstWithHostNet" => true,
+        "ClusterFirst" => use_cni,
+        _ => false,
+    };
+    if cluster_first {
+        let mut servers = vec![json!("10.96.0.10")];
+        servers.extend(extra_servers);
+        let mut searches = vec![
+            json!(format!("{namespace}.svc.cluster.local")),
+            json!("svc.cluster.local"),
+            json!("cluster.local"),
+        ];
+        searches.extend(extra_searches);
+        let mut opts = vec![json!("ndots:5")];
+        opts.extend(options);
+        sandbox["dns_config"] = json!({"servers": servers, "searches": searches, "options": opts});
+    } else if policy == "None" {
+        sandbox["dns_config"] =
+            json!({"servers": extra_servers, "searches": extra_searches, "options": options});
+    } else if let Some(obj) = sandbox.as_object_mut() {
+        obj.remove("dns_config");
+    }
+}
+
 fn pod_needs_privileged_sandbox(pod: &Value) -> bool {
     let needs = |c: &Value| {
         let sc = &c["securityContext"];
@@ -2760,6 +2815,42 @@ mod tests {
         assert_eq!(cfg["log_directory"], "/tmp/x");
         assert_eq!(cfg["linux"]["security_context"]["namespace_options"]["network"], 2);
         assert!(cfg.get("hostname").is_none());
+    }
+
+    #[test]
+    fn pod_dns_follows_dns_policy() {
+        let base = || sandbox_config_with_cni("kube-system", "p", "u", Path::new("/tmp/x"), true);
+
+        let mut cfg = base();
+        apply_pod_dns(&mut cfg, &json!({"spec": {"dnsPolicy": "Default"}}), "kube-system", true);
+        assert!(cfg.get("dns_config").is_none(), "Default inherits node resolv.conf");
+
+        let mut cfg = base();
+        apply_pod_dns(&mut cfg, &json!({"spec": {}}), "kube-system", true);
+        assert_eq!(cfg["dns_config"]["servers"], json!(["10.96.0.10"]));
+        assert_eq!(cfg["dns_config"]["searches"][0], "kube-system.svc.cluster.local");
+
+        let mut cfg = base();
+        let pod = json!({"spec": {"dnsPolicy": "None", "dnsConfig": {
+            "nameservers": ["1.1.1.1"], "searches": ["example.com"],
+            "options": [{"name": "ndots", "value": "2"}, {"name": "edns0"}]
+        }}});
+        apply_pod_dns(&mut cfg, &pod, "kube-system", true);
+        assert_eq!(
+            cfg["dns_config"],
+            json!({"servers": ["1.1.1.1"], "searches": ["example.com"], "options": ["ndots:2", "edns0"]})
+        );
+
+        let mut cfg = sandbox_config_with_cni("ns", "p", "u", Path::new("/tmp/x"), false);
+        apply_pod_dns(&mut cfg, &json!({"spec": {"hostNetwork": true}}), "ns", false);
+        assert!(cfg.get("dns_config").is_none());
+        apply_pod_dns(
+            &mut cfg,
+            &json!({"spec": {"hostNetwork": true, "dnsPolicy": "ClusterFirstWithHostNet"}}),
+            "ns",
+            false,
+        );
+        assert_eq!(cfg["dns_config"]["servers"], json!(["10.96.0.10"]));
     }
 
     #[test]
