@@ -63,6 +63,8 @@ Checked against the code and the two live clusters (pertisk-vms on CRI-O, Proxmo
 - [x] Exec `command=` query decodes `+` as a space (Go `url.Values`); `kubectl exec -- sh -c "a b"` used to run `a+b`
 - [x] Node metrics (`metrics.k8s.io`, `stats/summary`, `ephemeral-storage`): disk is the filesystem holding `/var/lib/kubelet` / `/var/lib/containerd` (statvfs), not `/`. On Pertisk KOS `/` is the RAM rootfs and the data disk is mounted over `/var`
 - [x] Rust `kubectl top nodes` prints `CPU(%)` and `MEMORY(%)` of allocatable, like upstream
+- [x] Pod sandbox DNS follows `dnsPolicy` / `dnsConfig` (`Default` = node resolvers, `None`, `ClusterFirst`, `ClusterFirstWithHostNet`). CoreDNS used to get the cluster DNS as upstream and crash-loop on `plugin/loop`
+- [x] TCP listener (`--allow-tcp`) parity so `kube-api-gateway` is not needed: anonymous `GET /healthz|/livez|/readyz|/version` (upstream `system:public-info-viewer`), protobuf OpenAPI v2 served as `application/octet-stream` (the `@` Accept name is not a valid Content-Type for Go), label/field selectors on HTTP/2 and HTTP/1.1 watches. `kube-api-gateway` forwards every request as its own kubeconfig identity and accepts clients without certs; do not expose it
 
 ## 6. A cluster you can start from this checkout
 
