@@ -1584,8 +1584,14 @@ fn jemalloc_heap() -> Option<(usize, usize)> {
     ))
 }
 
+/// Anonymous-allowed requests. Health and version mirror upstream `system:public-info-viewer`
+/// (load balancers, kube-vip and join scripts probe `/readyz` without client certs).
 fn public_request(method: &str, path: &str) -> bool {
-    (method == "GET" && path == "/api/v1/namespaces/kube-public/configmaps/cluster-info")
+    let health = ["/healthz", "/livez", "/readyz"].iter().any(|p| {
+        path == *p || path.strip_prefix(p).is_some_and(|rest| rest.starts_with('/'))
+    });
+    (method == "GET" && (health || path == "/version" || path == "/version/"))
+        || (method == "GET" && path == "/api/v1/namespaces/kube-public/configmaps/cluster-info")
         || (method == "POST" && path == "/api/v1/bootstrap/kubelet")
         || (method == "GET" && path == "/api/v1/bootstrap/certs")
 }
@@ -2938,6 +2944,13 @@ mod tests {
         assert!(public_request("POST", "/api/v1/bootstrap/kubelet"));
         assert!(public_request("GET", "/api/v1/bootstrap/certs"));
         assert!(!public_request("GET", "/api/v1/pods"));
+        assert!(public_request("GET", "/readyz"));
+        assert!(public_request("GET", "/livez/etcd"));
+        assert!(public_request("GET", "/healthz"));
+        assert!(public_request("GET", "/version"));
+        assert!(!public_request("GET", "/readyzz"));
+        assert!(!public_request("POST", "/readyz"));
+        assert!(!public_request("GET", "/api/v1/nodes"));
         assert!(!public_request("POST", "/api/v1/namespaces/kube-public/configmaps/cluster-info"));
 
         assert_eq!(bearer(Some("Bearer tok")), Some("tok"));
