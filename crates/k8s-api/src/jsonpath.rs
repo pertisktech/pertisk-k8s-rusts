@@ -201,10 +201,21 @@ fn parse_path(path: &str) -> Result<Vec<Step>, ApiError> {
     Ok(steps)
 }
 
+/// A field name up to the next unescaped `.`, `[` or space; `\.` is a literal dot (`ca\.crt`).
 fn read_name(path: &str, start: usize) -> (String, usize) {
-    let rest = &path[start..];
-    let len = rest.find(['.', '[', ' ']).unwrap_or(rest.len());
-    (rest[..len].to_string(), start + len)
+    let mut name = String::new();
+    let mut chars = path[start..].char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some((_, escaped)) => name.push(escaped),
+                None => name.push('\\'),
+            },
+            '.' | '[' | ' ' => return (name, start + i),
+            _ => name.push(c),
+        }
+    }
+    (name, path.len())
 }
 
 fn closing_bracket(path: &str, open: usize) -> Option<usize> {
@@ -442,6 +453,10 @@ mod tests {
         assert_eq!(render("{.items[0:1].metadata.name}", &data).unwrap(), "a");
         assert_eq!(render("{..kubeletVersion}", &data).unwrap(), "v1.38.1 v1.38.0");
         assert_eq!(render("{.missing}", &data).unwrap(), "");
+        let cm = json!({"data": {"ca.crt": "PEM", "ca": {"crt": "nested"}}});
+        assert_eq!(render(r"{.data.ca\.crt}", &cm).unwrap(), "PEM");
+        assert_eq!(render("{.data.ca.crt}", &cm).unwrap(), "nested");
+        assert_eq!(render("{.data['ca.crt']}", &cm).unwrap(), "PEM");
     }
 
     #[test]
