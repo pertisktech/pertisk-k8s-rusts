@@ -1,22 +1,8 @@
-apiVersion: v1
-kind: Secret
-type: Opaque
-metadata:
-  name: cloudflare-api-token-secret
-  namespace: cert-manager
-# Use stringData (plain text). `data` values must be base64; raw tokens with `_` break clients.
-stringData:
-  api-token: "cfat_svaRqxGDH57M9nPriHFN0S2usEZD4jV5K4JR9brU40586236"
----
-apiVersion: v1
-kind: Secret
-type: Opaque
-metadata:
-  name: cloudflare-api-token-secret
-  namespace: pertisk-proxy
-stringData:
-  api-token: "cfat_svaRqxGDH57M9nPriHFN0S2usEZD4jV5K4JR9brU40586236"
----
+# The Cloudflare DNS token is not stored in git. Create it before applying:
+#   for ns in cert-manager pertisk-proxy; do
+#     kubectl -n "$ns" create secret generic cloudflare-api-token-secret \
+#       --from-literal=api-token="$CLOUDFLARE_API_TOKEN"
+#   done
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
