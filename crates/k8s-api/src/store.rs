@@ -958,7 +958,7 @@ impl Store {
                 if prefix.is_empty() {
                     return None;
                 }
-                let short: String = deterministic_uid(&format!("{prefix}-{}", now_rfc3339()))
+                let short: String = unique_uid(prefix)
                     .chars()
                     .filter(|c| c.is_ascii_hexdigit())
                     .take(5)
@@ -1080,7 +1080,7 @@ impl Store {
                     .as_ref()
                     .and_then(|s| s["metadata"]["uid"].as_str())
                     .map(str::to_string)
-                    .unwrap_or_else(|| deterministic_uid(&key));
+                    .unwrap_or_else(|| unique_uid(&key));
                 meta.insert("uid".into(), json!(uid));
             }
         }
@@ -2756,6 +2756,22 @@ fn host_disk_bytes() -> (u64, u64, u64) {
     ))
 }
 
+/// A fresh UID per call. Each incarnation of an object needs its own UID:
+/// a pod recreated under the same name must not look like the old one to
+/// anything keyed by UID (CNI IPAM, kubelet log dirs, ownerReferences).
+fn unique_uid(seed: &str) -> String {
+    use std::hash::{BuildHasher, Hasher};
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut random = std::collections::hash_map::RandomState::new().build_hasher();
+    random.write_u64(seq);
+    deterministic_uid(&format!("{seed}/{nanos}/{}/{seq}/{}", std::process::id(), random.finish()))
+}
+
 fn deterministic_uid(key: &str) -> String {
     let mut h1: u64 = 0xcbf29ce484222325;
     let mut h2: u64 = 0x100000001b3;
@@ -3651,7 +3667,7 @@ fn admission_review(
         .split_once('/')
         .unwrap_or(("", resource.api_version));
     let mut request = json!({
-        "uid": deterministic_uid(&format!("{namespace}/{name}/{operation}/{}", now_rfc3339())),
+        "uid": unique_uid(&format!("{namespace}/{name}/{operation}")),
         "kind": {"group": group, "version": version, "kind": resource.kind},
         "resource": {"group": group, "version": version, "resource": resource.plural},
         "requestKind": {"group": group, "version": version, "kind": resource.kind},
@@ -5304,6 +5320,45 @@ mod tests {
         let (_, body) = a.handle("GET", "/api/v1/namespaces/default/configmaps/cm", b"");
         let current: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(current["data"]["k"], "b");
+    }
+
+    #[test]
+    fn recreated_object_gets_new_uid_and_update_keeps_it() {
+        let store = Store::default();
+        let path = "/api/v1/namespaces/default/configmaps/uid-cm";
+        let body = br#"{"metadata":{"name":"uid-cm","namespace":"default"},"data":{"a":"1"}}"#;
+        let uid = |resp: &[u8]| {
+            serde_json::from_slice::<Value>(resp).unwrap()["metadata"]["uid"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let (code, first) = store.handle("PUT", path, body);
+        assert_eq!(code, 201);
+        let first = uid(&first);
+        let (_, updated) = store.handle(
+            "PUT",
+            path,
+            br#"{"metadata":{"name":"uid-cm","namespace":"default"},"data":{"a":"2"}}"#,
+        );
+        assert_eq!(uid(&updated), first);
+        store.handle("DELETE", path, b"");
+        let (code, second) = store.handle("PUT", path, body);
+        assert_eq!(code, 201);
+        assert_ne!(uid(&second), first);
+
+        let gen = br#"{"metadata":{"generateName":"req-","namespace":"default"}}"#;
+        let names: std::collections::HashSet<String> = (0..20)
+            .map(|_| {
+                let (_, created) =
+                    store.handle("POST", "/api/v1/namespaces/default/configmaps", gen);
+                serde_json::from_slice::<Value>(&created).unwrap()["metadata"]["name"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(names.len(), 20, "generateName within one second must not collide");
     }
 
     #[test]
