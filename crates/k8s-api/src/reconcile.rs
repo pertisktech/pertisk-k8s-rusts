@@ -83,7 +83,10 @@ pub fn sync_controllers(client: &Client) -> Result<String, ApiError> {
     let bound_pvcs = ensure_pvc_bindings(client).unwrap_or(0);
     let gc_pods = ensure_garbage_collection(client, &deployments, &daemonsets, &statefulsets, &jobs, &all_nodes)
         .unwrap_or(0);
-    let hpas = ensure_hpas(client).unwrap_or(0);
+    let hpas = ensure_hpas(client).unwrap_or_else(|err| {
+        eprintln!("hpa controller: {err}");
+        0
+    });
     let cronjobs = ensure_cronjobs(client, &jobs).unwrap_or(0);
     Ok(format!(
         "controllers: {deployment_pods} deployment pods, {daemonset_pods} daemonset pods, {statefulset_pods} statefulset pods, {job_pods} job pods, {endpoints} endpoints, {bound_pvcs} pvcs bound, {gc_pods} gc pods, {hpas} hpas, {cronjobs} cronjobs"
@@ -1906,8 +1909,12 @@ fn ensure_hpas(client: &Client) -> Result<usize, ApiError> {
             "StatefulSet" => format!("/apis/apps/v1/namespaces/{ns}/statefulsets/{target_name}"),
             _ => continue,
         };
-        let Ok(mut target) = client.get_json(&target_path) else {
-            continue;
+        let mut target = match client.get_json(&target_path) {
+            Ok(target) => target,
+            Err(err) => {
+                eprintln!("hpa {ns}/{hpa_name}: get {target_kind} {target_name}: {err}");
+                continue;
+            }
         };
         let current = number(&target["spec"]["replicas"]).unwrap_or(1);
         let min_r = number(&hpa["spec"]["minReplicas"]).unwrap_or(1).max(1);
@@ -1915,7 +1922,17 @@ fn ensure_hpas(client: &Client) -> Result<usize, ApiError> {
         let desired = current.clamp(min_r, max_r);
         if desired != current {
             target["spec"]["replicas"] = json!(desired);
-            let _ = client.put_json(&target_path, &target);
+            match client.put_json(&target_path, &target) {
+                Ok((code, body)) if code >= 300 => {
+                    eprintln!("hpa {ns}/{hpa_name}: scale {target_kind} {target_name} to {desired}: {code} {}", body["message"].as_str().unwrap_or(""));
+                    continue;
+                }
+                Err(err) => {
+                    eprintln!("hpa {ns}/{hpa_name}: scale {target_kind} {target_name} to {desired}: {err}");
+                    continue;
+                }
+                Ok(_) => {}
+            }
             emit_event(
                 client,
                 &ns,

@@ -241,6 +241,78 @@ fn certificate_and_service_account_token_are_users() {
 }
 
 #[test]
+fn hpa_min_replicas_scale_a_deployment_without_replicas() {
+    let material = certs();
+    let server = k8s_api::spawn_background(ServerConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        cert_pem: material.server_cert,
+        key_pem: material.server_key,
+        client_ca_pem: material.ca_cert.clone(),
+        role: ExecRole::Terminate,
+        pod_dir: None,
+        ca_key_pem: None,
+        etcd_dir: None,
+    })
+    .unwrap();
+    let client = Client {
+        addr: server.addr,
+        server_name: "localhost".into(),
+        ca_pem: material.ca_cert,
+        cert_pem: material.client_cert,
+        key_pem: material.client_key,
+    };
+    let deploy = "/apis/apps/v1/namespaces/web/deployments/ingress";
+    client
+        .put_json(
+            deploy,
+            &serde_json::json!({
+                "metadata": {"name": "ingress", "namespace": "web"},
+                "spec": {
+                    "selector": {"matchLabels": {"app": "ingress"}},
+                    "template": {
+                        "metadata": {"labels": {"app": "ingress"}},
+                        "spec": {"containers": [{"name": "proxy", "image": "proxy:1"}]}
+                    }
+                }
+            }),
+        )
+        .unwrap();
+    // What the pertisk-ingress chart renders (autoscaling.enabled: Deployment has no replicas).
+    client
+        .put_json(
+            "/apis/autoscaling/v2/namespaces/web/horizontalpodautoscalers/ingress",
+            &serde_json::json!({
+                "apiVersion": "autoscaling/v2",
+                "kind": "HorizontalPodAutoscaler",
+                "metadata": {"name": "ingress", "namespace": "web"},
+                "spec": {
+                    "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "ingress"},
+                    "minReplicas": 3,
+                    "maxReplicas": 10,
+                    "metrics": [{"type": "Resource", "resource": {"name": "cpu",
+                        "target": {"type": "Utilization", "averageUtilization": 75}}}]
+                }
+            }),
+        )
+        .unwrap();
+
+    let summary = k8s_api::sync_controllers(&client).unwrap();
+    assert!(summary.contains("1 hpas"), "{summary}");
+    let deployment = client.get_json(deploy).unwrap();
+    assert_eq!(deployment["spec"]["replicas"], 3, "raised to minReplicas");
+    k8s_api::sync_controllers(&client).unwrap();
+    for i in 0..3 {
+        client
+            .get_json(&format!("/api/v1/namespaces/web/pods/ingress-{i}"))
+            .unwrap_or_else(|e| panic!("ingress-{i}: {e:?}"));
+    }
+    let hpa = client
+        .get_json("/apis/autoscaling/v2/namespaces/web/horizontalpodautoscalers/ingress")
+        .unwrap();
+    assert_eq!(hpa["status"]["desiredReplicas"], 3, "{hpa}");
+}
+
+#[test]
 fn deployment_is_scheduled_and_proxied() {
     let material = certs();
     let server = k8s_api::spawn_background(ServerConfig {

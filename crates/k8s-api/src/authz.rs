@@ -63,6 +63,7 @@ fn bootstrap_objects() -> Vec<(String, Value)> {
             {"apiGroups": ["apps"], "resources": ["deployments", "daemonsets", "statefulsets"], "verbs": ["get", "list", "watch", "update"]},
             {"apiGroups": ["batch"], "resources": ["jobs", "cronjobs"], "verbs": ["get", "list", "watch", "update"]},
             {"apiGroups": ["batch"], "resources": ["jobs"], "verbs": ["create", "delete"]},
+            {"apiGroups": ["autoscaling"], "resources": ["horizontalpodautoscalers"], "verbs": ["get", "list", "watch", "update"]},
             {"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "list", "watch", "create", "update", "delete"]},
             {"apiGroups": [""], "resources": ["services", "nodes"], "verbs": ["get", "list", "watch"]},
             {"apiGroups": [""], "resources": ["endpoints", "events", "persistentvolumes", "persistentvolumeclaims"], "verbs": ["get", "list", "watch", "create", "update"]},
@@ -118,6 +119,11 @@ fn ensure_upgraded_rules(store: &Store) {
         store,
         "system:kube-controller-manager",
         json!({"apiGroups": ["batch"], "resources": ["jobs"], "verbs": ["create", "delete"]}),
+    );
+    ensure_rule(
+        store,
+        "system:kube-controller-manager",
+        json!({"apiGroups": ["autoscaling"], "resources": ["horizontalpodautoscalers"], "verbs": ["get", "list", "watch", "update"]}),
     );
 }
 
@@ -927,6 +933,9 @@ mod tests {
         assert!(!can(manager, "GET", "/api/v1/namespaces/default/secrets", ""));
         assert!(!can(manager, "PUT", "/api/v1/nodes/worker", ""));
         assert!(can(manager, "DELETE", "/api/v1/namespaces/default/pods/web-0", ""));
+        assert!(can(manager, "GET", "/apis/autoscaling/v2/horizontalpodautoscalers", ""));
+        assert!(can(manager, "PUT", "/apis/autoscaling/v2/namespaces/web/horizontalpodautoscalers/web", ""));
+        assert!(can(manager, "PUT", "/apis/apps/v1/namespaces/web/deployments/web", ""), "HPA rescales");
         assert!(!can(manager, "PUT", "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/x", ""));
 
         let scheduler = "system:kube-scheduler";
@@ -991,6 +1000,10 @@ mod tests {
         let delete = |path: &str| allowed(&store, "system:kube-controller-manager", &groups, "DELETE", path, "", b"");
         assert!(delete("/apis/batch/v1/namespaces/default/jobs/scan-1"));
         assert!(!delete("/apis/batch/v1/namespaces/default/cronjobs/scan"));
+        assert!(
+            allowed(&store, "system:kube-controller-manager", &groups, "GET", "/apis/autoscaling/v2/horizontalpodautoscalers", "", b""),
+            "upgraded clusters gain the HPA rule"
+        );
         let (_, role) = store.handle(
             "GET",
             "/apis/rbac.authorization.k8s.io/v1/clusterroles/system:kube-controller-manager",
