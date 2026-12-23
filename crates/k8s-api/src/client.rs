@@ -771,10 +771,15 @@ impl Client {
             };
             let status = response.status().as_u16();
             if status >= 400 {
+                let detail = watch_error_body(&mut stream).await;
                 finish_readers(&endpoint, joins, &mut drive).await;
                 return Err(ApiError::Status {
                     code: status,
-                    body: format!("watch {path} failed"),
+                    body: if detail.is_empty() {
+                        format!("watch {path} failed")
+                    } else {
+                        format!("watch {path} failed: {detail}")
+                    },
                 });
             }
             let task_notes = notes.clone();
@@ -1382,6 +1387,27 @@ fn watch_query(path: &str) -> String {
         format!("{path}&watch=1")
     } else {
         format!("{path}?watch=1")
+    }
+}
+
+/// The `message` of a rejected watch's Status body, or its raw text.
+async fn watch_error_body(
+    stream: &mut h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+) -> String {
+    use bytes::Buf;
+    let mut body = Vec::new();
+    let read = async {
+        while let Ok(Some(mut chunk)) = stream.recv_data().await {
+            body.extend_from_slice(&chunk.copy_to_bytes(chunk.remaining()));
+            if body.len() > 16 * 1024 {
+                break;
+            }
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(2), read).await;
+    match serde_json::from_slice::<serde_json::Value>(&body) {
+        Ok(status) if status["message"].is_string() => status["message"].as_str().unwrap_or_default().to_string(),
+        _ => String::from_utf8_lossy(&body).trim().to_string(),
     }
 }
 

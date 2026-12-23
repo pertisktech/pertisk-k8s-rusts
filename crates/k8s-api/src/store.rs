@@ -1826,8 +1826,9 @@ impl Store {
             return Err(status(
                 503,
                 format!(
-                    "too many watches ({same}/{max_per_kind_ns} for {kind}, {}/{MAX_WATCHERS} total); retry later",
-                    watchers.len()
+                    "too many watches ({same}/{max_per_kind_ns} for {kind}, {}/{MAX_WATCHERS} total; held by {}); retry later",
+                    watchers.len(),
+                    watch_holders(&watchers, kind, namespace)
                 ),
             ));
         }
@@ -5410,7 +5411,9 @@ mod tests {
             .collect();
         let (code, body) = store.subscribe("CovCapKind", "", "leaky").unwrap_err();
         assert_eq!(code, 503);
-        assert!(String::from_utf8_lossy(&body).contains("64/64 for CovCapKind"));
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("64/64 for CovCapKind"), "{body}");
+        assert!(body.contains("held by leaky×40 kubelet×24"), "{body}");
         assert_eq!(
             watch_holders(&store.watchers.lock().unwrap(), "CovCapKind", ""),
             "leaky×40 kubelet×24"

@@ -92,13 +92,29 @@ pub fn watch_get(
     }
     let show_namespace = namespaced && namespace.is_empty();
     let wide = output == Some("wide");
+    let lines = table_lines(&initial_obj, wide, show_namespace);
+    let widths = column_widths(&lines);
     let initial = match output {
         Some("json") => serde_json::to_string_pretty(&initial_obj).map_err(ApiError::message)?,
         Some("yaml") => serde_yaml::to_string(&initial_obj).map_err(ApiError::message)?,
-        _ => table(&initial_obj, wide, show_namespace),
+        _ => align_columns(&lines),
     };
     println!("{initial}");
-    let mut stream = client.open_watch(&path)?;
+    let mut backoff = Duration::from_millis(500);
+    let mut stream = loop {
+        match client.open_watch(&path) {
+            Ok(stream) => break stream,
+            // The apiserver caps watches per kind; wait for a slot like other clients do.
+            // The watch thread reports failures as text, so match the status in the message.
+            Err(err) if ["HTTP 503", "HTTP 429"].iter().any(|code| err.to_string().contains(code)) => {
+                eprintln!("watch unavailable: {err}; retrying");
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+            }
+            Err(err) => return Err(err),
+        }
+    };
+    backoff = Duration::from_millis(500);
     loop {
         match stream.recv_timeout(Duration::from_secs(3600)) {
             Ok(event) => {
@@ -121,14 +137,33 @@ pub fn watch_get(
                 if obj["kind"].as_str().unwrap_or("").is_empty() {
                     obj["kind"] = json!(initial_obj["kind"].as_str().unwrap_or("").trim_end_matches("List"));
                 }
-                println!("{}", watch_row(&obj, wide, show_namespace));
+                let line = match output {
+                    Some("json") => serde_json::to_string_pretty(&obj).map_err(ApiError::message)?,
+                    Some("yaml") => format!("---\n{}", serde_yaml::to_string(&obj).map_err(ApiError::message)?),
+                    _ => watch_row(&obj, wide, show_namespace, &widths),
+                };
+                println!("{line}");
+                backoff = Duration::from_millis(500);
             }
-            Err(err) if err.to_string().contains("timed out") => continue,
-            Err(err) if err.to_string().contains("Timeout") || err.to_string().contains("watch closed") => {
-                std::thread::sleep(Duration::from_millis(500));
-                stream = client.open_watch(&path)?;
+            Err(err) if err.to_string() == "watch timed out" => continue,
+            Err(err) => {
+                // The server ends watches after timeoutSeconds, and QUIC connections drop;
+                // resume instead of exiting. Replayed ADDED events are skipped via `seen`.
+                if err.to_string() != "watch closed" {
+                    eprintln!("watch interrupted: {err}; reconnecting");
+                }
+                loop {
+                    std::thread::sleep(backoff);
+                    backoff = (backoff * 2).min(Duration::from_secs(30));
+                    match client.open_watch(&path) {
+                        Ok(next) => {
+                            stream = next;
+                            break;
+                        }
+                        Err(err) => eprintln!("watch reconnect failed: {err}"),
+                    }
+                }
             }
-            Err(err) => return Err(err),
         }
     }
 }
@@ -1218,8 +1253,16 @@ fn resolve_resource(resource: &str) -> Result<(&'static str, &'static str, bool)
 /// server-side printers: same columns, wide-only columns behind `-o wide`, and a
 /// leading NAMESPACE column only for `-A`.
 pub(crate) fn table(list: &Value, wide: bool, show_namespace: bool) -> String {
-    let Some(items) = list["items"].as_array() else {
+    if list["items"].as_array().is_none() {
         return list.to_string();
+    }
+    align_columns(&table_lines(list, wide, show_namespace))
+}
+
+/// Header plus one tab-separated line per item.
+fn table_lines(list: &Value, wide: bool, show_namespace: bool) -> Vec<String> {
+    let Some(items) = list["items"].as_array() else {
+        return Vec::new();
     };
     let kind = list["kind"].as_str().unwrap_or("").trim_end_matches("List");
     let mut sorted: Vec<&Value> = items.iter().collect();
@@ -1242,15 +1285,15 @@ pub(crate) fn table(list: &Value, wide: bool, show_namespace: bool) -> String {
         let ns = item["metadata"]["namespace"].as_str().unwrap_or("");
         lines.push(join_row(show_namespace, ns, &cells));
     }
-    align_columns(&lines)
+    lines
 }
 
-/// One watch event as an aligned row without a header (upstream `kubectl get -w`).
-fn watch_row(object: &Value, wide: bool, show_namespace: bool) -> String {
+/// One watch event as a row aligned to the columns of the initial table.
+fn watch_row(object: &Value, wide: bool, show_namespace: bool, widths: &[usize]) -> String {
     let kind = object["kind"].as_str().unwrap_or("");
     let (_, cells) = object_row(kind, object, wide);
     let ns = object["metadata"]["namespace"].as_str().unwrap_or("");
-    join_row(show_namespace, ns, &cells).replace('\t', "   ")
+    pad_row(&join_row(show_namespace, ns, &cells), widths)
 }
 
 fn join_row<S: AsRef<str>>(show_namespace: bool, namespace: &str, cells: &[S]) -> String {
@@ -1754,30 +1797,39 @@ pub(crate) fn parse_rfc3339_secs(s: &str) -> Option<u64> {
 }
 
 fn align_columns(lines: &[String]) -> String {
-    let rows: Vec<Vec<&str>> = lines.iter().map(|line| line.split('\t').collect()).collect();
-    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
-    let mut widths = vec![0usize; cols];
-    for row in &rows {
-        for (i, cell) in row.iter().enumerate() {
+    let widths = column_widths(lines);
+    lines
+        .iter()
+        .map(|line| pad_row(line, &widths))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn column_widths(lines: &[String]) -> Vec<usize> {
+    let mut widths = Vec::new();
+    for line in lines {
+        for (i, cell) in line.split('\t').enumerate() {
+            if widths.len() <= i {
+                widths.push(0);
+            }
             widths[i] = widths[i].max(cell.len());
         }
     }
-    rows.iter()
-        .map(|row| {
-            let mut out = String::new();
-            for (i, cell) in row.iter().enumerate() {
-                out.push_str(cell);
-                if i + 1 < row.len() {
-                    let pad = widths[i].saturating_sub(cell.len()) + 3;
-                    for _ in 0..pad {
-                        out.push(' ');
-                    }
-                }
-            }
-            out
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    widths
+}
+
+/// Pad a tab-separated row to `widths`, three spaces between columns.
+fn pad_row(line: &str, widths: &[usize]) -> String {
+    let row: Vec<&str> = line.split('\t').collect();
+    let mut out = String::new();
+    for (i, cell) in row.iter().enumerate() {
+        out.push_str(cell);
+        if i + 1 < row.len() {
+            let width = widths.get(i).copied().unwrap_or(0);
+            out.push_str(&" ".repeat(width.saturating_sub(cell.len()) + 3));
+        }
+    }
+    out
 }
 
 fn node_internal_ip(node: &Value) -> &str {
@@ -2049,7 +2101,17 @@ mod tests {
             "2020-01-02T00:00:00Z"
         );
         assert!(out.starts_with("LAST SEEN"));
-        assert!(watch_row(&events["items"][0], false, true).starts_with("default   "));
+        let lines = table_lines(&events, false, true);
+        let widths = column_widths(&lines);
+        let mut event = events["items"][0].clone();
+        event["kind"] = json!("Event");
+        event["metadata"]["namespace"] = json!("dev");
+        let row = watch_row(&event, false, true, &widths);
+        let header = align_columns(&lines);
+        let header = header.lines().next().unwrap();
+        assert_eq!(row.find("Warning"), header.find("TYPE"), "{header}\n{row}");
+        event["metadata"]["namespace"] = json!("kube-system");
+        assert!(watch_row(&event, false, true, &widths).starts_with("kube-system   "));
 
         let ds = json!({
             "kind": "DaemonSetList",
