@@ -33,6 +33,10 @@ struct Cli {
     /// Client key for etcd (kubeadm: pki/apiserver-etcd-client.key).
     #[arg(long)]
     etcd_keyfile: Option<PathBuf>,
+    /// Pod network, `v4[,v6]`. Each node gets a /24 (and a /64) from it; every
+    /// apiserver of the cluster must use the same value.
+    #[arg(long, default_value = k8s_api::ipam::DEFAULT_CLUSTER_CIDR)]
+    cluster_cidr: String,
 }
 
 fn main() {
@@ -45,6 +49,11 @@ fn main() {
         return;
     }
     let cli = Cli::parse();
+    if let Err(err) = k8s_api::ipam::PodNetwork::parse(&cli.cluster_cidr) {
+        eprintln!("kube-apiserver: --cluster-cidr: {err}");
+        std::process::exit(2);
+    }
+    std::env::set_var(k8s_api::ipam::CLUSTER_CIDR_ENV, &cli.cluster_cidr);
     if let Some(ref servers) = cli.etcd_servers {
         std::env::set_var("PERTISK_ETCD_SERVERS", servers);
     }

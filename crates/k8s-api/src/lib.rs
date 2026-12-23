@@ -17,6 +17,7 @@ mod gateway;
 mod gateway_ws;
 mod h3pool;
 mod images;
+pub mod ipam;
 mod k8s_proto;
 mod kubeconfig;
 mod kubelet_sync;

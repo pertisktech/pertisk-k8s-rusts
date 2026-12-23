@@ -139,6 +139,7 @@ pub struct Store {
     /// With an external etcd, every change (from any apiserver) reaches
     /// watchers through this feed instead of from the local write path.
     feed: Option<crate::etcd::WatchFeed>,
+    pod_network: crate::ipam::PodNetwork,
 }
 
 type Watchers = std::sync::Arc<Mutex<Vec<Watcher>>>;
@@ -188,6 +189,7 @@ impl Store {
             watchers: Watchers::default(),
             endpoint,
             feed: None,
+            pod_network: crate::ipam::PodNetwork::from_env(),
         };
         store.backfill_namespace_timestamps();
         store.compact_heavy_etcd_values();
@@ -290,6 +292,7 @@ impl Store {
             watchers: Watchers::default(),
             endpoint,
             feed: None,
+            pod_network: crate::ipam::PodNetwork::from_env(),
         };
         store.reload_crds_from_store();
         let revision = store.etcd.revision().map_err(crate::ApiError::message)?;
@@ -325,6 +328,7 @@ impl Store {
             watchers: Watchers::default(),
             endpoint,
             feed: None,
+            pod_network: crate::ipam::PodNetwork::from_env(),
         };
         store.reload_crds_from_store();
         Ok(store)
@@ -3192,24 +3196,10 @@ pub(crate) fn project_event_for_api(mut object: Value, api_version: &str) -> Val
     out
 }
 
-/// Pod networks: one `10.244.N.0/24` + `fd00:10:244:N::/64` per node, N in 1..=254.
-fn pod_cidr_index(cidr: &str) -> Option<u8> {
-    let rest = cidr.strip_prefix("10.244.")?;
-    let (n, tail) = rest.split_once('.')?;
-    (tail == "0/24").then(|| n.parse::<u8>().ok()).flatten()
-}
-
-fn lowest_free_pod_cidr_index(used: &std::collections::HashSet<u8>) -> Option<u8> {
-    (1..=254u8).find(|n| !used.contains(n))
-}
-
-fn node_pod_cidrs(index: u8) -> (String, String) {
-    (format!("10.244.{index}.0/24"), format!("fd00:10:244:{index:x}::/64"))
-}
-
 impl Store {
     /// Node IPAM: keep a node's pod CIDRs once assigned, otherwise give it the
-    /// lowest /24 no other node holds. Runs under this apiserver's write gate.
+    /// lowest node range of the cluster pod network no other node holds. Runs
+    /// under this apiserver's write gate.
     fn ensure_node_pod_cidrs(&self, node: &mut Value, stored: Option<&Value>, name: &str) -> Result<(), String> {
         let has = |v: &Value| v["spec"]["podCIDRs"].as_array().is_some_and(|a| !a.is_empty());
         if !node["spec"].is_object() {
@@ -3220,6 +3210,7 @@ impl Store {
             node["spec"]["podCIDRs"] = stored["spec"]["podCIDRs"].clone();
             return Ok(());
         }
+        let net = &self.pod_network;
         let mut used = std::collections::HashSet::new();
         for kv in self.etcd.range_prefix("/registry/nodes/")? {
             let Ok(other) = serde_json::from_slice::<Value>(&kv.value) else { continue };
@@ -3227,34 +3218,35 @@ impl Store {
                 continue;
             }
             for cidr in other["spec"]["podCIDRs"].as_array().into_iter().flatten() {
-                if let Some(n) = cidr.as_str().and_then(pod_cidr_index) {
+                if let Some(n) = cidr.as_str().and_then(|c| net.index_of(c)) {
                     used.insert(n);
                 }
             }
         }
-        if has(node) && !requested_pod_cidrs_taken(node, &used) {
-            return Ok(());
-        }
-        let Some(index) = lowest_free_pod_cidr_index(&used) else {
-            eprintln!("node {name}: no free pod CIDR in 10.244.0.0/16 (254 nodes)");
-            return Ok(());
+        let index = match requested_pod_cidr_index(net, node) {
+            Some(n) if !used.contains(&n) => n,
+            _ => match net.lowest_free(&used) {
+                Some(n) => n,
+                None => {
+                    eprintln!("node {name}: no free pod CIDR in {}", net.describe());
+                    return Ok(());
+                }
+            },
         };
-        let (v4, v6) = node_pod_cidrs(index);
-        node["spec"]["podCIDR"] = json!(v4);
-        node["spec"]["podCIDRs"] = json!([v4, v6]);
+        let cidrs = net.node_cidrs(index);
+        node["spec"]["podCIDR"] = json!(cidrs[0]);
+        node["spec"]["podCIDRs"] = json!(cidrs);
         Ok(())
     }
 }
 
 /// Node writes that carry pod CIDRs (older kubelets set them from a name hash)
-/// keep them only when no other node already holds the same range.
-fn requested_pod_cidrs_taken(node: &Value, used: &std::collections::HashSet<u8>) -> bool {
+/// keep that node range when it belongs to the cluster pod network.
+fn requested_pod_cidr_index(net: &crate::ipam::PodNetwork, node: &Value) -> Option<u32> {
     node["spec"]["podCIDRs"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|c| c.as_str().and_then(pod_cidr_index))
-        .any(|n| used.contains(&n))
+        .as_array()?
+        .iter()
+        .find_map(|c| c.as_str().and_then(|c| net.index_of(c)))
 }
 
 fn ensure_service_dual_stack(object: &mut Value) {
@@ -4805,18 +4797,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pod_cidr_index_parses_and_allocates_lowest_free() {
-        assert_eq!(pod_cidr_index("10.244.112.0/24"), Some(112));
-        assert_eq!(pod_cidr_index("fd00:10:244:70::/64"), None);
-        assert_eq!(pod_cidr_index("10.245.1.0/24"), None);
-        let used: std::collections::HashSet<u8> = [1, 2, 4].into_iter().collect();
-        assert_eq!(lowest_free_pod_cidr_index(&used), Some(3));
-        let full: std::collections::HashSet<u8> = (1..=254).collect();
-        assert_eq!(lowest_free_pod_cidr_index(&full), None);
-        assert_eq!(node_pod_cidrs(112).1, "fd00:10:244:70::/64");
-    }
-
-    #[test]
     fn failure_statuses_carry_upstream_reasons() {
         let (code, body) = status(404, "leases \"x\" not found".into());
         let body: Value = serde_json::from_slice(&body).unwrap();
@@ -5182,6 +5162,28 @@ mod tests {
         let (code, _) = store.handle("PUT", "/api/v1/nodes/f", req("f", 200).as_bytes());
         assert_eq!(code, 200);
         assert_eq!(cidrs("f")[0], "10.244.4.0/24");
+    }
+
+    #[test]
+    fn nodes_get_pod_cidrs_from_the_configured_cluster_cidr() {
+        let mut store = Store::default();
+        store.pod_network = crate::ipam::PodNetwork::parse("10.42.0.0/16,fd00:42::/56").unwrap();
+        let put = |name: &str, body: &str| store.handle("PUT", &format!("/api/v1/nodes/{name}"), body.as_bytes()).0;
+        let cidrs = |name: &str| {
+            let (_, body) = store.handle("GET", &format!("/api/v1/nodes/{name}"), b"");
+            serde_json::from_slice::<Value>(&body).unwrap()["spec"].clone()
+        };
+        assert_eq!(put("a", r#"{"metadata":{"name":"a"}}"#), 201);
+        assert_eq!(cidrs("a")["podCIDR"], "10.42.1.0/24");
+        assert_eq!(cidrs("a")["podCIDRs"], json!(["10.42.1.0/24", "fd00:42:0:1::/64"]));
+        // A range from another network (an old kubelet's name hash) is replaced.
+        let foreign = r#"{"metadata":{"name":"b"},"spec":{"podCIDRs":["10.244.7.0/24","fd00:10:244:7::/64"]}}"#;
+        assert_eq!(put("b", foreign), 201);
+        assert_eq!(cidrs("b")["podCIDRs"], json!(["10.42.2.0/24", "fd00:42:0:2::/64"]));
+        // A request inside the network keeps its index, with both ranges derived from it.
+        let inside = r#"{"metadata":{"name":"c"},"spec":{"podCIDRs":["10.42.9.0/24"]}}"#;
+        assert_eq!(put("c", inside), 201);
+        assert_eq!(cidrs("c")["podCIDRs"], json!(["10.42.9.0/24", "fd00:42:0:9::/64"]));
     }
 
     #[test]
