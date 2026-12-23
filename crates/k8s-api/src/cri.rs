@@ -1832,6 +1832,54 @@ fn run_pod_sandbox(sandbox_path: &Path) -> Option<String> {
     capture("crictl", &["runp", &spath])
 }
 
+/// A pod sandbox on this node's CRI runtime.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SandboxRef {
+    pub id: String,
+    pub namespace: String,
+    pub name: String,
+    pub uid: String,
+}
+
+/// Every pod sandbox on a CRI runtime (containerd / CRI-O); `None` when there
+/// is none or `crictl` fails, so callers never act on a partial view.
+pub fn list_sandboxes() -> Option<Vec<SandboxRef>> {
+    let host = host_runtime()?;
+    if !matches!(host.runtime, Runtime::CriO | Runtime::Containerd) {
+        return None;
+    }
+    let out = Command::new("crictl").args(["pods", "-o", "json"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_sandbox_refs(&out.stdout)
+}
+
+fn parse_sandbox_refs(json: &[u8]) -> Option<Vec<SandboxRef>> {
+    let v: Value = serde_json::from_slice(json).ok()?;
+    Some(
+        v["items"]
+            .as_array()?
+            .iter()
+            .filter_map(|item| {
+                let meta = &item["metadata"];
+                Some(SandboxRef {
+                    id: item["id"].as_str()?.to_string(),
+                    namespace: meta["namespace"].as_str().unwrap_or("").to_string(),
+                    name: meta["name"].as_str()?.to_string(),
+                    uid: meta["uid"].as_str().unwrap_or("").to_string(),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Stop and remove one sandbox and its containers.
+pub fn remove_sandbox(id: &str) {
+    let _ = run_ok("crictl", &["stopp", id]);
+    let _ = run_ok("crictl", &["rmp", "-f", id]);
+}
+
 fn remove_sandboxes_named(namespace: &str, pod_name: &str) {
     for sb in pod_sandboxes(namespace, pod_name) {
         let _ = run_ok("crictl", &["stopp", &sb.id]);
@@ -2150,10 +2198,25 @@ pub fn inspect_app_container(namespace: &str, pod_name: &str) -> Option<Containe
     inspect_container(&format!("k8s-{namespace}-{pod_name}"))
 }
 
+/// State of the first app container in a sandbox of pod `uid`. Containers of
+/// an earlier pod with the same name are ignored: their exit code would
+/// otherwise mark the new pod Failed before it ever starts.
+pub fn inspect_pod_app_container(namespace: &str, pod_name: &str, uid: &str) -> Option<ContainerRuntimeState> {
+    let filter = exact_name_filter(&format!("k8s-{namespace}-{pod_name}"));
+    pod_sandboxes(namespace, pod_name)
+        .into_iter()
+        .filter(|sb| sb.uid == uid)
+        .find_map(|sb| capture("crictl", &["ps", "-a", "--pod", &sb.id, "--name", &filter, "-q"]))
+        .and_then(|id| inspect_container_id(&id))
+}
+
 pub fn inspect_container(cri_name: &str) -> Option<ContainerRuntimeState> {
-    let id = container_id(cri_name)?;
+    inspect_container_id(&container_id(cri_name)?)
+}
+
+fn inspect_container_id(id: &str) -> Option<ContainerRuntimeState> {
     let out = Command::new("crictl")
-        .args(["inspect", "-o", "json", &id])
+        .args(["inspect", "-o", "json", id])
         .output()
         .ok()?;
     if !out.status.success() {
@@ -2914,6 +2977,20 @@ mod tests {
     fn parse_pod_sandboxes_tolerates_bad_output() {
         assert!(parse_pod_sandboxes(b"not json", "ns", "web-1").is_empty());
         assert!(parse_pod_sandboxes(b"{}", "ns", "web-1").is_empty());
+    }
+
+    #[test]
+    fn parse_sandbox_refs_lists_every_pod_and_rejects_bad_output() {
+        let out = json!({"items": [
+            {"id": "a", "metadata": {"name": "web-1", "namespace": "ns", "uid": "u1"}},
+            {"id": "b", "metadata": {"name": "kube-vip-cp-1", "namespace": "kube-system"}},
+            {"metadata": {"name": "no-id", "namespace": "ns", "uid": "u3"}}
+        ]});
+        let refs = parse_sandbox_refs(out.to_string().as_bytes()).unwrap();
+        let summary: Vec<_> = refs.iter().map(|r| (r.id.as_str(), r.name.as_str(), r.uid.as_str())).collect();
+        assert_eq!(summary, vec![("a", "web-1", "u1"), ("b", "kube-vip-cp-1", "")]);
+        assert!(parse_sandbox_refs(b"not json").is_none());
+        assert!(parse_sandbox_refs(b"{}").is_none(), "no items: not an empty node");
     }
 
     #[test]

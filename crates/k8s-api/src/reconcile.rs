@@ -476,6 +476,7 @@ fn sidecar_container_status(
 
 pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiError> {
     let pods = list_items(client, "/api/v1/pods")?;
+    node_housekeeping(&pods, node_name);
     let host_ip = detect_host_ip(client.addr);
     let host_ipv6 = crate::kubelet_sync::detect_node_ipv6();
     let mut running = 0usize;
@@ -495,7 +496,14 @@ pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiE
         let phase_running = pod["status"]["phase"].as_str() == Some("Running")
             && pod["status"]["podIP"].as_str().is_some()
             && pod["status"]["containerStatuses"].is_array();
-        let runtime_state = crate::cri::inspect_app_container(&ns, &name);
+        // Static pods may run from the manifest, whose sandbox UID is not the
+        // mirror pod's.
+        let runtime_state = match pod["metadata"]["uid"].as_str().filter(|u| !u.is_empty()) {
+            Some(uid) if !crate::runtime::is_static_pod(&pod) => {
+                crate::cri::inspect_pod_app_container(&ns, &name, uid)
+            }
+            _ => crate::cri::inspect_app_container(&ns, &name),
+        };
         // Host-process static pods (etcd/apiserver/…) have no CRI container;
         // treat Running phase as already started so we do not spam Started events.
         let host_managed = crate::runtime::host_process_managed(&pod);
@@ -761,6 +769,101 @@ pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiE
     Ok(running)
 }
 
+const POD_LOG_ROOT: &str = "/var/log/pods";
+
+/// How long a sandbox or log dir must stay unclaimed before it is removed, so
+/// one odd LIST never tears down live pods.
+const NODE_ORPHAN_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Pods of this node that a runtime sandbox or log dir may belong to.
+struct NodePods {
+    uids: HashSet<String>,
+    static_names: HashSet<String>,
+}
+
+impl NodePods {
+    fn new(pods: &[Value], node_name: &str) -> Self {
+        let mut uids = HashSet::new();
+        let mut static_names = HashSet::new();
+        for pod in pods.iter().filter(|p| p["spec"]["nodeName"].as_str() == Some(node_name)) {
+            if let Some(uid) = pod["metadata"]["uid"].as_str().filter(|u| !u.is_empty()) {
+                uids.insert(uid.to_string());
+            }
+            if crate::runtime::is_static_pod(pod) {
+                let ns = pod["metadata"]["namespace"].as_str().unwrap_or("kube-system");
+                let name = pod["metadata"]["name"].as_str().unwrap_or("");
+                static_names.insert(format!("{ns}/{name}"));
+            }
+        }
+        Self { uids, static_names }
+    }
+
+    /// Sandboxes started from a static manifest before the API was reachable
+    /// carry the pod name as UID.
+    fn owns(&self, namespace: &str, name: &str, uid: &str) -> bool {
+        self.uids.contains(uid) || uid == name || self.static_names.contains(&format!("{namespace}/{name}"))
+    }
+}
+
+/// `<ns>_<pod>_<uid>`; namespaces, pod names and UIDs never contain `_`.
+fn parse_pod_log_dir(dir: &str) -> Option<(&str, &str, &str)> {
+    let mut parts = dir.splitn(3, '_');
+    let (ns, name, uid) = (parts.next()?, parts.next()?, parts.next()?);
+    (!ns.is_empty() && !name.is_empty() && !uid.is_empty() && !uid.contains('_')).then_some((ns, name, uid))
+}
+
+/// Keys unclaimed for `NODE_ORPHAN_GRACE`. Keys no longer unclaimed are
+/// forgotten.
+fn expired_orphans(
+    candidates: Vec<String>,
+    first_seen: &mut HashMap<String, std::time::Instant>,
+    now: std::time::Instant,
+) -> Vec<String> {
+    first_seen.retain(|k, _| candidates.contains(k));
+    candidates
+        .into_iter()
+        .filter(|key| now.duration_since(*first_seen.entry(key.clone()).or_insert(now)) >= NODE_ORPHAN_GRACE)
+        .collect()
+}
+
+fn node_orphans() -> &'static std::sync::Mutex<HashMap<String, std::time::Instant>> {
+    static MAP: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> = std::sync::OnceLock::new();
+    MAP.get_or_init(Default::default)
+}
+
+/// Remove runtime sandboxes and `/var/log/pods` dirs of pods no longer bound
+/// to this node, like upstream's kubelet housekeeping. A pod deleted without
+/// a grace period never reaches the kubelet's stop path, so its containers
+/// kept running, and a new pod of the same name picked up their state.
+fn node_housekeeping(pods: &[Value], node_name: &str) {
+    let owned = NodePods::new(pods, node_name);
+    let mut candidates = Vec::new();
+    for sb in crate::cri::list_sandboxes().unwrap_or_default() {
+        if !owned.owns(&sb.namespace, &sb.name, &sb.uid) {
+            candidates.push(format!("sandbox {} {}/{} {}", sb.id, sb.namespace, sb.name, sb.uid));
+        }
+    }
+    for entry in std::fs::read_dir(POD_LOG_ROOT).into_iter().flatten().flatten() {
+        let dir = entry.file_name().to_string_lossy().into_owned();
+        if parse_pod_log_dir(&dir).is_some_and(|(ns, name, uid)| !owned.owns(ns, name, uid)) {
+            candidates.push(format!("logs {dir}"));
+        }
+    }
+    let expired = {
+        let mut seen = node_orphans().lock().unwrap_or_else(|e| e.into_inner());
+        expired_orphans(candidates, &mut seen, std::time::Instant::now())
+    };
+    for key in expired {
+        if let Some(rest) = key.strip_prefix("sandbox ") {
+            let id = rest.split(' ').next().unwrap_or("");
+            crate::cri::remove_sandbox(id);
+        } else if let Some(dir) = key.strip_prefix("logs ") {
+            let _ = std::fs::remove_dir_all(Path::new(POD_LOG_ROOT).join(dir));
+        }
+        eprintln!("kubelet housekeeping: removed {key}: pod no longer on this node");
+    }
+}
+
 /// `spec.strategy.rollingUpdate.maxUnavailable` as a pod count (upstream default 25%,
 /// percentages round down; `Recreate` tolerates none).
 fn deployment_max_unavailable(deployment: &Value, replicas: u64) -> u64 {
@@ -841,7 +944,7 @@ fn ensure_deployment_pods(client: &Client, deployment: &Value) -> Result<usize, 
                 }
                 continue;
             }
-            let _ = client.request("DELETE", &path, &[], std::time::Duration::from_secs(5));
+            let _ = client.request("DELETE", &recreate_delete(&path), &[], std::time::Duration::from_secs(5));
             crate::cri::stop_pod(&namespace, &pod_name);
         }
         let mut metadata = json!({
@@ -1005,7 +1108,7 @@ fn ensure_statefulset_pods(client: &Client, sts: &Value) -> Result<usize, ApiErr
                 .as_str()
                 .unwrap_or("");
             if pod_restarted != restarted_at {
-                let _ = client.request("DELETE", &path, &[], std::time::Duration::from_secs(5));
+                let _ = client.request("DELETE", &recreate_delete(&path), &[], std::time::Duration::from_secs(5));
                 crate::cri::stop_pod(&namespace, &pod_name);
             } else {
                 current += 1;
@@ -1199,7 +1302,7 @@ fn ensure_daemonset_pods(client: &Client, daemonset: &Value, nodes: &[String]) -
                 }
                 continue;
             }
-            let _ = client.request("DELETE", &path, &[], std::time::Duration::from_secs(5));
+            let _ = client.request("DELETE", &recreate_delete(&path), &[], std::time::Duration::from_secs(5));
             crate::cri::stop_pod(&namespace, &pod_name);
         }
         let mut metadata = json!({
@@ -1617,13 +1720,20 @@ fn job_finished(job: &Value) -> Option<bool> {
     (condition("Failed") || (failed > 0 && active == 0)).then_some(false)
 }
 
+/// Controllers recreate a pod under the same name right after deleting it,
+/// so they skip the graceful window; the node's kubelet housekeeping stops
+/// the old containers.
+fn recreate_delete(path: &str) -> String {
+    format!("{path}?gracePeriodSeconds=0")
+}
+
 fn delete_job(client: &Client, job: &Value) {
     let ns = namespace_of(job);
     let name = job["metadata"]["name"].as_str().unwrap_or("");
     let timeout = std::time::Duration::from_secs(5);
     for index in 0..job["spec"]["completions"].as_u64().unwrap_or(1) {
         let pod = format!("/api/v1/namespaces/{ns}/pods/{name}-{index}");
-        let _ = client.request("DELETE", &pod, &[], timeout);
+        let _ = client.request("DELETE", &recreate_delete(&pod), &[], timeout);
     }
     let _ = client.request("DELETE", &format!("/apis/batch/v1/namespaces/{ns}/jobs/{name}"), &[], timeout);
 }
@@ -2193,6 +2303,46 @@ mod tests {
         orphaned_pods(&pods, &nodes, &mut seen, later);
         assert!(orphaned_pods(&pods, &back, &mut seen, later).is_empty());
         assert!(seen.is_empty(), "node came back: quarantine resets");
+    }
+
+    #[test]
+    fn node_pods_own_current_uids_and_static_pods_only() {
+        let pods = vec![
+            json!({"metadata": {"namespace": "default", "name": "tick", "uid": "new"}, "spec": {"nodeName": "wk-1"}}),
+            json!({"metadata": {"namespace": "default", "name": "elsewhere", "uid": "e"}, "spec": {"nodeName": "wk-2"}}),
+            json!({"metadata": {"namespace": "kube-system", "name": "kube-vip-cp-1", "uid": "mirror",
+                    "annotations": {"kubernetes.io/config.mirror": "static"}}, "spec": {"nodeName": "wk-1"}}),
+        ];
+        let owned = NodePods::new(&pods, "wk-1");
+        assert!(owned.owns("default", "tick", "new"));
+        assert!(!owned.owns("default", "tick", "old"), "earlier pod of the same name");
+        assert!(!owned.owns("default", "elsewhere", "e"), "bound to another node");
+        assert!(owned.owns("kube-system", "kube-vip-cp-1", "manifest-uid"), "static pod by name");
+        assert!(owned.owns("kube-system", "kube-vip-cp-2", "kube-vip-cp-2"), "started from manifest before the API");
+        assert!(!owned.owns("default", "gone", "g"));
+    }
+
+    #[test]
+    fn pod_log_dirs_parse_namespace_name_uid() {
+        assert_eq!(
+            parse_pod_log_dir("default_tick_0b1c-22"),
+            Some(("default", "tick", "0b1c-22"))
+        );
+        assert_eq!(parse_pod_log_dir("default_tick"), None);
+        assert_eq!(parse_pod_log_dir("default_tick_"), None);
+        assert_eq!(parse_pod_log_dir("a_b_c_d"), None);
+    }
+
+    #[test]
+    fn node_orphans_are_removed_only_after_grace() {
+        let mut seen = HashMap::new();
+        let t0 = std::time::Instant::now();
+        let both = || vec!["sandbox x".to_string(), "logs y".to_string()];
+        assert!(expired_orphans(both(), &mut seen, t0).is_empty(), "quarantine first");
+        let later = t0 + NODE_ORPHAN_GRACE;
+        assert!(expired_orphans(vec!["logs y".into()], &mut seen, later).contains(&"logs y".to_string()));
+        assert!(!seen.contains_key("sandbox x"), "claimed again: forgotten");
+        assert!(expired_orphans(both(), &mut seen, later).len() == 1, "sandbox x restarts its grace");
     }
 
     #[test]

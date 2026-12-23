@@ -687,7 +687,7 @@ impl Store {
             },
             "PUT" | "POST" => self.insert(resource, namespace, Some(name), body, false),
             "PATCH" => self.patch(resource, namespace, name, body),
-            "DELETE" => self.delete(resource, namespace, name, query),
+            "DELETE" => self.delete(resource, namespace, name, query, body),
             _ => status(405, format!("method {method} is not allowed")),
         }
     }
@@ -1380,6 +1380,7 @@ impl Store {
         namespace: &str,
         name: &str,
         query: &str,
+        body: &[u8],
     ) -> (u16, Vec<u8>) {
         let namespace = if resource.namespaced { namespace } else { "" };
         let key = storage_key(resource, namespace, name);
@@ -1404,13 +1405,10 @@ impl Store {
                 return json_response(200, &object);
             }
         }
-        // Pods: honor gracePeriodSeconds when set; shorter grace on re-delete (1.38).
-        // No grace query keeps hard-delete (prior behavior / test compatibility).
+        // Pods: graceful like upstream, so the kubelet stops the containers
+        // before the object goes; shorter grace on re-delete (1.38).
         if resource.kind == "Pod" {
-            let grace_opt = query.split('&').find_map(|pair| {
-                let (k, v) = pair.split_once('=')?;
-                (k == "gracePeriodSeconds").then_some(v.parse::<i64>().ok())?
-            });
+            let grace_opt = requested_grace(query, body);
             if object["metadata"]["deletionTimestamp"].as_str().is_some() {
                 let prev = object["metadata"]["deletionGracePeriodSeconds"]
                     .as_i64()
@@ -1446,8 +1444,8 @@ impl Store {
                         &rv,
                     );
                 }
-            } else if let Some(grace) = grace_opt {
-                let grace = grace.max(0);
+            } else {
+                let grace = pod_delete_grace(&object, grace_opt);
                 if grace > 0 {
                     object["metadata"]["deletionTimestamp"] = json!(now_rfc3339());
                     object["metadata"]["deletionGracePeriodSeconds"] = json!(grace);
@@ -3208,6 +3206,37 @@ fn ensure_service_dual_stack(object: &mut Value) {
 
 fn etcd_status(err: String) -> (u16, Vec<u8>) {
     status(500, format!("etcd: {err}"))
+}
+
+/// `gracePeriodSeconds` from the query, else from a JSON `DeleteOptions`
+/// body (Go clients send their options there).
+fn requested_grace(query: &str, body: &[u8]) -> Option<i64> {
+    query
+        .split('&')
+        .find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            (k == "gracePeriodSeconds").then_some(v.parse::<i64>().ok())?
+        })
+        .or_else(|| {
+            serde_json::from_slice::<Value>(body)
+                .ok()?
+                .get("gracePeriodSeconds")?
+                .as_i64()
+        })
+}
+
+/// Upstream pod delete grace: unscheduled or finished pods go at once,
+/// otherwise the requested grace, else `terminationGracePeriodSeconds` (30).
+fn pod_delete_grace(pod: &Value, requested: Option<i64>) -> i64 {
+    let unbound = pod["spec"]["nodeName"].as_str().unwrap_or("").is_empty();
+    let finished = matches!(pod["status"]["phase"].as_str(), Some("Succeeded" | "Failed"));
+    if unbound || finished {
+        return 0;
+    }
+    requested
+        .or_else(|| pod["spec"]["terminationGracePeriodSeconds"].as_i64())
+        .unwrap_or(30)
+        .max(0)
 }
 
 fn without_version(value: &Value) -> Value {
@@ -5997,6 +6026,52 @@ mod tests {
         assert_eq!(code, 200);
         let pod: Value = serde_json::from_slice(&pod).unwrap();
         assert_eq!(pod["metadata"]["deletionGracePeriodSeconds"], 1);
+    }
+
+    #[test]
+    fn pod_delete_is_graceful_for_running_bound_pods() {
+        let store = Store::default();
+        let create = |name: &str, node: &str| {
+            let pod = json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name},
+                "spec": {"nodeName": node, "terminationGracePeriodSeconds": 45,
+                         "containers": [{"name": "c", "image": "busybox"}]}});
+            let (code, _) = store.handle("POST", "/api/v1/namespaces/default/pods", pod.to_string().as_bytes());
+            assert_eq!(code, 201);
+        };
+        let get = |name: &str| store.handle("GET", &format!("/api/v1/namespaces/default/pods/{name}"), b"");
+        // What Go kubectl sends for `kubectl delete pod x`.
+        let go_options = br#"{"kind":"DeleteOptions","apiVersion":"v1","propagationPolicy":"Background"}"#;
+
+        create("bound", "wk-1");
+        assert_eq!(store.handle("DELETE", "/api/v1/namespaces/default/pods/bound", go_options).0, 200);
+        let (code, pod) = get("bound");
+        assert_eq!(code, 200, "kept until the kubelet stops it");
+        let pod: Value = serde_json::from_slice(&pod).unwrap();
+        assert!(pod["metadata"]["deletionTimestamp"].is_string());
+        assert_eq!(pod["metadata"]["deletionGracePeriodSeconds"], 45);
+
+        create("forced", "wk-1");
+        let force = br#"{"kind":"DeleteOptions","apiVersion":"v1","gracePeriodSeconds":0}"#;
+        assert_eq!(store.handle("DELETE", "/api/v1/namespaces/default/pods/forced", force).0, 200);
+        assert_eq!(get("forced").0, 404, "body gracePeriodSeconds=0 deletes at once");
+
+        create("unbound", "");
+        assert_eq!(store.handle("DELETE", "/api/v1/namespaces/default/pods/unbound", go_options).0, 200);
+        assert_eq!(get("unbound").0, 404, "no kubelet to wait for");
+    }
+
+    #[test]
+    fn pod_delete_grace_follows_upstream_defaults() {
+        let pod = |node: &str, phase: &str| json!({"spec": {"nodeName": node}, "status": {"phase": phase}});
+        assert_eq!(pod_delete_grace(&pod("wk-1", "Running"), None), 30);
+        assert_eq!(pod_delete_grace(&pod("wk-1", "Running"), Some(5)), 5);
+        assert_eq!(pod_delete_grace(&pod("wk-1", "Running"), Some(-1)), 0);
+        assert_eq!(pod_delete_grace(&pod("wk-1", "Failed"), Some(30)), 0);
+        assert_eq!(pod_delete_grace(&pod("wk-1", "Succeeded"), None), 0);
+        assert_eq!(pod_delete_grace(&pod("", "Pending"), Some(30)), 0);
+        assert_eq!(requested_grace("dryRun=All&gracePeriodSeconds=7", br#"{"gracePeriodSeconds":1}"#), Some(7));
+        assert_eq!(requested_grace("", br#"{"gracePeriodSeconds":3}"#), Some(3));
+        assert_eq!(requested_grace("", b""), None);
     }
 
     #[test]
