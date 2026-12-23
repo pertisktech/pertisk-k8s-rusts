@@ -131,10 +131,14 @@ pub fn sync_scheduler(client: &Client) -> Result<String, ApiError> {
     let mut node_used_host_ports: std::collections::HashMap<String, std::collections::HashSet<u16>> =
         std::collections::HashMap::new();
     let mut node_pod_count: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    let mut owner_pods: HashMap<(String, String), u64> = HashMap::new();
     for pod in &pods {
         if let Some(n) = pod["spec"]["nodeName"].as_str().filter(|s| !s.is_empty()) {
             if !pod_terminated(pod) {
                 *node_pod_count.entry(n.to_string()).or_default() += 1;
+                if let Some(owner) = spread_owner(pod) {
+                    *owner_pods.entry((owner, n.to_string())).or_default() += 1;
+                }
             }
             let (c, m) = pod_requests(pod);
             *node_used_cpu.entry(n.to_string()).or_default() += c;
@@ -151,7 +155,6 @@ pub fn sync_scheduler(client: &Client) -> Result<String, ApiError> {
         .collect();
     pending_pods.sort_by(|a, b| pc_value(b).cmp(&pc_value(a)));
     let mut bound = Vec::new();
-    let mut rr = 0usize;
     for mut pod in pending_pods {
         let name = pod["metadata"]["name"].as_str().unwrap_or("").to_string();
         let ns = pod["metadata"]["namespace"].as_str().unwrap_or("default").to_string();
@@ -189,7 +192,15 @@ pub fn sync_scheduler(client: &Client) -> Result<String, ApiError> {
             })
             .filter_map(|n| n["metadata"]["name"].as_str())
             .collect();
-        let Some(&node) = eligible.get(rr % eligible.len().max(1)) else {
+        let owner = spread_owner(&pod);
+        let Some(node) = pick_spread_node(&eligible, |node| {
+            let same_owner = owner
+                .as_ref()
+                .and_then(|o| owner_pods.get(&(o.clone(), node.to_string())))
+                .copied()
+                .unwrap_or(0);
+            (same_owner, node_pod_count.get(node).copied().unwrap_or(0))
+        }) else {
             emit_event(
                 client,
                 &ns,
@@ -201,7 +212,9 @@ pub fn sync_scheduler(client: &Client) -> Result<String, ApiError> {
             );
             continue;
         };
-        rr += 1;
+        if let Some(owner) = owner {
+            *owner_pods.entry((owner, node.to_string())).or_default() += 1;
+        }
         *node_pod_count.entry(node.to_string()).or_default() += 1;
         *node_used_cpu.entry(node.to_string()).or_default() += req_cpu;
         *node_used_mem.entry(node.to_string()).or_default() += req_mem;
@@ -1251,6 +1264,27 @@ fn ensure_job_pods(client: &Client, job: &Value) -> Result<usize, ApiError> {
         let _ = client.put_json(&job_path, &updated);
     }
     Ok(created)
+}
+
+/// Controller owner whose replicas the scheduler spreads across nodes.
+fn spread_owner(pod: &Value) -> Option<String> {
+    let refs = pod["metadata"]["ownerReferences"].as_array()?;
+    let owner = refs
+        .iter()
+        .find(|r| r["controller"].as_bool() == Some(true))
+        .or_else(|| refs.first())?;
+    owner["uid"]
+        .as_str()
+        .filter(|u| !u.is_empty())
+        .map(str::to_string)
+        .or_else(|| Some(format!("{}/{}", owner["kind"].as_str()?, owner["name"].as_str()?)))
+}
+
+/// Upstream's default spreading, as a preference: fewest pods of the same
+/// owner, then fewest pods, then name order, so losing one node does not take
+/// every replica of a workload with it.
+fn pick_spread_node<'a>(eligible: &[&'a str], load: impl Fn(&str) -> (u64, u64)) -> Option<&'a str> {
+    eligible.iter().copied().min_by_key(|node| (load(node), *node))
 }
 
 fn owner_ref(owner: &Value, default_api: &str, default_kind: &str) -> Value {
@@ -2303,6 +2337,31 @@ mod tests {
         orphaned_pods(&pods, &nodes, &mut seen, later);
         assert!(orphaned_pods(&pods, &back, &mut seen, later).is_empty());
         assert!(seen.is_empty(), "node came back: quarantine resets");
+    }
+
+    #[test]
+    fn scheduler_spreads_replicas_of_one_owner_across_nodes() {
+        let pod = json!({"metadata": {"ownerReferences": [
+            {"kind": "ReplicaSet", "name": "x", "uid": "rs", "controller": false},
+            {"kind": "Deployment", "name": "coredns", "uid": "dep", "controller": true}
+        ]}});
+        assert_eq!(spread_owner(&pod).as_deref(), Some("dep"));
+        assert_eq!(spread_owner(&json!({"metadata": {}})), None);
+
+        let eligible = ["cp-1", "cp-2", "cp-3"];
+        let busy = |n: &str| match n {
+            "cp-1" => 9,
+            "cp-2" => 5,
+            _ => 2,
+        };
+        let pick = |owned: &[&str]| {
+            pick_spread_node(&eligible, |n| (owned.iter().filter(|o| **o == n).count() as u64, busy(n)))
+        };
+        assert_eq!(pick(&["cp-1"]), Some("cp-3"), "away from the replica, then least busy");
+        assert_eq!(pick(&["cp-1", "cp-3"]), Some("cp-2"));
+        assert_eq!(pick(&["cp-1", "cp-3", "cp-2"]), Some("cp-3"), "all hold one: least busy wins");
+        assert_eq!(pick_spread_node(&["b", "a"], |_| (0, 0)), Some("a"), "ties break by name");
+        assert_eq!(pick_spread_node(&[], |_| (0, 0)), None);
     }
 
     #[test]

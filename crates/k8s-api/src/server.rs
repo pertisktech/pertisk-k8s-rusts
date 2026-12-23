@@ -2475,7 +2475,13 @@ async fn follow_local_logs(
 ) {
     use crate::pod_logs::{Followed, Follower, LogOptions};
     let root = std::path::Path::new(crate::pod_logs::LOG_ROOT);
-    let follower = if options.previous { None } else { Follower::start(root, &namespace, &name, &options) };
+    let follower = if options.previous {
+        None
+    } else if let Some(host_log) = host_component_log(&namespace, &name) {
+        Follower::start_host(&host_log, &options)
+    } else {
+        Follower::start(root, &namespace, &name, &options)
+    };
     let initial = LogOptions { cut: follower.as_ref().map(Follower::cut), ..options.clone() };
     let mut initial = pod_log_bytes(&service, &namespace, &name, &initial);
     let mut budget = options.limit_bytes.unwrap_or(usize::MAX);
@@ -3060,7 +3066,19 @@ fn missing_previous(
     )))
 }
 
+fn host_component_log(namespace: &str, name: &str) -> Option<std::path::PathBuf> {
+    crate::pod_logs::host_component_log(
+        std::path::Path::new(crate::pod_logs::LOG_ROOT),
+        std::path::Path::new(crate::pod_logs::HOST_LOG_ROOT),
+        namespace,
+        name,
+    )
+}
+
 fn pod_log_bytes(service: &Service, namespace: &str, name: &str, options: &crate::pod_logs::LogOptions) -> Vec<u8> {
+    if let Some(host_log) = host_component_log(namespace, name) {
+        return crate::pod_logs::read_host_log(&host_log, options);
+    }
     let mut body = Vec::new();
     if !options.previous {
         if let Some(dir) = &service.pod_dir {

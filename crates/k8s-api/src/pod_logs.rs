@@ -9,6 +9,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 pub const LOG_ROOT: &str = "/var/log/pods";
+/// Where the node supervisor (pertiskd) writes host process logs.
+pub const HOST_LOG_ROOT: &str = "/var/log";
 /// Upstream KubeletConfiguration defaults.
 const DEFAULT_MAX_SIZE: u64 = 10 * 1024 * 1024;
 const DEFAULT_MAX_FILES: usize = 5;
@@ -304,8 +306,41 @@ fn tail_records(files: &[PathBuf], lines: usize, opts: &LogOptions) -> Vec<Strin
     records
 }
 
+/// The node supervisor's log of a control-plane component (`etcd`,
+/// `kube-apiserver`, …) for its static pod (`kube-system/<component>-<node>`).
+/// These run as host processes, so the pod has no CRI log of its own.
+pub fn host_component_log(root: &Path, host_root: &Path, namespace: &str, pod: &str) -> Option<PathBuf> {
+    if namespace != "kube-system" || !container_dirs(root, namespace, pod, None, false).is_empty() {
+        return None;
+    }
+    let component = crate::runtime::HOST_COMPONENTS
+        .iter()
+        .filter(|c| pod == **c || pod.starts_with(&format!("{c}-")))
+        .max_by_key(|c| c.len())?;
+    let path = host_root.join(format!("{component}.log"));
+    path.is_file().then_some(path)
+}
+
+/// `x.log.2`, `x.log.1`, `x.log`: the supervisor's rotation, oldest first.
+fn host_log_files(current: &Path) -> Vec<PathBuf> {
+    let rotated = |n: u8| {
+        let mut name = current.as_os_str().to_owned();
+        name.push(format!(".{n}"));
+        PathBuf::from(name)
+    };
+    [rotated(2), rotated(1), current.to_path_buf()]
+        .into_iter()
+        .filter(|p| p.is_file())
+        .collect()
+}
+
+/// A host component log with `tailLines` / `limitBytes` (its lines carry no
+/// CRI timestamps, so `sinceSeconds` and `timestamps` do not apply).
+pub fn read_host_log(current: &Path, opts: &LogOptions) -> Vec<u8> {
+    render(vec![host_log_files(current)], opts)
+}
+
 pub fn read_pod_logs(root: &Path, namespace: &str, pod: &str, opts: &LogOptions) -> Vec<u8> {
-    let mut renderer = Renderer::new(opts);
     let mut containers = container_logs(root, namespace, pod, opts.container.as_deref(), opts.previous);
     if containers.is_empty() && !opts.previous {
         let legacy = std::env::temp_dir().join("pertisk-cri").join(format!("{namespace}-{pod}"));
@@ -321,6 +356,11 @@ pub fn read_pod_logs(root: &Path, namespace: &str, pod: &str, opts: &LogOptions)
             containers.push(files);
         }
     }
+    render(containers, opts)
+}
+
+fn render(containers: Vec<Vec<PathBuf>>, opts: &LogOptions) -> Vec<u8> {
+    let mut renderer = Renderer::new(opts);
     'containers: for files in containers {
         renderer.at_line_start = true;
         if let Some(lines) = opts.tail_lines {
@@ -378,21 +418,34 @@ pub struct Follower {
     offset: u64,
     carry: Vec<u8>,
     renderer: Renderer,
+    /// Host component logs are renamed to `.1` and recreated; keep following
+    /// the new file instead of ending.
+    reopen: bool,
 }
 
 impl Follower {
-    /// Follow the first matching container. `None` when it has no live log.
-    pub fn start(root: &Path, namespace: &str, pod: &str, opts: &LogOptions) -> Option<Self> {
-        let dir = container_dirs(root, namespace, pod, opts.container.as_deref(), false)
-            .into_iter()
-            .find(|dir| dir.join(CURRENT).is_file())?;
-        let path = dir.join(CURRENT);
+    /// Follow a host component log from its current end.
+    pub fn start_host(path: &Path, opts: &LogOptions) -> Option<Self> {
+        let mut follower = Self::open(path.to_path_buf(), opts)?;
+        follower.reopen = true;
+        Some(follower)
+    }
+
+    fn open(path: PathBuf, opts: &LogOptions) -> Option<Self> {
         let file = fs::File::open(&path).ok()?;
         let offset = file.metadata().ok()?.len();
         let mut renderer = Renderer::new(opts);
         renderer.since_secs = None;
         renderer.limit_bytes = None;
-        Some(Self { path, file, offset, carry: Vec::new(), renderer })
+        Some(Self { path, file, offset, carry: Vec::new(), renderer, reopen: false })
+    }
+
+    /// Follow the first matching container. `None` when it has no live log.
+    pub fn start(root: &Path, namespace: &str, pod: &str, opts: &LogOptions) -> Option<Self> {
+        let dir = container_dirs(root, namespace, pod, opts.container.as_deref(), false)
+            .into_iter()
+            .find(|dir| dir.join(CURRENT).is_file())?;
+        Self::open(dir.join(CURRENT), opts)
     }
 
     /// Where the initial read must stop for this follower to continue seamlessly.
@@ -425,7 +478,14 @@ impl Follower {
             return Followed::Data(std::mem::take(&mut self.renderer.out));
         }
         let replaced = fs::metadata(&self.path).map_or(true, |live| live.ino() != meta.ino());
-        if replaced {
+        if replaced && self.reopen {
+            if let Ok(file) = fs::File::open(&self.path) {
+                self.file = file;
+                self.offset = 0;
+                self.carry.clear();
+            }
+            Followed::Idle
+        } else if replaced {
             Followed::Ended
         } else {
             Followed::Idle
@@ -570,6 +630,50 @@ mod tests {
         let mut text = lines.join("\n");
         text.push('\n');
         fs::write(dir.join(name), text).unwrap();
+    }
+
+    #[test]
+    fn static_control_plane_pods_read_the_host_component_log() {
+        let tmp = TempDir::new();
+        let (pods, host) = (tmp.path().join("pods"), tmp.path().join("host"));
+        write_log(&host, "kube-apiserver.log.2", &["a1", "a2"]);
+        write_log(&host, "kube-apiserver.log.1", &["b1"]);
+        write_log(&host, "kube-apiserver.log", &["c1", "c2"]);
+        write_log(&host, "kube-controller-manager.log", &["cm"]);
+        let lookup = |ns: &str, pod: &str| host_component_log(&pods, &host, ns, pod);
+
+        let api = lookup("kube-system", "kube-apiserver-cp-1").unwrap();
+        assert_eq!(api, host.join("kube-apiserver.log"));
+        assert_eq!(
+            lookup("kube-system", "kube-controller-manager-cp-1").unwrap(),
+            host.join("kube-controller-manager.log")
+        );
+        assert!(lookup("default", "kube-apiserver-cp-1").is_none(), "only kube-system");
+        assert!(lookup("kube-system", "kube-scheduler-cp-1").is_none(), "no log on this node");
+        assert!(lookup("kube-system", "kube-apiserverx").is_none());
+        write_log(&pods.join("kube-system_kube-apiserver-proxy_u1").join("c"), "0.log", &["cri"]);
+        assert!(lookup("kube-system", "kube-apiserver-proxy").is_none(), "a CRI pod keeps its own logs");
+
+        let all = read_host_log(&api, &LogOptions::default());
+        assert_eq!(String::from_utf8(all).unwrap(), "a1\na2\nb1\nc1\nc2\n");
+        let tail = LogOptions { tail_lines: Some(3), ..Default::default() };
+        assert_eq!(String::from_utf8(read_host_log(&api, &tail)).unwrap(), "b1\nc1\nc2\n");
+        let limited = LogOptions { limit_bytes: Some(4), ..Default::default() };
+        assert_eq!(read_host_log(&api, &limited), b"a1\na");
+    }
+
+    #[test]
+    fn host_log_follow_survives_rotation() {
+        let tmp = TempDir::new();
+        let log = tmp.path().join("etcd.log");
+        write_log(tmp.path(), "etcd.log", &["old"]);
+        let mut follower = Follower::start_host(&log, &LogOptions::default()).unwrap();
+        fs::OpenOptions::new().append(true).open(&log).unwrap().write_all(b"new\n").unwrap();
+        assert!(matches!(follower.poll(), Followed::Data(d) if d == b"new\n"));
+        fs::rename(&log, tmp.path().join("etcd.log.1")).unwrap();
+        write_log(tmp.path(), "etcd.log", &["after"]);
+        assert!(matches!(follower.poll(), Followed::Idle), "reopens instead of ending");
+        assert!(matches!(follower.poll(), Followed::Data(d) if d == b"after\n"));
     }
 
     fn fixture() -> (TempDir, PathBuf) {

@@ -326,7 +326,7 @@ pub(crate) fn host_process_managed(pod: &Value) -> bool {
             })
 }
 
-const HOST_COMPONENTS: &[&str] = &[
+pub(crate) const HOST_COMPONENTS: &[&str] = &[
     "etcd",
     "kube-apiserver",
     "kube-controller-manager",
