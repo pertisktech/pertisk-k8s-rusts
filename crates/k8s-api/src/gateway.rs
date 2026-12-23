@@ -174,7 +174,7 @@ async fn serve_h2(
                 let _ = body_stream.flow_control().release_capacity(chunk.len());
             }
             eprintln!("[gateway H2] {method} {target} from={peer}");
-            if watch_requested(&query) {
+            if streamed_response(&path, &query) {
                 if let Err(err) = proxy_watch_h2(
                     &upstream,
                     &method,
@@ -360,7 +360,7 @@ async fn serve_h1(
         format!("{path}?{query}")
     };
     eprintln!("[gateway H1] {method} {target} from={peer}");
-    if watch_requested(&query) {
+    if streamed_response(&path, &query) {
         // HTTP/1.1 chunked watch: stream until upstream ends.
         match upstream
             .open_watch_stream(&target, authorization.as_deref(), accept.as_deref())
@@ -505,6 +505,11 @@ fn watch_requested(query: &str) -> bool {
     })
 }
 
+/// Watches and `logs -f` are relayed chunk by chunk instead of buffered.
+fn streamed_response(path: &str, query: &str) -> bool {
+    watch_requested(query) || (path.ends_with("/log") && crate::exec::query_flag(query, "follow"))
+}
+
 fn is_streaming_upgrade(path: &str, query: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     lower.ends_with("/exec")
@@ -524,6 +529,13 @@ mod tests {
         assert!(watch_requested("watch="));
         assert!(!watch_requested(""));
         assert!(!watch_requested("watch=false"));
+    }
+
+    #[test]
+    fn log_follow_is_streamed() {
+        assert!(streamed_response("/api/v1/namespaces/default/pods/web/log", "container=app&follow=true"));
+        assert!(!streamed_response("/api/v1/namespaces/default/pods/web/log", "follow=false&tailLines=5"));
+        assert!(!streamed_response("/api/v1/namespaces/default/pods/web", "follow=true"));
     }
 
     #[test]

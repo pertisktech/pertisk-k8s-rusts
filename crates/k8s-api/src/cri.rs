@@ -344,6 +344,7 @@ fn start_cri(namespace: &str, pod_name: &str, pod: &Value, image: &str, cname: &
         let detail = capture_err("crictl", &["runp", &sandbox_path.to_string_lossy()]);
         return StartOutcome::CreateError(format!("crictl runp failed: {detail}"));
     };
+    crate::pod_logs::archive_pod(&log_dir);
 
     let volume_roots = prepare_volume_roots(&dir, namespace, pod);
     for (idx, init) in init_containers.iter().enumerate() {
@@ -513,6 +514,7 @@ pub fn restart_sidecar(namespace: &str, pod_name: &str, index: usize, container:
     }
     let pod_id = existing_sandbox(namespace, pod_name).ok_or("pod sandbox is gone")?;
     let cri_name = app_container_name(namespace, pod_name, index, container);
+    crate::pod_logs::archive_container(Path::new(crate::pod_logs::LOG_ROOT), namespace, pod_name, container);
     create_and_start(&pod_id, &cri_name, &config_path, &dir.join("sandbox.json")).map(|_| ())
 }
 

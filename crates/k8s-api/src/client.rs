@@ -112,6 +112,40 @@ impl Client {
         Ok(body)
     }
 
+    /// `kubectl logs -f`: hand each chunk to `sink` until the server ends the
+    /// stream or `sink` returns false.
+    pub fn follow_pod_logs(
+        &self,
+        namespace: &str,
+        name: &str,
+        query: &str,
+        mut sink: impl FnMut(&[u8]) -> bool,
+    ) -> Result<(), ApiError> {
+        let path = format!("/api/v1/namespaces/{namespace}/pods/{name}/log?{query}");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(ApiError::message)?;
+        runtime.block_on(async {
+            let mut stream = tokio::time::timeout(Duration::from_secs(10), self.open_watch_stream(&path, None, None))
+                .await
+                .map_err(|_| ApiError::Unreachable(format!("timed out talking to {}", self.addr)))??;
+            if stream.status >= 400 {
+                let body = stream.drain_remaining().await.unwrap_or_default();
+                return Err(ApiError::Status {
+                    code: stream.status,
+                    body: String::from_utf8_lossy(&body).into_owned(),
+                });
+            }
+            while let Some(chunk) = stream.next_chunk().await? {
+                if !chunk.is_empty() && !sink(&chunk) {
+                    break;
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// Call the API with a bearer token and no client certificate.
     pub fn request_bearer(
         &self,

@@ -100,9 +100,8 @@ where
     let open_path = format!("{path}?{query}&stream=open");
     let (status, session_body) = exchange("POST".into(), open_path, Vec::new()).await?;
     if status >= 400 {
-        let msg = String::from_utf8_lossy(&session_body);
         let mut frame = vec![CommandStream::Error.id()];
-        frame.extend_from_slice(format!("open failed: {msg}").as_bytes());
+        frame.extend_from_slice(&open_failure(status, &session_body));
         let _ = ws.send(Message::Binary(frame.into())).await;
         let _ = ws.send(normal_close()).await;
         return Ok(());
@@ -247,6 +246,26 @@ fn exit_status(code: u8) -> serde_json::Value {
     })
 }
 
+/// Error-channel payload when the session cannot be opened. v4+ clients parse it
+/// as a `Status`, so the apiserver's own Status is passed through unchanged.
+fn open_failure(code: u16, body: &[u8]) -> Vec<u8> {
+    if let Ok(status) = serde_json::from_slice::<serde_json::Value>(body) {
+        if status["kind"] == "Status" {
+            return body.to_vec();
+        }
+    }
+    let message = String::from_utf8_lossy(body).trim().to_string();
+    serde_json::to_vec(&serde_json::json!({
+        "kind": "Status",
+        "apiVersion": "v1",
+        "metadata": {},
+        "status": "Failure",
+        "message": if message.is_empty() { format!("exec failed with HTTP {code}") } else { message },
+        "code": code,
+    }))
+    .unwrap_or_default()
+}
+
 fn pick_subprotocol(requested: &[String]) -> Option<String> {
     const PREFERRED: &[&str] = &[
         "v5.channel.k8s.io",
@@ -317,5 +336,15 @@ mod tests {
         assert_eq!(failed["status"], "Failure");
         assert_eq!(failed["reason"], "NonZeroExitCode");
         assert_eq!(failed["details"]["causes"][0]["message"], "2");
+    }
+
+    #[test]
+    fn open_failures_are_sent_as_status() {
+        let apiserver = br#"{"apiVersion":"v1","code":400,"kind":"Status","message":"pod is not running","reason":"BadRequest","status":"Failure"}"#;
+        assert_eq!(open_failure(400, apiserver), apiserver.to_vec());
+        let wrapped: serde_json::Value = serde_json::from_slice(&open_failure(502, b"kubelet unreachable\n")).unwrap();
+        assert_eq!(wrapped["status"], "Failure");
+        assert_eq!(wrapped["message"], "kubelet unreachable");
+        assert_eq!(wrapped["code"], 502);
     }
 }

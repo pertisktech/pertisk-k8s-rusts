@@ -141,7 +141,31 @@ pub struct Store {
     feed: Option<crate::etcd::WatchFeed>,
 }
 
-type Watchers = std::sync::Arc<Mutex<Vec<(String, String, Sender<Change>)>>>;
+type Watchers = std::sync::Arc<Mutex<Vec<Watcher>>>;
+
+struct Watcher {
+    kind: String,
+    namespace: String,
+    /// Username that opened the watch; only used to name cap hogs in logs.
+    owner: String,
+    tx: Sender<Change>,
+}
+
+/// Top holders of `kind` watches in `namespace`, e.g. `system:node:a×40 admin×24`.
+fn watch_holders(watchers: &[Watcher], kind: &str, namespace: &str) -> String {
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for w in watchers.iter().filter(|w| w.kind == kind && w.namespace == namespace) {
+        *counts.entry(w.owner.as_str()).or_default() += 1;
+    }
+    let mut counts: Vec<_> = counts.into_iter().collect();
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    counts
+        .iter()
+        .take(5)
+        .map(|(owner, n)| format!("{owner}×{n}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
 impl Default for Store {
     fn default() -> Self {
@@ -1585,13 +1609,14 @@ impl Store {
         path: &str,
     ) -> Result<(Vec<Value>, u64, &'static str, &'static str, Receiver<Change>), (u16, Vec<u8>)>
     {
-        self.open_watch_with_items(path, true)
+        self.open_watch_with_items(path, true, "")
     }
 
     pub(crate) fn open_watch_with_items(
         &self,
         path: &str,
         include_items: bool,
+        owner: &str,
     ) -> Result<(Vec<Value>, u64, &'static str, &'static str, Receiver<Change>), (u16, Vec<u8>)>
     {
         let (resource, namespace) = match route(path) {
@@ -1600,7 +1625,7 @@ impl Store {
             None => return Err(status(404, format!("unknown path {path}"))),
         };
         let _gate = self.read_lock();
-        let events = self.subscribe(resource.kind, &namespace)?;
+        let events = self.subscribe(resource.kind, &namespace, owner)?;
         if !include_items {
             let list_rv = self.etcd.revision().unwrap_or(0);
             return Ok((
@@ -1661,6 +1686,7 @@ impl Store {
         &self,
         kind: &str,
         namespace: &str,
+        owner: &str,
     ) -> Result<Receiver<Change>, (u16, Vec<u8>)> {
         // Buffer must absorb CiliumNode / lease update bursts; buffer=4 caused
         // mass Full→drop→reconnect storms that pegged apiserver CPU and made
@@ -1672,7 +1698,7 @@ impl Store {
         // Opportunistic reap so reconnect storms do not retain dead senders until
         // an unrelated publish happens.
         let before = watchers.len();
-        watchers.retain(|(_, _, tx)| !tx.is_closed());
+        watchers.retain(|w| !w.tx.is_closed());
         let reaped = before - watchers.len();
         // HA + Cilium + cert-manager + pertisk-kube-backend needs well above 256.
         // Cap rejects caused a 1s reconnect storm (503 → retry) that pegged CPU
@@ -1689,7 +1715,7 @@ impl Store {
         };
         let same = watchers
             .iter()
-            .filter(|(k, ns, _)| k == kind && ns == namespace)
+            .filter(|w| w.kind == kind && w.namespace == namespace)
             .count();
         if same >= max_per_kind_ns || watchers.len() >= MAX_WATCHERS {
             // Throttle logs: reject storms previously wrote ~50 lines/sec.
@@ -1710,9 +1736,11 @@ impl Store {
                     )
                     .is_ok()
             {
+                let owner = if owner.is_empty() { "-" } else { owner };
                 eprintln!(
-                    "[watch] watchers={} ({same} {kind} ns={namespace}) at cap; rejecting",
-                    watchers.len()
+                    "[watch] watchers={} ({same} {kind} ns={namespace}) at cap; rejecting user={owner}; held by {}",
+                    watchers.len(),
+                    watch_holders(&watchers, kind, namespace)
                 );
             }
             return Err(status(
@@ -1723,7 +1751,12 @@ impl Store {
                 ),
             ));
         }
-        watchers.push((kind.to_string(), namespace.to_string(), tx));
+        watchers.push(Watcher {
+            kind: kind.to_string(),
+            namespace: namespace.to_string(),
+            owner: if owner.is_empty() { "-".to_string() } else { owner.to_string() },
+            tx,
+        });
         let n = watchers.len();
         if reaped > 0 && (reaped >= 10 || n % 50 == 0) {
             eprintln!("[watch] watchers={n} (reaped {reaped} closed; subscribed {kind} ns={namespace})");
@@ -1741,7 +1774,7 @@ impl Store {
     pub(crate) fn reap_closed_watchers(&self) -> usize {
         let mut watchers = self.watchers.lock().expect("watchers");
         let before = watchers.len();
-        watchers.retain(|(_, _, tx)| !tx.is_closed());
+        watchers.retain(|w| !w.tx.is_closed());
         let dropped = before - watchers.len();
         if dropped > 0 {
             eprintln!(
@@ -1802,7 +1835,7 @@ fn feed_change(event: crate::etcd::WatchEvent) -> Option<(&'static str, Value)> 
     }
 }
 
-fn fan_out(watchers: &Mutex<Vec<(String, String, Sender<Change>)>>, action: &'static str, object: &Value) {
+fn fan_out(watchers: &Mutex<Vec<Watcher>>, action: &'static str, object: &Value) {
     note_webhook_config_change(object);
     crate::authz::note_rbac_change(object);
     let obj_kind = object["kind"].as_str().unwrap_or("");
@@ -1818,14 +1851,14 @@ fn fan_out(watchers: &Mutex<Vec<(String, String, Sender<Change>)>>, action: &'st
     };
     let mut watchers = watchers.lock().expect("watchers");
     let before = watchers.len();
-    watchers.retain(|(kind, ns, tx)| {
-        if tx.is_closed() {
+    watchers.retain(|w| {
+        if w.tx.is_closed() {
             return false;
         }
-        if kind != obj_kind || (!ns.is_empty() && ns != obj_ns) {
+        if w.kind != obj_kind || (!w.namespace.is_empty() && w.namespace != obj_ns) {
             return true;
         }
-        match tx.try_send(change.clone()) {
+        match w.tx.try_send(change.clone()) {
             Ok(()) => true,
             Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                 // Throttle: Cilium storms previously logged every drop.
@@ -1847,7 +1880,10 @@ fn fan_out(watchers: &Mutex<Vec<(String, String, Sender<Change>)>>, action: &'st
                         .is_ok()
                 {
                     eprintln!(
-                        "[watch] dropping slow watcher kind={kind} ns={ns} action={action}"
+                        "[watch] dropping slow watcher kind={} ns={} user={} action={action}",
+                        w.kind,
+                        w.namespace,
+                        w.owner
                     );
                 }
                 false
@@ -5236,10 +5272,19 @@ mod tests {
     #[test]
     fn watch_cap_refuses_new_watchers_instead_of_evicting_live_ones() {
         let store = Store::default();
-        let mut live: Vec<_> = (0..64).map(|_| store.subscribe("CovCapKind", "").unwrap()).collect();
-        let (code, body) = store.subscribe("CovCapKind", "").unwrap_err();
+        let mut live: Vec<_> = (0..64)
+            .map(|i| {
+                let owner = if i < 40 { "leaky" } else { "kubelet" };
+                store.subscribe("CovCapKind", "", owner).unwrap()
+            })
+            .collect();
+        let (code, body) = store.subscribe("CovCapKind", "", "leaky").unwrap_err();
         assert_eq!(code, 503);
         assert!(String::from_utf8_lossy(&body).contains("64/64 for CovCapKind"));
+        assert_eq!(
+            watch_holders(&store.watchers.lock().unwrap(), "CovCapKind", ""),
+            "leaky×40 kubelet×24"
+        );
         assert!(
             live.iter_mut().all(|rx| matches!(
                 rx.try_recv(),
@@ -5250,7 +5295,7 @@ mod tests {
 
         // A closed watcher frees its slot.
         drop(live.remove(0));
-        assert!(store.subscribe("CovCapKind", "").is_ok());
+        assert!(store.subscribe("CovCapKind", "", "kubelet").is_ok());
     }
 
     #[test]
@@ -5258,7 +5303,7 @@ mod tests {
         let (server, _local) = crate::etcd::ephemeral().unwrap();
         let a = Store::connect(server.addr()).unwrap();
         let b = Store::connect(server.addr()).unwrap();
-        let mut rx = b.subscribe("ConfigMap", "default").unwrap();
+        let mut rx = b.subscribe("ConfigMap", "default", "test").unwrap();
 
         let (code, _) = a.handle(
             "POST",

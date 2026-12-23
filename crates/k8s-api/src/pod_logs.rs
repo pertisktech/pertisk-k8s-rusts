@@ -1,9 +1,11 @@
 //! Container logs in the CRI file format (`<RFC3339Nano> <stream> <P|F> <msg>`)
 //! under `/var/log/pods/<ns>_<pod>_<uid>/<container>/0.log`: reading with the
-//! upstream `PodLogOptions`, and size-based rotation.
+//! upstream `PodLogOptions`, following, and size-based rotation. When a
+//! container is recreated its logs move to `<container>/previous/`.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 pub const LOG_ROOT: &str = "/var/log/pods";
@@ -11,6 +13,7 @@ pub const LOG_ROOT: &str = "/var/log/pods";
 const DEFAULT_MAX_SIZE: u64 = 10 * 1024 * 1024;
 const DEFAULT_MAX_FILES: usize = 5;
 const CURRENT: &str = "0.log";
+const PREVIOUS: &str = "previous";
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct LogOptions {
@@ -20,6 +23,10 @@ pub struct LogOptions {
     pub since_secs: Option<u64>,
     pub limit_bytes: Option<usize>,
     pub timestamps: bool,
+    pub previous: bool,
+    pub follow: bool,
+    /// Read this file only up to this length (where a `Follower` takes over).
+    pub cut: Option<(PathBuf, u64)>,
 }
 
 impl LogOptions {
@@ -41,7 +48,14 @@ impl LogOptions {
                 .and_then(|s| s.parse::<usize>().ok())
                 .filter(|n| *n > 0),
             timestamps: crate::exec::query_flag(query, "timestamps"),
+            previous: crate::exec::query_flag(query, "previous"),
+            follow: crate::exec::query_flag(query, "follow"),
+            cut: None,
         }
+    }
+
+    fn limit_for(&self, path: &Path) -> Option<u64> {
+        self.cut.as_ref().filter(|(cut, _)| cut == path).map(|(_, len)| *len)
     }
 }
 
@@ -72,19 +86,32 @@ fn older_than(timestamp: &str, since: Option<u64>) -> bool {
 }
 
 /// Joins partial records into lines and applies `since` / `timestamps`.
-struct Renderer<'o> {
+struct Renderer {
     out: Vec<u8>,
-    opts: &'o LogOptions,
+    since_secs: Option<u64>,
+    timestamps: bool,
+    limit_bytes: Option<usize>,
     at_line_start: bool,
     skipping: bool,
 }
 
-impl Renderer<'_> {
+impl Renderer {
+    fn new(opts: &LogOptions) -> Self {
+        Self {
+            out: Vec::new(),
+            since_secs: opts.since_secs,
+            timestamps: opts.timestamps,
+            limit_bytes: opts.limit_bytes,
+            at_line_start: true,
+            skipping: false,
+        }
+    }
+
     fn push(&mut self, line: &str) {
         let record = parse_record(line);
         if self.at_line_start {
-            self.skipping = older_than(record.timestamp, self.opts.since_secs);
-            if !self.skipping && self.opts.timestamps && !record.timestamp.is_empty() {
+            self.skipping = older_than(record.timestamp, self.since_secs);
+            if !self.skipping && self.timestamps && !record.timestamp.is_empty() {
                 self.out.extend_from_slice(record.timestamp.as_bytes());
                 self.out.push(b' ');
             }
@@ -99,24 +126,29 @@ impl Renderer<'_> {
     }
 
     fn full(&self) -> bool {
-        self.opts.limit_bytes.is_some_and(|limit| self.out.len() >= limit)
+        self.limit_bytes.is_some_and(|limit| self.out.len() >= limit)
     }
 }
 
-/// Log files of each matching container, oldest first. Rotated files
-/// (`0.log.<YYYYMMDD-HHMMSS>`) sort by name before the live `0.log`.
-fn container_logs(root: &Path, namespace: &str, pod: &str, container: Option<&str>) -> Vec<Vec<PathBuf>> {
+/// Log directories of each matching container (`previous/` ones if asked).
+/// Only the newest `<ns>_<pod>_<uid>` counts: older UIDs are earlier pods of
+/// the same name whose directories were never removed.
+fn container_dirs(root: &Path, namespace: &str, pod: &str, container: Option<&str>, previous: bool) -> Vec<PathBuf> {
     let prefix = format!("{namespace}_{pod}_");
-    let mut pod_dirs: Vec<PathBuf> = fs::read_dir(root)
+    let newest = fs::read_dir(root)
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
-        .map(|e| e.path())
-        .collect();
-    pod_dirs.sort();
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .and_then(|n| n.strip_prefix(&prefix))
+                .is_some_and(|uid| !uid.contains('_'))
+        })
+        .max_by_key(|e| (e.metadata().and_then(|m| m.modified()).ok(), e.file_name()))
+        .map(|e| e.path());
     let mut out = Vec::new();
-    for pod_dir in pod_dirs {
+    for pod_dir in newest {
         let mut dirs: Vec<PathBuf> = fs::read_dir(&pod_dir)
             .into_iter()
             .flatten()
@@ -124,16 +156,66 @@ fn container_logs(root: &Path, namespace: &str, pod: &str, container: Option<&st
             .map(|e| e.path())
             .filter(|p| p.is_dir())
             .filter(|p| container.is_none_or(|c| p.file_name().is_some_and(|n| n == c)))
+            .map(|p| if previous { p.join(PREVIOUS) } else { p })
             .collect();
         dirs.sort();
-        for dir in dirs {
-            let files = log_files(&dir);
-            if !files.is_empty() {
-                out.push(files);
-            }
-        }
+        out.extend(dirs);
     }
     out
+}
+
+/// Log files of each matching container, oldest first. Rotated files
+/// (`0.log.<YYYYMMDD-HHMMSS>`) sort by name before the live `0.log`.
+fn container_logs(root: &Path, namespace: &str, pod: &str, container: Option<&str>, previous: bool) -> Vec<Vec<PathBuf>> {
+    container_dirs(root, namespace, pod, container, previous)
+        .iter()
+        .map(|dir| log_files(dir))
+        .filter(|files| !files.is_empty())
+        .collect()
+}
+
+/// Whether `--previous` has anything to show for this container.
+pub fn has_previous(root: &Path, namespace: &str, pod: &str, container: Option<&str>) -> bool {
+    !container_logs(root, namespace, pod, container, true).is_empty()
+}
+
+/// Move a container's logs to `previous/` (replacing the older ones) before it
+/// is recreated, so the new instance starts an empty `0.log`.
+fn archive_container_dir(dir: &Path) -> bool {
+    let files = log_files(dir);
+    if !files.iter().any(|f| fs::metadata(f).is_ok_and(|m| m.len() > 0)) {
+        return false;
+    }
+    let previous = dir.join(PREVIOUS);
+    let _ = fs::remove_dir_all(&previous);
+    if fs::create_dir_all(&previous).is_err() {
+        return false;
+    }
+    for file in files {
+        if let Some(name) = file.file_name() {
+            let _ = fs::rename(&file, previous.join(name));
+        }
+    }
+    true
+}
+
+/// Archive every container of a pod (`/var/log/pods/<ns>_<pod>_<uid>`).
+pub fn archive_pod(pod_log_dir: &Path) -> usize {
+    fs::read_dir(pod_log_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir() && archive_container_dir(p))
+        .count()
+}
+
+/// Archive one container of a pod (sidecar restart).
+pub fn archive_container(root: &Path, namespace: &str, pod: &str, container: &str) -> usize {
+    container_dirs(root, namespace, pod, Some(container), false)
+        .iter()
+        .filter(|dir| archive_container_dir(dir))
+        .count()
 }
 
 fn log_files(dir: &Path) -> Vec<PathBuf> {
@@ -161,15 +243,17 @@ fn rotated_files(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// Calls `visit` for each line from the end of `path`; stops when it returns false.
-fn for_each_line_rev(path: &Path, mut visit: impl FnMut(&str) -> bool) -> bool {
+/// Calls `visit` for each line from the end of `path` (or from `limit`); stops
+/// when it returns false.
+fn for_each_line_rev(path: &Path, limit: Option<u64>, mut visit: impl FnMut(&str) -> bool) -> bool {
     const CHUNK: u64 = 64 * 1024;
     let Ok(mut file) = fs::File::open(path) else {
         return true;
     };
-    let Ok(mut pos) = file.seek(SeekFrom::End(0)) else {
+    let Ok(end) = file.seek(SeekFrom::End(0)) else {
         return true;
     };
+    let mut pos = limit.map_or(end, |limit| limit.min(end));
     let mut carry: Vec<u8> = Vec::new();
     while pos > 0 {
         let start = pos.saturating_sub(CHUNK);
@@ -193,11 +277,12 @@ fn for_each_line_rev(path: &Path, mut visit: impl FnMut(&str) -> bool) -> bool {
 }
 
 /// The newest records holding the last `lines` complete lines, oldest first.
-fn tail_records(files: &[PathBuf], lines: usize, since: Option<u64>) -> Vec<String> {
+fn tail_records(files: &[PathBuf], lines: usize, opts: &LogOptions) -> Vec<String> {
+    let since = opts.since_secs;
     let mut records = Vec::new();
     let mut complete = 0usize;
     for path in files.iter().rev() {
-        let more = for_each_line_rev(path, |line| {
+        let more = for_each_line_rev(path, opts.limit_for(path), |line| {
             let record = parse_record(line);
             if !record.partial {
                 if complete == lines {
@@ -220,9 +305,9 @@ fn tail_records(files: &[PathBuf], lines: usize, since: Option<u64>) -> Vec<Stri
 }
 
 pub fn read_pod_logs(root: &Path, namespace: &str, pod: &str, opts: &LogOptions) -> Vec<u8> {
-    let mut renderer = Renderer { out: Vec::new(), opts, at_line_start: true, skipping: false };
-    let mut containers = container_logs(root, namespace, pod, opts.container.as_deref());
-    if containers.is_empty() {
+    let mut renderer = Renderer::new(opts);
+    let mut containers = container_logs(root, namespace, pod, opts.container.as_deref(), opts.previous);
+    if containers.is_empty() && !opts.previous {
         let legacy = std::env::temp_dir().join("pertisk-cri").join(format!("{namespace}-{pod}"));
         let mut files: Vec<PathBuf> = fs::read_dir(legacy)
             .into_iter()
@@ -239,7 +324,7 @@ pub fn read_pod_logs(root: &Path, namespace: &str, pod: &str, opts: &LogOptions)
     'containers: for files in containers {
         renderer.at_line_start = true;
         if let Some(lines) = opts.tail_lines {
-            for line in tail_records(&files, lines, opts.since_secs) {
+            for line in tail_records(&files, lines, opts) {
                 renderer.push(&line);
                 if renderer.full() {
                     break 'containers;
@@ -249,7 +334,8 @@ pub fn read_pod_logs(root: &Path, namespace: &str, pod: &str, opts: &LogOptions)
         }
         for path in files {
             let Ok(file) = fs::File::open(&path) else { continue };
-            let mut reader = BufReader::new(file);
+            let limit = opts.limit_for(&path).unwrap_or(u64::MAX);
+            let mut reader = BufReader::new(file.take(limit));
             let mut buf = Vec::new();
             loop {
                 buf.clear();
@@ -274,6 +360,77 @@ pub fn read_pod_logs(root: &Path, namespace: &str, pod: &str, opts: &LogOptions)
         out.truncate(limit);
     }
     out
+}
+
+pub enum Followed {
+    Data(Vec<u8>),
+    Idle,
+    /// The container's log was archived (it is being recreated) or removed.
+    Ended,
+}
+
+/// Tails one container's live `0.log` from its length at `start`. The file
+/// stays open, so lines written just before an archive rename are still read;
+/// a copy-then-truncate rotation restarts at offset 0.
+pub struct Follower {
+    path: PathBuf,
+    file: fs::File,
+    offset: u64,
+    carry: Vec<u8>,
+    renderer: Renderer,
+}
+
+impl Follower {
+    /// Follow the first matching container. `None` when it has no live log.
+    pub fn start(root: &Path, namespace: &str, pod: &str, opts: &LogOptions) -> Option<Self> {
+        let dir = container_dirs(root, namespace, pod, opts.container.as_deref(), false)
+            .into_iter()
+            .find(|dir| dir.join(CURRENT).is_file())?;
+        let path = dir.join(CURRENT);
+        let file = fs::File::open(&path).ok()?;
+        let offset = file.metadata().ok()?.len();
+        let mut renderer = Renderer::new(opts);
+        renderer.since_secs = None;
+        renderer.limit_bytes = None;
+        Some(Self { path, file, offset, carry: Vec::new(), renderer })
+    }
+
+    /// Where the initial read must stop for this follower to continue seamlessly.
+    pub fn cut(&self) -> (PathBuf, u64) {
+        (self.path.clone(), self.offset)
+    }
+
+    pub fn poll(&mut self) -> Followed {
+        const MAX_READ: u64 = 1024 * 1024;
+        let Ok(meta) = self.file.metadata() else { return Followed::Ended };
+        if meta.len() < self.offset {
+            self.offset = 0;
+            self.carry.clear();
+        }
+        if meta.len() > self.offset {
+            let want = (meta.len() - self.offset).min(MAX_READ);
+            let mut buf = vec![0u8; want as usize];
+            if self.file.seek(SeekFrom::Start(self.offset)).is_err() || self.file.read_exact(&mut buf).is_err() {
+                return Followed::Ended;
+            }
+            self.offset += want;
+            self.carry.extend_from_slice(&buf);
+            let Some(last_nl) = self.carry.iter().rposition(|b| *b == b'\n') else {
+                return Followed::Idle;
+            };
+            let complete: Vec<u8> = self.carry.drain(..=last_nl).collect();
+            for line in String::from_utf8_lossy(&complete).split('\n').filter(|l| !l.is_empty()) {
+                self.renderer.push(line);
+            }
+            return Followed::Data(std::mem::take(&mut self.renderer.out));
+        }
+        let replaced = fs::metadata(&self.path).map_or(true, |live| live.ino() != meta.ino());
+        if replaced {
+            Followed::Ended
+        } else {
+            Followed::Idle
+        }
+    }
 }
 
 /// `containerLogMaxSize` / `containerLogMaxFiles` from a KubeletConfiguration.
@@ -514,6 +671,80 @@ mod tests {
             "line-099\n",
             "reads continue into the rotated file"
         );
+    }
+
+    fn append(path: &Path, text: &str) {
+        fs::OpenOptions::new().append(true).open(path).unwrap().write_all(text.as_bytes()).unwrap();
+    }
+
+    fn data(step: Followed) -> String {
+        match step {
+            Followed::Data(bytes) => String::from_utf8(bytes).unwrap(),
+            Followed::Idle => "<idle>".into(),
+            Followed::Ended => "<ended>".into(),
+        }
+    }
+
+    #[test]
+    fn only_the_current_pod_instance_is_read() {
+        let (_tmp, root) = fixture();
+        let old = root.join("ns_web_uid0").join("app");
+        write_log(&old, "0.log", &["2026-12-21T10:00:00Z stdout F old pod"]);
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        fs::File::open(root.join("ns_web_uid0")).unwrap().set_modified(past).unwrap();
+        write_log(&root.join("ns_web_other_uid9").join("app"), "0.log", &["2026-12-22T10:00:00Z stdout F other pod"]);
+        assert_eq!(read(&root, "container=app"), "one\ntwo\nthree\nfour\nfive\n");
+    }
+
+    #[test]
+    fn restart_archives_logs_for_previous() {
+        let (_tmp, root) = fixture();
+        let pod_dir = root.join("ns_web_uid1");
+        assert!(!has_previous(&root, "ns", "web", Some("app")));
+        assert_eq!(read(&root, "container=app&previous=true"), "");
+        assert_eq!(archive_pod(&pod_dir), 2);
+        assert!(has_previous(&root, "ns", "web", Some("app")));
+        assert_eq!(read(&root, "container=app&previous=true"), "one\ntwo\nthree\nfour\nfive\n");
+        assert_eq!(read(&root, "container=app&previous=true&tailLines=1"), "five\n");
+        assert_eq!(read(&root, "container=app"), "", "new instance starts empty");
+
+        write_log(&pod_dir.join("app"), "0.log", &["2026-12-22T10:00:06Z stdout F six"]);
+        assert_eq!(archive_container(&root, "ns", "web", "app"), 1);
+        assert_eq!(read(&root, "container=app&previous=true"), "six\n", "only the last instance is kept");
+        assert_eq!(read(&root, "container=side&previous=true"), "sidecar\n");
+        assert_eq!(archive_pod(&pod_dir), 0, "empty logs are not archived");
+    }
+
+    #[test]
+    fn follow_continues_exactly_where_the_initial_read_stopped() {
+        let (_tmp, root) = fixture();
+        let live = root.join("ns_web_uid1").join("app").join("0.log");
+        let opts = LogOptions::from_query("container=app&follow=true&tailLines=1&timestamps=true", 0);
+        let mut follower = Follower::start(&root, "ns", "web", &opts).unwrap();
+        append(&live, "2026-12-22T10:00:07Z stdout F six\n");
+        let initial = LogOptions { cut: Some(follower.cut()), ..opts.clone() };
+        assert_eq!(
+            String::from_utf8(read_pod_logs(&root, "ns", "web", &initial)).unwrap(),
+            "2026-12-22T10:00:04Z five\n",
+            "lines after the cut belong to the follower"
+        );
+        assert_eq!(data(follower.poll()), "2026-12-22T10:00:07Z six\n");
+        assert_eq!(data(follower.poll()), "<idle>");
+
+        append(&live, "2026-12-22T10:00:08Z stdout P sev");
+        assert_eq!(data(follower.poll()), "<idle>", "partial line waits for its end");
+        append(&live, "en\n2026-12-22T10:00:08Z stdout F \n");
+        assert_eq!(data(follower.poll()), "2026-12-22T10:00:08Z seven\n");
+
+        fs::OpenOptions::new().write(true).open(&live).unwrap().set_len(0).unwrap();
+        append(&live, "2026-12-22T10:00:09Z stdout F eight\n");
+        assert_eq!(data(follower.poll()), "2026-12-22T10:00:09Z eight\n", "rotation truncate restarts at 0");
+
+        append(&live, "2026-12-22T10:00:10Z stdout F nine\n");
+        assert_eq!(archive_container(&root, "ns", "web", "app"), 1);
+        fs::write(&live, "").unwrap();
+        assert_eq!(data(follower.poll()), "2026-12-22T10:00:10Z nine\n", "drains the archived file");
+        assert_eq!(data(follower.poll()), "<ended>");
     }
 
     #[test]

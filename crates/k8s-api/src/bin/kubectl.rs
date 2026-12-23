@@ -172,6 +172,12 @@ enum Command {
         limit_bytes: Option<u64>,
         #[arg(long)]
         timestamps: bool,
+        /// Keep streaming new lines until the container exits.
+        #[arg(short = 'f', long)]
+        follow: bool,
+        /// Logs of the previous instance of a restarted container.
+        #[arg(short = 'p', long)]
+        previous: bool,
     },
     /// Forward local ports to a pod, or to a pod selected by a service or workload.
     PortForward {
@@ -472,8 +478,10 @@ fn main() {
             since_time,
             limit_bytes,
             timestamps,
+            follow,
+            previous,
         } => {
-            let query = match logs_query(
+            let mut query = match logs_query(
                 container.as_deref(),
                 tail,
                 since.as_deref(),
@@ -487,6 +495,14 @@ fn main() {
                     std::process::exit(1);
                 }
             };
+            for (set, flag) in [(previous, "previous=true"), (follow, "follow=true")] {
+                if set {
+                    if !query.is_empty() {
+                        query.push('&');
+                    }
+                    query.push_str(flag);
+                }
+            }
             let client = match k8s_api::Client::from_kubeconfig_file(&kubeconfig) {
                 Ok(client) => client,
                 Err(err) => {
@@ -495,6 +511,18 @@ fn main() {
                 }
             };
             let pod = pod.strip_prefix("pod/").or_else(|| pod.strip_prefix("pods/")).unwrap_or(&pod);
+            if follow {
+                let mut stdout = std::io::stdout();
+                let result = client.follow_pod_logs(&namespace, pod, &query, |chunk| {
+                    use std::io::Write;
+                    stdout.write_all(chunk).and_then(|_| stdout.flush()).is_ok()
+                });
+                if let Err(err) = result {
+                    eprintln!("kubectl: {err}");
+                    std::process::exit(1);
+                }
+                return;
+            }
             match client.pod_logs_query(&namespace, pod, &query) {
                 Ok(body) => {
                     let _ = std::io::Write::write_all(&mut std::io::stdout(), &body);

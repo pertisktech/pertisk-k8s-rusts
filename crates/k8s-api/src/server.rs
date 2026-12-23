@@ -504,6 +504,7 @@ where
         Dispatch::Watch {
             path,
             query,
+            owner,
             node,
             partial_meta,
             drop_managed_fields,
@@ -513,12 +514,14 @@ where
                 stream,
                 &path,
                 &query,
+                &owner,
                 node,
                 partial_meta,
                 drop_managed_fields,
             )
             .await
         }
+        Dispatch::LogFollow { path, query } => serve_log_follow::<C>(service, stream, &path, &query).await,
     }
 }
 
@@ -531,10 +534,13 @@ enum Dispatch {
     Watch {
         path: String,
         query: String,
+        owner: String,
         node: Option<String>,
         partial_meta: bool,
         drop_managed_fields: bool,
     },
+    /// `GET .../log?follow=true`, streamed until the container is done.
+    LogFollow { path: String, query: String },
 }
 
 fn wants_partial_object_metadata(accept: Option<&str>) -> bool {
@@ -877,10 +883,17 @@ async fn dispatch(
         return Dispatch::Watch {
             path: path.to_string(),
             query: query.to_string(),
+            owner: user.as_ref().map(|u| u.username.clone()).unwrap_or_default(),
             node,
             partial_meta: wants_partial_object_metadata(accept),
             drop_managed_fields: wants_drop_managed_fields(accept),
         };
+    }
+    if method == "GET"
+        && matches!(exec::pod_action(path), Some((_, _, exec::PodAction::Log)))
+        && exec::query_flag(query, "follow")
+    {
+        return Dispatch::LogFollow { path: path.to_string(), query: query.to_string() };
     }
     let (status, content_type, payload) = if exec::pod_action(path).is_some() {
         handle_pod(service, method, path, query, protocol, body).await
@@ -1019,7 +1032,7 @@ async fn serve_h2_connection(
             if !query.contains("watch=") && should_log_access(&method) {
                 eprintln!("[HTTP/2.0 TCP] {method} {target} user={who}");
             }
-            match dispatch(
+            let dispatched = dispatch(
                 &service,
                 cert_user,
                 &method,
@@ -1031,8 +1044,34 @@ async fn serve_h2_connection(
                 request_content_type.as_deref(),
                 &body,
             )
-            .await
-            {
+            .await;
+            let dispatched = match dispatched {
+                Dispatch::LogFollow { path, query } => match start_log_follow(service.clone(), &path, &query).await {
+                    FollowStart::Reply(status, content_type, body) => Dispatch::Bytes { status, content_type, body },
+                    FollowStart::Stream(mut chunks) => {
+                        let Ok(resp) = http::Response::builder()
+                            .status(200)
+                            .header("content-type", "text/plain")
+                            .body(()) else { return };
+                        let Ok(mut send) = respond.send_response(resp, false) else { return };
+                        while let Some(chunk) = chunks.recv().await {
+                            let sent = if chunk.is_empty() {
+                                send.send_data(Bytes::new(), false).is_ok()
+                            } else {
+                                h2_send(&mut send, chunk).await
+                            };
+                            if !sent {
+                                return;
+                            }
+                        }
+                        let _ = send.send_data(Bytes::new(), true);
+                        return;
+                    }
+                },
+                other => other,
+            };
+            match dispatched {
+                Dispatch::LogFollow { .. } => unreachable!("answered above"),
                 Dispatch::Bytes { status, content_type, body } => {
                     let Ok(resp) = http::Response::builder()
                         .status(status)
@@ -1049,6 +1088,7 @@ async fn serve_h2_connection(
                 Dispatch::Watch {
                     path,
                     query,
+                    owner,
                     node,
                     partial_meta,
                     drop_managed_fields,
@@ -1056,7 +1096,7 @@ async fn serve_h2_connection(
                     let replay = watch_replay_current_objects(&query);
                     let selectors = crate::store::Selectors::from_query(&query);
                     let (initial, list_rv, kind, api_version, mut updates) =
-                        match service.store.open_watch_with_items(&path, replay) {
+                        match service.store.open_watch_with_items(&path, replay, &owner) {
                             Ok(opened) => opened,
                             Err((code, payload)) => {
                                 let mut builder = http::Response::builder()
@@ -1345,7 +1385,7 @@ async fn serve_h1_connection(
     if !query.contains("watch=") && should_log_access(&method) {
         eprintln!("[HTTP/1.1 TCP] {method} {raw_target} user={who}");
     }
-    match dispatch(
+    let dispatched = dispatch(
         &service,
         cert_user.clone(),
         &method,
@@ -1357,8 +1397,34 @@ async fn serve_h1_connection(
         request_content_type.as_deref(),
         &body,
     )
-    .await
-    {
+    .await;
+    let dispatched = match dispatched {
+        Dispatch::LogFollow { path, query } => match start_log_follow(service.clone(), &path, &query).await {
+            FollowStart::Reply(status, content_type, body) => Dispatch::Bytes { status, content_type, body },
+            FollowStart::Stream(mut chunks) => {
+                let header = "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n";
+                tls.write_all(header.as_bytes()).await.map_err(ApiError::message)?;
+                tls.flush().await.map_err(ApiError::message)?;
+                // HTTP/1.1 has no empty chunk, so keepalives are skipped here.
+                while let Some(chunk) = chunks.recv().await {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    let mut framed = format!("{:x}\r\n", chunk.len()).into_bytes();
+                    framed.extend_from_slice(&chunk);
+                    framed.extend_from_slice(b"\r\n");
+                    tls.write_all(&framed).await.map_err(ApiError::message)?;
+                    tls.flush().await.map_err(ApiError::message)?;
+                }
+                tls.write_all(b"0\r\n\r\n").await.map_err(ApiError::message)?;
+                let _ = tls.flush().await;
+                return Ok(());
+            }
+        },
+        other => other,
+    };
+    match dispatched {
+        Dispatch::LogFollow { .. } => unreachable!("answered above"),
         Dispatch::Bytes { status, content_type, body } => {
             let conn = if connection_close {
                 "close"
@@ -1380,6 +1446,7 @@ async fn serve_h1_connection(
         Dispatch::Watch {
             path,
             query,
+            owner,
             node,
             partial_meta,
             drop_managed_fields,
@@ -1387,7 +1454,7 @@ async fn serve_h1_connection(
             let replay = watch_replay_current_objects(&query);
             let selectors = crate::store::Selectors::from_query(&query);
             let (initial, list_rv, kind, api_version, mut updates) =
-                match service.store.open_watch_with_items(&path, replay) {
+                match service.store.open_watch_with_items(&path, replay, &owner) {
                     Ok(opened) => opened,
                     Err((code, payload)) => {
                         let retry = if code == 503 {
@@ -2071,6 +2138,7 @@ async fn serve_watch<C>(
     mut stream: h3::server::RequestStream<C::BidiStream, Bytes>,
     path: &str,
     query: &str,
+    owner: &str,
     node: Option<String>,
     partial_meta: bool,
     drop_managed_fields: bool,
@@ -2083,7 +2151,7 @@ where
     let selectors = crate::store::Selectors::from_query(query);
     // Subscribe first without materializing items — load the snapshot only while
     // holding a replay permit so dozens of WatchLists cannot pin GB of JSON.
-    let opened = service.store.open_watch_with_items(path, false);
+    let opened = service.store.open_watch_with_items(path, false, owner);
     let (_empty, mut list_rv, kind, api_version, mut events) = match opened {
         Ok(opened) => opened,
         Err((status, payload)) => {
@@ -2292,6 +2360,229 @@ where
     Ok(())
 }
 
+/// Empty chunks on a quiet follow stream; a failed send means the client left.
+const FOLLOW_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(10);
+
+enum FollowStart {
+    Reply(u16, &'static str, Vec<u8>),
+    /// Log chunks (empty ones are keepalives); closed when the logs end.
+    /// Dropping the receiver stops the producer.
+    Stream(tokio::sync::mpsc::Receiver<Bytes>),
+}
+
+/// Start `logs -f` on any transport.
+async fn start_log_follow(service: Arc<Service>, path: &str, query: &str) -> FollowStart {
+    let Some((namespace, name, _)) = exec::pod_action(path) else {
+        return FollowStart::Reply(404, "text/plain", b"unknown pod subresource\n".to_vec());
+    };
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    match &service.role {
+        ExecRole::Terminate => {
+            let options = log_options(query);
+            if let Some((status, content_type, body)) = missing_previous(&namespace, &name, &options) {
+                return FollowStart::Reply(status, content_type, body);
+            }
+            tokio::spawn(follow_local_logs(service.clone(), namespace, name, options, tx));
+        }
+        ExecRole::Proxy { .. } => {
+            let (client, pod) = match kubelet_for_pod(&service, &namespace, &name, exec::PodAction::Log) {
+                Ok(found) => found,
+                Err((status, content_type, body)) => return FollowStart::Reply(status, content_type, body),
+            };
+            let target = format!("{path}?{query}");
+            let mut upstream = match tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                client.open_watch_stream(&target, None, None),
+            )
+            .await
+            {
+                Ok(Ok(upstream)) => upstream,
+                Ok(Err(err)) => return FollowStart::Reply(502, "text/plain", format!("kubelet: {err}\n").into_bytes()),
+                Err(_) => {
+                    return FollowStart::Reply(504, "text/plain", b"kubelet: timed out talking to node\n".to_vec())
+                }
+            };
+            if upstream.status >= 400 {
+                let body = upstream.drain_remaining().await.unwrap_or_default();
+                return FollowStart::Reply(upstream.status, "application/json", body);
+            }
+            let container = log_options(query)
+                .container
+                .or_else(|| pod["spec"]["containers"][0]["name"].as_str().map(str::to_string))
+                .unwrap_or_default();
+            let restarts = container_status(&pod, &container).and_then(|s| s["restartCount"].as_u64());
+            tokio::spawn(relay_kubelet_logs(service.clone(), namespace, name, container, restarts, upstream, tx));
+        }
+    }
+    FollowStart::Stream(rx)
+}
+
+async fn send_follow_chunk<C>(stream: &mut h3::server::RequestStream<C::BidiStream, Bytes>, chunk: Bytes) -> bool
+where
+    C: h3::quic::Connection<Bytes>,
+{
+    matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), stream.send_data(chunk)).await,
+        Ok(Ok(()))
+    )
+}
+
+async fn send_follow_head<C>(stream: &mut h3::server::RequestStream<C::BidiStream, Bytes>) -> Result<(), ApiError>
+where
+    C: h3::quic::Connection<Bytes>,
+{
+    let response = http::Response::builder()
+        .status(200)
+        .header("content-type", "text/plain")
+        .body(())
+        .map_err(ApiError::message)?;
+    stream.send_response(response).await.map_err(ApiError::message)
+}
+
+async fn serve_log_follow<C>(
+    service: Arc<Service>,
+    mut stream: h3::server::RequestStream<C::BidiStream, Bytes>,
+    path: &str,
+    query: &str,
+) -> Result<(), ApiError>
+where
+    C: h3::quic::Connection<Bytes>,
+{
+    let mut chunks = match start_log_follow(service, path, query).await {
+        FollowStart::Reply(status, content_type, body) => {
+            return send_bytes::<C>(&mut stream, status, content_type, &body).await;
+        }
+        FollowStart::Stream(chunks) => chunks,
+    };
+    send_follow_head::<C>(&mut stream).await?;
+    while let Some(chunk) = chunks.recv().await {
+        if !send_follow_chunk::<C>(&mut stream, chunk).await {
+            stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+            return Ok(());
+        }
+    }
+    let _ = stream.finish().await;
+    Ok(())
+}
+
+/// Kubelet side: the requested logs so far, then new lines as they are written.
+async fn follow_local_logs(
+    service: Arc<Service>,
+    namespace: String,
+    name: String,
+    options: crate::pod_logs::LogOptions,
+    chunks: tokio::sync::mpsc::Sender<Bytes>,
+) {
+    use crate::pod_logs::{Followed, Follower, LogOptions};
+    let root = std::path::Path::new(crate::pod_logs::LOG_ROOT);
+    let follower = if options.previous { None } else { Follower::start(root, &namespace, &name, &options) };
+    let initial = LogOptions { cut: follower.as_ref().map(Follower::cut), ..options.clone() };
+    let mut initial = pod_log_bytes(&service, &namespace, &name, &initial);
+    let mut budget = options.limit_bytes.unwrap_or(usize::MAX);
+    initial.truncate(budget);
+    budget -= initial.len();
+    if !initial.is_empty() && chunks.send(Bytes::from(initial)).await.is_err() {
+        return;
+    }
+    let Some(mut follower) = follower else { return };
+    let mut shutdown = service.shutdown.clone();
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
+    let mut last_send = std::time::Instant::now();
+    while budget > 0 {
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return;
+                }
+                continue;
+            }
+            _ = chunks.closed() => return,
+            _ = tick.tick() => {}
+        }
+        let chunk = match follower.poll() {
+            Followed::Data(mut bytes) => {
+                bytes.truncate(budget);
+                budget -= bytes.len();
+                Bytes::from(bytes)
+            }
+            Followed::Idle if last_send.elapsed() >= FOLLOW_KEEPALIVE => Bytes::new(),
+            Followed::Idle => continue,
+            Followed::Ended => return,
+        };
+        if chunks.send(chunk).await.is_err() {
+            return;
+        }
+        last_send = std::time::Instant::now();
+    }
+}
+
+fn container_status<'a>(pod: &'a serde_json::Value, container: &str) -> Option<&'a serde_json::Value> {
+    ["containerStatuses", "initContainerStatuses"]
+        .iter()
+        .filter_map(|key| pod["status"][key].as_array())
+        .flatten()
+        .find(|s| s["name"].as_str() == Some(container))
+}
+
+/// Upstream ends `logs -f` when the container exits; a restart starts a new log.
+fn follow_target_done(pod: Option<&serde_json::Value>, container: &str, restarts: Option<u64>) -> bool {
+    let Some(pod) = pod else { return true };
+    container_status(pod, container).is_some_and(|status| {
+        status["state"].get("terminated").is_some() || status["restartCount"].as_u64() != restarts
+    })
+}
+
+/// Apiserver side: relay the kubelet's follow stream until the container is done.
+async fn relay_kubelet_logs(
+    service: Arc<Service>,
+    namespace: String,
+    name: String,
+    container: String,
+    restarts: Option<u64>,
+    mut upstream: crate::client::WatchProxyStream,
+    chunks: tokio::sync::mpsc::Sender<Bytes>,
+) {
+    let pod_path = format!("/api/v1/namespaces/{namespace}/pods/{name}");
+    let mut shutdown = service.shutdown.clone();
+    let mut check = tokio::time::interval(std::time::Duration::from_secs(1));
+    let mut last_data = std::time::Instant::now();
+    let mut done_at: Option<std::time::Instant> = None;
+    let quiet = std::time::Duration::from_secs(1);
+    loop {
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return;
+                }
+            }
+            _ = chunks.closed() => return,
+            chunk = upstream.next_chunk() => match chunk {
+                Ok(Some(chunk)) => {
+                    if !chunk.is_empty() {
+                        last_data = std::time::Instant::now();
+                    }
+                    if chunks.send(chunk).await.is_err() {
+                        return;
+                    }
+                }
+                _ => return,
+            },
+            _ = check.tick() => {
+                if done_at.is_none() {
+                    let (status, body) = service.store.handle("GET", &pod_path, b"");
+                    let current = (status == 200).then(|| serde_json::from_slice::<serde_json::Value>(&body).ok()).flatten();
+                    if status == 404 || follow_target_done(current.as_ref(), &container, restarts) {
+                        done_at = Some(std::time::Instant::now());
+                    }
+                }
+                if done_at.is_some_and(|at| at.elapsed() >= quiet) && last_data.elapsed() >= quiet {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 async fn handle_pod(
     service: &Service,
     method: &str,
@@ -2328,61 +2619,15 @@ async fn handle_pod(
     }
     match &service.role {
         ExecRole::Terminate => (500, "text/plain", b"unreachable\n".to_vec()),
-        ExecRole::Proxy {
-            ca_pem,
-            client_cert_pem,
-            client_key_pem,
-        } => {
-            let pod_path = format!("/api/v1/namespaces/{namespace}/pods/{name}");
-            let (status, pod) = service.store.handle("GET", &pod_path, b"");
-            if status == 404 {
-                return (404, "application/json", pod);
-            }
-            let pod: serde_json::Value = match serde_json::from_slice(&pod) {
-                Ok(pod) => pod,
-                Err(err) => return (500, "text/plain", err.to_string().into_bytes()),
+        ExecRole::Proxy { .. } => {
+            let client = match kubelet_for_pod(service, &namespace, &name, action) {
+                Ok((client, _)) => client,
+                Err(err) => return err,
             };
-            if pod["status"]["phase"].as_str() != Some("Running") {
-                let body = serde_json::to_vec(&serde_json::json!({
-                    "apiVersion": "v1",
-                    "kind": "Status",
-                    "status": "Failure",
-                    "message": "pod is not running",
-                    "reason": "BadRequest",
-                    "code": 400
-                }))
-                .unwrap_or_default();
-                return (400, "application/json", body);
-            }
-            let Some(node_name) = pod["spec"]["nodeName"].as_str() else {
-                let body = serde_json::to_vec(&serde_json::json!({
-                    "apiVersion": "v1",
-                    "kind": "Status",
-                    "status": "Failure",
-                    "message": "pod is not scheduled",
-                    "reason": "BadRequest",
-                    "code": 400
-                }))
-                .unwrap_or_default();
-                return (400, "application/json", body);
-            };
-            let (status, node) = service.store.handle("GET", &format!("/api/v1/nodes/{node_name}"), b"");
-            if status != 200 {
-                return (status, "application/json", node);
-            }
-            let node: serde_json::Value = match serde_json::from_slice(&node) {
-                Ok(node) => node,
-                Err(err) => return (500, "text/plain", err.to_string().into_bytes()),
-            };
-            let Some(addr) = kubelet_addr(&node) else {
-                return (503, "text/plain", b"node has no kubelet endpoint\n".to_vec());
-            };
-            let client = Client {
-                addr,
-                server_name: "localhost".into(),
-                ca_pem: ca_pem.clone(),
-                cert_pem: client_cert_pem.clone(),
-                key_pem: client_key_pem.clone(),
+            let query = if matches!(action, exec::PodAction::Log) {
+                without_query_key(query, "follow")
+            } else {
+                query.to_string()
             };
             let forwarded = if query.is_empty() {
                 path.to_string()
@@ -2420,6 +2665,9 @@ async fn handle_pod(
             )
             .await
             {
+                Ok(Ok((status, body))) if status >= 400 && body.first() == Some(&b'{') => {
+                    (status, "application/json", body)
+                }
                 Ok(Ok((status, body))) => (status, content, body),
                 Ok(Err(err)) => (502, "text/plain", format!("kubelet: {err}\n").into_bytes()),
                 Err(_) => (
@@ -2430,6 +2678,91 @@ async fn handle_pod(
             }
         }
     }
+}
+
+fn bad_request(message: &str) -> (u16, &'static str, Vec<u8>) {
+    let body = serde_json::to_vec(&serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Status",
+        "status": "Failure",
+        "message": message,
+        "reason": "BadRequest",
+        "code": 400
+    }))
+    .unwrap_or_default();
+    (400, "application/json", body)
+}
+
+/// Upstream serves logs of terminated containers too; only a pod whose
+/// containers never started has none.
+fn logs_available(pod: &serde_json::Value) -> bool {
+    if pod["status"]["phase"].as_str() != Some("Pending") {
+        return true;
+    }
+    ["containerStatuses", "initContainerStatuses"].iter().any(|key| {
+        pod["status"][key].as_array().is_some_and(|statuses| {
+            statuses.iter().any(|s| {
+                s["state"].get("running").is_some()
+                    || s["state"].get("terminated").is_some()
+                    || s["lastState"].get("terminated").is_some()
+            })
+        })
+    })
+}
+
+/// The pod and a client for the kubelet on its node, for a pod subresource.
+fn kubelet_for_pod(
+    service: &Service,
+    namespace: &str,
+    name: &str,
+    action: exec::PodAction,
+) -> Result<(Client, serde_json::Value), (u16, &'static str, Vec<u8>)> {
+    let ExecRole::Proxy { ca_pem, client_cert_pem, client_key_pem } = &service.role else {
+        return Err((500, "text/plain", b"not an apiserver\n".to_vec()));
+    };
+    let pod_path = format!("/api/v1/namespaces/{namespace}/pods/{name}");
+    let (status, pod) = service.store.handle("GET", &pod_path, b"");
+    if status == 404 {
+        return Err((404, "application/json", pod));
+    }
+    let pod: serde_json::Value =
+        serde_json::from_slice(&pod).map_err(|err| (500, "text/plain", err.to_string().into_bytes()))?;
+    let usable = if matches!(action, exec::PodAction::Log) {
+        logs_available(&pod)
+    } else {
+        pod["status"]["phase"].as_str() == Some("Running")
+    };
+    if !usable {
+        return Err(bad_request("pod is not running"));
+    }
+    let Some(node_name) = pod["spec"]["nodeName"].as_str() else {
+        return Err(bad_request("pod is not scheduled"));
+    };
+    let (status, node) = service.store.handle("GET", &format!("/api/v1/nodes/{node_name}"), b"");
+    if status != 200 {
+        return Err((status, "application/json", node));
+    }
+    let node: serde_json::Value =
+        serde_json::from_slice(&node).map_err(|err| (500, "text/plain", err.to_string().into_bytes()))?;
+    let Some(addr) = kubelet_addr(&node) else {
+        return Err((503, "text/plain", b"node has no kubelet endpoint\n".to_vec()));
+    };
+    let client = Client {
+        addr,
+        server_name: "localhost".into(),
+        ca_pem: ca_pem.clone(),
+        cert_pem: client_cert_pem.clone(),
+        key_pem: client_key_pem.clone(),
+    };
+    Ok((client, pod))
+}
+
+fn without_query_key(query: &str, key: &str) -> String {
+    query
+        .split('&')
+        .filter(|pair| !pair.is_empty() && pair.split('=').next() != Some(key))
+        .collect::<Vec<_>>()
+        .join("&")
 }
 
 async fn terminate_pod(
@@ -2447,7 +2780,11 @@ async fn terminate_pod(
             if method != "GET" {
                 return (405, "text/plain", b"logs require GET\n".to_vec());
             }
-            (200, "text/plain", pod_log_bytes(service, namespace, name, query))
+            let options = log_options(query);
+            if let Some(missing) = missing_previous(namespace, name, &options) {
+                return missing;
+            }
+            (200, "text/plain", pod_log_bytes(service, namespace, name, &options))
         }
         exec::PodAction::PortForward => {
             if method != "POST" {
@@ -2591,7 +2928,7 @@ async fn exec_stream(
             }
             let output = if session.command().is_empty() {
                 exec::ExecOutput {
-                    stdout: pod_log_bytes(service, namespace, name, query),
+                    stdout: pod_log_bytes(service, namespace, name, &log_options(query)),
                     stderr: Vec::new(),
                     message: String::new(),
                     code: 0,
@@ -2700,24 +3037,47 @@ async fn exec_stream(
     }
 }
 
-fn pod_log_bytes(service: &Service, namespace: &str, name: &str, query: &str) -> Vec<u8> {
-    let mut body = Vec::new();
-    if let Some(dir) = &service.pod_dir {
-        if let Ok(file) = std::fs::read(dir.join(namespace).join(name).join("log")) {
-            body.extend(file);
-        }
-    }
+fn log_options(query: &str) -> crate::pod_logs::LogOptions {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let options = crate::pod_logs::LogOptions::from_query(query, now);
+    crate::pod_logs::LogOptions::from_query(query, now)
+}
+
+fn missing_previous(
+    namespace: &str,
+    name: &str,
+    options: &crate::pod_logs::LogOptions,
+) -> Option<(u16, &'static str, Vec<u8>)> {
+    let root = std::path::Path::new(crate::pod_logs::LOG_ROOT);
+    if !options.previous || crate::pod_logs::has_previous(root, namespace, name, options.container.as_deref()) {
+        return None;
+    }
+    let container = options.container.as_deref().unwrap_or(name);
+    Some(bad_request(&format!(
+        "previous terminated container \"{container}\" in pod \"{name}\" not found"
+    )))
+}
+
+fn pod_log_bytes(service: &Service, namespace: &str, name: &str, options: &crate::pod_logs::LogOptions) -> Vec<u8> {
+    let mut body = Vec::new();
+    if !options.previous {
+        if let Some(dir) = &service.pod_dir {
+            if let Ok(file) = std::fs::read(dir.join(namespace).join(name).join("log")) {
+                body.extend(file);
+            }
+        }
+    }
     body.extend(crate::pod_logs::read_pod_logs(
         std::path::Path::new(crate::pod_logs::LOG_ROOT),
         namespace,
         name,
-        &options,
+        options,
     ));
+    if options.previous {
+        return body;
+    }
     let logs = service.logs.lock().unwrap_or_else(|err| err.into_inner());
     if let Some(extra) = logs.get(&(namespace.to_string(), name.to_string())) {
         body.extend(extra);
@@ -3337,6 +3697,29 @@ mod tests {
     }
 
     #[test]
+    fn logs_of_finished_pods_and_follow_end() {
+        let pod = |phase: &str, state: serde_json::Value, restarts: u64| {
+            serde_json::json!({"status": {"phase": phase, "containerStatuses": [
+                {"name": "app", "state": state, "lastState": {}, "restartCount": restarts}
+            ]}})
+        };
+        let waiting = serde_json::json!({"waiting": {"reason": "ContainerCreating"}});
+        let running = serde_json::json!({"running": {}});
+        let exited = serde_json::json!({"terminated": {"exitCode": 1}});
+        assert!(!logs_available(&pod("Pending", waiting.clone(), 0)));
+        assert!(logs_available(&pod("Failed", exited.clone(), 0)));
+        assert!(logs_available(&pod("Succeeded", exited.clone(), 0)));
+        assert!(logs_available(&pod("Pending", exited.clone(), 0)), "init or crash-looping container ran");
+
+        assert!(!follow_target_done(Some(&pod("Running", running.clone(), 2)), "app", Some(2)));
+        assert!(follow_target_done(Some(&pod("Running", exited, 2)), "app", Some(2)));
+        assert!(follow_target_done(Some(&pod("Running", running.clone(), 3)), "app", Some(2)), "restarted");
+        assert!(follow_target_done(None, "app", Some(2)), "pod deleted");
+        assert!(!follow_target_done(Some(&pod("Pending", waiting, 0)), "other", None));
+        assert_eq!(without_query_key("container=a&follow=true&tailLines=1", "follow"), "container=a&tailLines=1");
+    }
+
+    #[test]
     fn remember_output_pod_logs_and_request_labels() {
         let root = std::env::temp_dir().join(format!(
             "k8s-api-podlogs-{}-{}",
@@ -3363,7 +3746,7 @@ mod tests {
                 resize: String::new(),
             },
         );
-        let logs = pod_log_bytes(&service, "default", "cov-web", "");
+        let logs = pod_log_bytes(&service, "default", "cov-web", &log_options(""));
         assert!(logs.windows(9).any(|w| w == b"from-file"));
         assert!(logs.windows(3).any(|w| w == b"out"));
         assert!(logs.windows(3).any(|w| w == b"err"));
