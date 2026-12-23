@@ -45,8 +45,83 @@ fn healthz_and_node_over_http3() {
     assert_ne!(server.addr, SocketAddr::from(([127, 0, 0, 1], 1)));
 }
 
+/// UDP relay standing in for a VIP: forwards the client to `target`, which the
+/// test can switch to another apiserver mid-connection.
+fn vip_relay(target: SocketAddr) -> (SocketAddr, std::sync::Arc<std::sync::Mutex<SocketAddr>>) {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = socket.local_addr().unwrap();
+    let target = std::sync::Arc::new(std::sync::Mutex::new(target));
+    let current = target.clone();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 65536];
+        let Ok((len, client)) = socket.recv_from(&mut buf) else { return };
+        let _ = socket.send_to(&buf[..len], *current.lock().unwrap());
+        while let Ok((len, from)) = socket.recv_from(&mut buf) {
+            let to = if from == client { *current.lock().unwrap() } else { client };
+            let _ = socket.send_to(&buf[..len], to);
+        }
+    });
+    (addr, target)
+}
+
+/// After the relay moves to another apiserver, does the open watch fail
+/// within `wait` (true) or still look alive (false)?
+fn watch_fails_after_vip_move(second_ca_key: Option<String>, wait: Duration) -> bool {
+    let material = certs();
+    let server = |ca_key_pem: Option<String>| {
+        k8s_api::spawn_background(ServerConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            cert_pem: material.server_cert.clone(),
+            key_pem: material.server_key.clone(),
+            client_ca_pem: material.ca_cert.clone(),
+            role: ExecRole::Terminate,
+            pod_dir: None,
+            ca_key_pem,
+            etcd_dir: None,
+        })
+        .unwrap()
+    };
+    let first = server(Some(material.ca_key.clone()));
+    let second = server(second_ca_key.or_else(|| Some(material.ca_key.clone())));
+    let (vip, target) = vip_relay(first.addr);
+    let client = Client {
+        addr: vip,
+        server_name: "localhost".into(),
+        ca_pem: material.ca_cert.clone(),
+        cert_pem: material.client_cert.clone(),
+        key_pem: material.client_key.clone(),
+    };
+    let watch = client.open_watch("/api/v1/pods").unwrap();
+    assert!(next_change(&watch, Duration::from_millis(300)).is_err(), "no events yet");
+    *target.lock().unwrap() = second.addr;
+    let deadline = std::time::Instant::now() + wait;
+    while std::time::Instant::now() < deadline {
+        match watch.recv_timeout(Duration::from_millis(200)) {
+            Err(err) if err.to_string().contains("timed out") => {}
+            Err(_) => return true,
+            Ok(_) => {}
+        }
+    }
+    false
+}
+
+/// Held by tests that keep QUIC connections open across
+/// `finished_requests_release_their_quic_connections`' process-wide count.
+static QUIC_COUNT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
+fn watch_is_reset_when_the_vip_moves_to_another_apiserver() {
+    let _count = QUIC_COUNT.lock().unwrap_or_else(|e| e.into_inner());
+    // Within one client keep-alive (10s) of the move; the idle timeout is 30s.
+    assert!(watch_fails_after_vip_move(None, Duration::from_secs(15)));
+    // An apiserver of another cluster cannot reset it, so the watch hangs on.
+    let other_cluster = certs().ca_key;
+    assert!(!watch_fails_after_vip_move(Some(other_cluster), Duration::from_secs(15)));
+}
+
 #[test]
 fn finished_requests_release_their_quic_connections() {
+    let _count = QUIC_COUNT.lock().unwrap_or_else(|e| e.into_inner());
     let material = certs();
     let server = k8s_api::spawn_background(ServerConfig {
         bind: "127.0.0.1:0".parse().unwrap(),
@@ -1023,6 +1098,7 @@ fn report_running(client: &Client, namespace: &str, name: &str, ip: &str) {
 
 struct Material {
     ca_cert: String,
+    ca_key: String,
     server_cert: String,
     server_key: String,
     client_cert: String,
@@ -1094,6 +1170,7 @@ fn certs() -> Material {
 
     Material {
         ca_cert: ca.pem(),
+        ca_key: ca_key.serialize_pem(),
         server_cert: server.pem(),
         server_key: server_key.serialize_pem(),
         client_cert: client.pem(),

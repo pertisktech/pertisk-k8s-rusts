@@ -765,6 +765,7 @@ dependencies = [
  "libc",
  "prost-reflect",
  "quinn",
+ "quinn-proto",
  "rcgen",
  "rustls",
  "rustls-pemfile",

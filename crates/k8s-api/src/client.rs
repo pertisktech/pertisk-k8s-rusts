@@ -1172,7 +1172,9 @@ async fn read_watch_stream(
 fn quic_client_config(crypto: QuicClientConfig) -> quinn::ClientConfig {
     let mut transport = quinn::TransportConfig::default();
     transport.keep_alive_interval(Some(Duration::from_secs(10)));
-    transport.max_idle_timeout(None);
+    // Finite so a watch to a server that vanished without a reset (powered
+    // off, partitioned) fails and is reopened instead of hanging for good.
+    transport.max_idle_timeout(Some(Duration::from_secs(30).try_into().expect("30s fits IdleTimeout")));
     let mut config = quinn::ClientConfig::new(Arc::new(crypto));
     config.transport_config(Arc::new(transport));
     config

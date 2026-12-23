@@ -345,8 +345,63 @@ fn bind(config: ServerConfig) -> impl std::future::Future<Output = Result<quinn:
         let socket = udp_socket(config.bind).map_err(ApiError::message)?;
         let runtime = quinn::default_runtime()
             .ok_or_else(|| ApiError::message("no async runtime for QUIC"))?;
-        quinn::Endpoint::new(quinn::EndpointConfig::default(), Some(server), socket, runtime)
-            .map_err(ApiError::message)
+        let endpoint = match config.ca_key_pem.as_deref() {
+            Some(ca_key) => {
+                let cid_key = ResetKey::derive(b"connection id", ca_key);
+                let cid_key = u64::from_le_bytes(cid_key.0[..8].try_into().expect("8 bytes"));
+                let mut endpoint =
+                    quinn::EndpointConfig::new(Arc::new(ResetKey::derive(b"stateless reset", ca_key)));
+                // A server only resets connection IDs its own generator would
+                // have issued, so the generator's key is shared as well.
+                endpoint.cid_generator(move || {
+                    Box::new(quinn_proto::HashedConnectionIdGenerator::from_key(cid_key))
+                });
+                endpoint
+            }
+            None => quinn::EndpointConfig::default(),
+        };
+        quinn::Endpoint::new(endpoint, Some(server), socket, runtime).map_err(ApiError::message)
+    }
+}
+
+/// Stateless-reset key shared by every apiserver of a cluster. With a per-process
+/// key, a QUIC connection whose server went away (VIP moved, apiserver
+/// restarted) gets a reset the client cannot verify and hangs until its idle
+/// timeout; with the same key on every control plane it is reset at once.
+struct ResetKey([u8; 32]);
+
+impl ResetKey {
+    fn derive(purpose: &[u8], ca_key_pem: &str) -> Self {
+        use sha2::Digest;
+        let mut hash = sha2::Sha256::new();
+        hash.update(b"pertisk apiserver QUIC ");
+        hash.update(purpose);
+        hash.update(b"\0");
+        hash.update(ca_key_pem.trim().as_bytes());
+        Self(hash.finalize().into())
+    }
+
+    fn mac(&self, data: &[u8]) -> hmac::Hmac<sha2::Sha256> {
+        use hmac::Mac;
+        let mut mac = <hmac::Hmac<sha2::Sha256> as Mac>::new_from_slice(&self.0).expect("HMAC takes any key length");
+        mac.update(data);
+        mac
+    }
+}
+
+impl quinn::crypto::HmacKey for ResetKey {
+    fn sign(&self, data: &[u8], signature_out: &mut [u8]) {
+        use hmac::Mac;
+        signature_out.copy_from_slice(&self.mac(data).finalize().into_bytes());
+    }
+
+    fn signature_len(&self) -> usize {
+        32
+    }
+
+    fn verify(&self, data: &[u8], signature: &[u8]) -> Result<(), quinn::crypto::CryptoError> {
+        use hmac::Mac;
+        self.mac(data).verify_slice(signature).map_err(|_| quinn::crypto::CryptoError)
     }
 }
 

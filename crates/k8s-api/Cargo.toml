@@ -24,6 +24,7 @@ k8s-component = { path = "../k8s-component" }
 k8s-release = { path = "../k8s-release" }
 k8s-transport = { path = "../k8s-transport" }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+quinn-proto = { version = "0.11", default-features = false }
 rcgen = { version = "0.13", features = ["pem", "x509-parser"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "aws_lc_rs"] }
 rustls-pemfile = "2"
