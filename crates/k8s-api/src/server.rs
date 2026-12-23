@@ -466,6 +466,7 @@ async fn serve_connection(
     user: Option<User>,
 ) -> Result<(), ApiError> {
     let quic = connection.clone();
+    let peer = connection.remote_address().to_string();
     let mut h3_conn = h3::server::Connection::new(h3_quinn::Connection::new(connection))
         .await
         .map_err(ApiError::message)?;
@@ -480,9 +481,10 @@ async fn serve_connection(
         let Ok(Some(resolver)) = next else { break };
         let service = service.clone();
         let user = user.clone();
+        let peer = peer.clone();
         tokio::spawn(async move {
             let _live = Live::new(&LIVE.h3_streams);
-            let _ = handle_resolver(service, resolver, user).await;
+            let _ = handle_resolver(service, resolver, user, &peer).await;
         });
     }
     Ok(())
@@ -492,6 +494,7 @@ async fn handle_resolver<C>(
     service: Arc<Service>,
     resolver: RequestResolver<C, Bytes>,
     cert_user: Option<User>,
+    peer: &str,
 ) -> Result<(), ApiError>
 where
     C: h3::quic::Connection<Bytes>,
@@ -575,6 +578,7 @@ where
                 &path,
                 &query,
                 &owner,
+                peer,
                 node,
                 partial_meta,
                 drop_managed_fields,
@@ -1165,7 +1169,7 @@ async fn serve_h2_connection(
                     let replay = watch_replay_current_objects(&query);
                     let selectors = crate::store::Selectors::from_query(&query);
                     let (initial, list_rv, kind, api_version, mut updates) =
-                        match service.store.open_watch_with_items(&path, replay, &owner) {
+                        match service.store.open_watch_with_items(&path, replay, &owner, "") {
                             Ok(opened) => opened,
                             Err((code, payload)) => {
                                 let mut builder = http::Response::builder()
@@ -1527,7 +1531,7 @@ async fn serve_h1_connection(
             let replay = watch_replay_current_objects(&query);
             let selectors = crate::store::Selectors::from_query(&query);
             let (initial, list_rv, kind, api_version, mut updates) =
-                match service.store.open_watch_with_items(&path, replay, &owner) {
+                match service.store.open_watch_with_items(&path, replay, &owner, "") {
                     Ok(opened) => opened,
                     Err((code, payload)) => {
                         let retry = if code == 503 {
@@ -2251,6 +2255,7 @@ async fn serve_watch<C>(
     path: &str,
     query: &str,
     owner: &str,
+    conn: &str,
     node: Option<String>,
     partial_meta: bool,
     drop_managed_fields: bool,
@@ -2263,7 +2268,7 @@ where
     let selectors = crate::store::Selectors::from_query(query);
     // Subscribe first without materializing items — load the snapshot only while
     // holding a replay permit so dozens of WatchLists cannot pin GB of JSON.
-    let opened = service.store.open_watch_with_items(path, false, owner);
+    let opened = service.store.open_watch_with_items(path, false, owner, conn);
     let (_empty, mut list_rv, kind, api_version, mut events) = match opened {
         Ok(opened) => opened,
         Err((status, payload)) => {

@@ -149,17 +149,28 @@ struct Watcher {
     namespace: String,
     /// Username that opened the watch; only used to name cap hogs in logs.
     owner: String,
+    /// QUIC peer address of the connection; empty when unknown (HTTP/1, HTTP/2).
+    conn: String,
     tx: Sender<Change>,
 }
 
-/// Top holders of `kind` watches in `namespace`, e.g. `system:node:a×40 admin×24`.
+/// Same-kind watches one QUIC connection may hold. Clients open a connection per
+/// watch, so more means old watches were never closed.
+const MAX_WATCHES_PER_CONN: usize = 16;
+
+/// Top holders of `kind` watches in `namespace`, e.g. `system:node:a×40 admin@10.0.0.9:5000×24`.
 fn watch_holders(watchers: &[Watcher], kind: &str, namespace: &str) -> String {
-    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for w in watchers.iter().filter(|w| w.kind == kind && w.namespace == namespace) {
-        *counts.entry(w.owner.as_str()).or_default() += 1;
+        let holder = if w.conn.is_empty() {
+            w.owner.clone()
+        } else {
+            format!("{}@{}", w.owner, w.conn)
+        };
+        *counts.entry(holder).or_default() += 1;
     }
     let mut counts: Vec<_> = counts.into_iter().collect();
-    counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     counts
         .iter()
         .take(5)
@@ -1689,7 +1700,7 @@ impl Store {
         path: &str,
     ) -> Result<(Vec<Value>, u64, &'static str, &'static str, Receiver<Change>), (u16, Vec<u8>)>
     {
-        self.open_watch_with_items(path, true, "")
+        self.open_watch_with_items(path, true, "", "")
     }
 
     pub(crate) fn open_watch_with_items(
@@ -1697,6 +1708,7 @@ impl Store {
         path: &str,
         include_items: bool,
         owner: &str,
+        conn: &str,
     ) -> Result<(Vec<Value>, u64, &'static str, &'static str, Receiver<Change>), (u16, Vec<u8>)>
     {
         let (resource, namespace) = match route(path) {
@@ -1705,7 +1717,7 @@ impl Store {
             None => return Err(status(404, format!("unknown path {path}"))),
         };
         let _gate = self.read_lock();
-        let events = self.subscribe(resource.kind, &namespace, owner)?;
+        let events = self.subscribe(resource.kind, &namespace, owner, conn)?;
         if !include_items {
             let list_rv = self.etcd.revision().unwrap_or(0);
             return Ok((
@@ -1767,6 +1779,7 @@ impl Store {
         kind: &str,
         namespace: &str,
         owner: &str,
+        conn: &str,
     ) -> Result<Receiver<Change>, (u16, Vec<u8>)> {
         // Buffer must absorb CiliumNode / lease update bursts; buffer=4 caused
         // mass Full→drop→reconnect storms that pegged apiserver CPU and made
@@ -1793,6 +1806,55 @@ impl Store {
             "CiliumNode" | "CiliumIdentity" | "CiliumEndpoint" | "EndpointSlice" => 48,
             _ => 64,
         };
+        // A connection past its share is a client that never closes old watches;
+        // its keepalives still succeed, so they would hold the cap for everyone.
+        // Retire its oldest watch (it reconnects if it still cares) — only hogs
+        // are evicted, so well-behaved clients never evict each other.
+        let hog_oldest = |watchers: &[Watcher], conn: Option<&str>| {
+            let mut counts: std::collections::HashMap<&str, (usize, usize)> =
+                std::collections::HashMap::new();
+            for (index, w) in watchers.iter().enumerate() {
+                if w.kind != kind || w.namespace != namespace || w.conn.is_empty() {
+                    continue;
+                }
+                if conn.is_some_and(|conn| conn != w.conn) {
+                    continue;
+                }
+                counts.entry(w.conn.as_str()).or_insert((0, index)).0 += 1;
+            }
+            counts
+                .into_values()
+                .filter(|(count, _)| *count >= MAX_WATCHES_PER_CONN)
+                .max_by_key(|(count, _)| *count)
+                .map(|(_, oldest)| oldest)
+        };
+        let mut evicted = Vec::new();
+        if !conn.is_empty() {
+            if let Some(index) = hog_oldest(&watchers, Some(conn)) {
+                evicted.push(watchers.remove(index));
+            }
+        }
+        let at_cap = |watchers: &[Watcher]| {
+            watchers
+                .iter()
+                .filter(|w| w.kind == kind && w.namespace == namespace)
+                .count()
+                >= max_per_kind_ns
+        };
+        if at_cap(&watchers) {
+            if let Some(index) = hog_oldest(&watchers, None) {
+                evicted.push(watchers.remove(index));
+            }
+        }
+        if let Some(first) = evicted.first() {
+            eprintln!(
+                "[watch] retired {} {kind} ns={namespace} watch(es) of {}@{} (over {MAX_WATCHES_PER_CONN} on one connection)",
+                evicted.len(),
+                first.owner,
+                first.conn
+            );
+        }
+        drop(evicted);
         let same = watchers
             .iter()
             .filter(|w| w.kind == kind && w.namespace == namespace)
@@ -1836,6 +1898,7 @@ impl Store {
             kind: kind.to_string(),
             namespace: namespace.to_string(),
             owner: if owner.is_empty() { "-".to_string() } else { owner.to_string() },
+            conn: conn.to_string(),
             tx,
         });
         let n = watchers.len();
@@ -5406,10 +5469,10 @@ mod tests {
         let mut live: Vec<_> = (0..64)
             .map(|i| {
                 let owner = if i < 40 { "leaky" } else { "kubelet" };
-                store.subscribe("CovCapKind", "", owner).unwrap()
+                store.subscribe("CovCapKind", "", owner, "").unwrap()
             })
             .collect();
-        let (code, body) = store.subscribe("CovCapKind", "", "leaky").unwrap_err();
+        let (code, body) = store.subscribe("CovCapKind", "", "leaky", "").unwrap_err();
         assert_eq!(code, 503);
         let body = String::from_utf8_lossy(&body);
         assert!(body.contains("64/64 for CovCapKind"), "{body}");
@@ -5428,7 +5491,49 @@ mod tests {
 
         // A closed watcher frees its slot.
         drop(live.remove(0));
-        assert!(store.subscribe("CovCapKind", "", "kubelet").is_ok());
+        assert!(store.subscribe("CovCapKind", "", "kubelet", "").is_ok());
+    }
+
+    #[test]
+    fn watch_cap_retires_the_oldest_watch_of_a_connection_hogging_it() {
+        let store = Store::default();
+        let hog = "10.0.0.9:5000";
+        let mut held: Vec<_> = (0..64)
+            .map(|_| store.subscribe("CovHogKind", "", "admin", hog).unwrap())
+            .collect();
+        assert_eq!(
+            watch_holders(&store.watchers.lock().unwrap(), "CovHogKind", ""),
+            format!("admin@{hog}×16")
+        );
+        // The hog itself is capped: each new watch retired its oldest one.
+        let closed = held
+            .iter_mut()
+            .map(|rx| rx.try_recv())
+            .filter(|got| matches!(got, Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)))
+            .count();
+        assert_eq!(closed, 48);
+
+        let mut others: Vec<_> = (0..48)
+            .map(|i| {
+                let conn = format!("10.0.0.{i}:6000");
+                store.subscribe("CovHogKind", "", "admin", &conn).unwrap()
+            })
+            .collect();
+        // At the cap, another client's new watch retires the hog's oldest one.
+        let fresh = store.subscribe("CovHogKind", "", "kubelet", "").unwrap();
+        assert_eq!(
+            watch_holders(&store.watchers.lock().unwrap(), "CovHogKind", "")
+                .split(' ')
+                .next(),
+            Some(format!("admin@{hog}×15").as_str())
+        );
+        // Well-behaved clients are never evicted, so the next one is refused.
+        let (code, _) = store.subscribe("CovHogKind", "", "kubelet", "").unwrap_err();
+        assert_eq!(code, 503);
+        assert!(others.iter_mut().chain([fresh].iter_mut()).all(|rx| matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        )));
     }
 
     #[test]
@@ -5436,7 +5541,7 @@ mod tests {
         let (server, _local) = crate::etcd::ephemeral().unwrap();
         let a = Store::connect(server.addr()).unwrap();
         let b = Store::connect(server.addr()).unwrap();
-        let mut rx = b.subscribe("ConfigMap", "default", "test").unwrap();
+        let mut rx = b.subscribe("ConfigMap", "default", "test", "").unwrap();
 
         let (code, _) = a.handle(
             "POST",
