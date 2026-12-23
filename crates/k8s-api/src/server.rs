@@ -305,10 +305,13 @@ fn tls_server_config(
         .allow_unauthenticated()
         .build()
         .map_err(ApiError::message)?;
-    let mut tls = rustls::ServerConfig::builder()
-        .with_client_cert_verifier(verifier)
-        .with_single_cert(load_certs(&config.cert_pem)?, load_key(&config.key_pem)?)
-        .map_err(ApiError::message)?;
+    let builder = rustls::ServerConfig::builder().with_client_cert_verifier(verifier);
+    let mut tls = match (&config.role, crate::kubelet_node::serving_resolver()) {
+        (ExecRole::Terminate, Some(resolver)) => builder.with_cert_resolver(resolver),
+        _ => builder
+            .with_single_cert(load_certs(&config.cert_pem)?, load_key(&config.key_pem)?)
+            .map_err(ApiError::message)?,
+    };
     tls.alpn_protocols = alpn;
     Ok(tls)
 }
@@ -723,6 +726,14 @@ async fn dispatch(
     content_type: Option<&str>,
     body: &[u8],
 ) -> Dispatch {
+    if let ExecRole::Terminate = &service.role {
+        let user = cert_user.as_ref().map(|user| (user.username.clone(), user.groups.clone()));
+        if let Some((status, content_type, body)) =
+            crate::kubelet_node::handle(method, path, user, bearer(authorization)).await
+        {
+            return Dispatch::Bytes { status, content_type, body };
+        }
+    }
     if method == "POST" && path == "/api/v1/bootstrap/kubelet" {
         let (status, payload) = bootstrap_kubelet(service, authorization, body);
         return Dispatch::Bytes {
@@ -781,6 +792,14 @@ async fn dispatch(
         }
         (user, false) => user,
     };
+    if method == "POST" && path == crate::kubelet_node::SERVING_PATH {
+        let (status, body) = kubelet_serving(service, user.as_ref());
+        return Dispatch::Bytes {
+            status,
+            content_type: "application/json",
+            body,
+        };
+    }
     if (method == "POST" || method == "GET")
         && path == "/apis/authentication.k8s.io/v1/selfsubjectreviews"
     {
@@ -1998,7 +2017,7 @@ fn bootstrap_kubelet(service: &Service, authorization: Option<&str>, body: &[u8]
     };
     match (
         issue_kubelet_client(&service.ca_pem, ca_key, node_name),
-        issue_kubelet_serving(&service.ca_pem, ca_key),
+        issue_kubelet_serving(&service.ca_pem, ca_key, Some(node_name), &[]),
     ) {
         (Ok((cert, key)), Ok((serving_cert, serving_key))) => {
             let body = serde_json::json!({
@@ -2013,6 +2032,37 @@ fn bootstrap_kubelet(service: &Service, authorization: Option<&str>, body: &[u8]
             )
         }
         (Err(err), _) | (_, Err(err)) => status_bytes(500, &err.to_string()),
+    }
+}
+
+/// A kubelet's serving certificate for the names and InternalIP/ExternalIP
+/// addresses on its own Node, so clients that dial the node IP (metrics-server)
+/// can verify it. Only the node itself may ask.
+fn kubelet_serving(service: &Service, user: Option<&User>) -> (u16, Vec<u8>) {
+    let Some(node) = user.and_then(|user| crate::authz::node_identity(&user.username, &user.groups)) else {
+        return status_bytes(403, "only a node may request its kubelet serving certificate");
+    };
+    let Some(ca_key) = service.ca_key_pem.as_deref() else {
+        return status_bytes(500, "apiserver has no CA key");
+    };
+    let (status, body) = service.store.handle("GET", &format!("/api/v1/nodes/{node}"), b"");
+    if status != 200 {
+        return status_bytes(404, &format!("node {node} is not registered"));
+    }
+    let object: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    let ips: Vec<std::net::IpAddr> = object["status"]["addresses"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|address| matches!(address["type"].as_str(), Some("InternalIP" | "ExternalIP")))
+        .filter_map(|address| address["address"].as_str()?.parse().ok())
+        .collect();
+    match issue_kubelet_serving(&service.ca_pem, ca_key, Some(node), &ips) {
+        Ok((cert, key)) => (
+            200,
+            serde_json::to_vec(&serde_json::json!({"cert": cert, "key": key})).unwrap_or_default(),
+        ),
+        Err(err) => status_bytes(500, &err.to_string()),
     }
 }
 
@@ -3241,8 +3291,9 @@ pub fn kubelet_server_config(root: &std::path::Path, bind: SocketAddr) -> Result
     let ca = read("pki/ca.crt")?;
     let (cert_pem, key_pem) = match (read("pki/kubelet-serving.crt"), read("pki/kubelet-serving.key")) {
         (Ok(cert), Ok(key)) => (cert, key),
-        _ => issue_kubelet_serving(&ca, &read("pki/ca.key")?)?,
+        _ => issue_kubelet_serving(&ca, &read("pki/ca.key")?, None, &[])?,
     };
+    crate::kubelet_node::init(root, &cert_pem, &key_pem)?;
     Ok(ServerConfig {
         bind,
         cert_pem,
@@ -3255,20 +3306,39 @@ pub fn kubelet_server_config(root: &std::path::Path, bind: SocketAddr) -> Result
     })
 }
 
-fn issue_kubelet_serving(ca_pem: &str, ca_key_pem: &str) -> Result<(String, String), ApiError> {
+/// Kubelet serving certificate. `localhost`/`127.0.0.1` stay in the SANs: the
+/// apiserver dials kubelets with that server name.
+pub(crate) fn issue_kubelet_serving(
+    ca_pem: &str,
+    ca_key_pem: &str,
+    node: Option<&str>,
+    ips: &[std::net::IpAddr],
+) -> Result<(String, String), ApiError> {
     use rcgen::{CertificateParams, DnType, ExtendedKeyUsagePurpose, KeyPair, SanType};
     let ca_key = KeyPair::from_pem(ca_key_pem).map_err(ApiError::message)?;
     let ca_params = CertificateParams::from_ca_cert_pem(ca_pem).map_err(ApiError::message)?;
     let ca = ca_params.self_signed(&ca_key).map_err(ApiError::message)?;
     let key = KeyPair::generate().map_err(ApiError::message)?;
     let mut params = CertificateParams::default();
-    params
-        .distinguished_name
-        .push(DnType::CommonName, "kubelet");
-    params.subject_alt_names = vec![
-        SanType::DnsName("localhost".try_into().map_err(ApiError::message)?),
-        SanType::IpAddress(std::net::IpAddr::from([127, 0, 0, 1])),
-    ];
+    match node {
+        Some(node) => {
+            params
+                .distinguished_name
+                .push(DnType::CommonName, format!("system:node:{node}"));
+            params
+                .distinguished_name
+                .push(DnType::OrganizationName, "system:nodes");
+        }
+        None => params.distinguished_name.push(DnType::CommonName, "kubelet"),
+    }
+    let mut sans = vec![SanType::DnsName("localhost".try_into().map_err(ApiError::message)?)];
+    if let Some(node) = node.filter(|node| *node != "localhost") {
+        sans.push(SanType::DnsName(node.to_string().try_into().map_err(ApiError::message)?));
+    }
+    let loopback = std::net::IpAddr::from([127, 0, 0, 1]);
+    sans.push(SanType::IpAddress(loopback));
+    sans.extend(ips.iter().filter(|ip| **ip != loopback).map(|ip| SanType::IpAddress(*ip)));
+    params.subject_alt_names = sans;
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     let cert = params.signed_by(&key, &ca, &ca_key).map_err(ApiError::message)?;
     Ok((cert.pem(), key.serialize_pem()))
@@ -3750,7 +3820,7 @@ mod tests {
         let (cert, key) = issue_kubelet_client(&ca_pem, &ca_key_pem, "worker-1").unwrap();
         assert!(cert.contains("BEGIN CERTIFICATE"));
         assert!(key.contains("BEGIN"));
-        let (serving_cert, serving_key) = issue_kubelet_serving(&ca_pem, &ca_key_pem).unwrap();
+        let (serving_cert, serving_key) = issue_kubelet_serving(&ca_pem, &ca_key_pem, None, &[]).unwrap();
         assert!(serving_cert.contains("BEGIN CERTIFICATE"));
         assert!(serving_key.contains("BEGIN"));
 

@@ -39,27 +39,7 @@ fn run(cli: Cli) -> Result<(), i32> {
     if let Some(n) = cli.max_pods.filter(|n| *n > 0) {
         k8s_api::kubelet_set_max_pods(n);
     }
-    // Bind on all interfaces so the apiserver can proxy logs/exec to this
-    // node's InternalIP:Port (loopback-only made remote `kubectl logs` hang).
-    let exec_server = match k8s_api::kubelet_server_config(
-        &cli.root_dir,
-        "0.0.0.0:0".parse().expect("any"),
-    ) {
-        Ok(config) => match k8s_api::spawn_background(config) {
-            Ok(server) => {
-                eprintln!("kubelet exec listening on {} (HTTP/3)", server.addr);
-                Some(server)
-            }
-            Err(err) => {
-                eprintln!("kubelet: exec listener: {err}");
-                None
-            }
-        },
-        Err(err) => {
-            eprintln!("kubelet: exec listener: {err}");
-            None
-        }
-    };
+    let exec_server = listen(&cli.root_dir);
     let port = exec_server.as_ref().map(|server| server.addr.port());
     if cli.once {
         return report(sync(&cli.root_dir, port));
@@ -82,6 +62,37 @@ fn run(cli: Cli) -> Result<(), i32> {
         }
         std::thread::sleep(Duration::from_secs(cli.sync_interval.max(10)));
     }
+}
+
+/// The kubelet port: HTTP/3 for the apiserver's exec/logs proxy and HTTPS on
+/// TCP for `/metrics/resource` and `/stats/summary` (metrics-server), on one
+/// port number advertised as `daemonEndpoints.kubeletEndpoint`. Binds all
+/// interfaces so the apiserver can reach this node's InternalIP (loopback-only
+/// made remote `kubectl logs` hang).
+fn listen(root: &std::path::Path) -> Option<k8s_api::ServerHandle> {
+    let mut last_error = String::new();
+    for _ in 0..5 {
+        let port = std::net::TcpListener::bind("0.0.0.0:0")
+            .and_then(|listener| listener.local_addr())
+            .map(|addr| addr.port())
+            .unwrap_or(0);
+        let config = match k8s_api::kubelet_server_config(root, ([0, 0, 0, 0], port).into()) {
+            Ok(config) => config,
+            Err(err) => {
+                eprintln!("kubelet: exec listener: {err}");
+                return None;
+            }
+        };
+        match k8s_api::spawn_background_with_tcp(config, true) {
+            Ok(server) => {
+                eprintln!("kubelet listening on {} (HTTP/3, HTTPS)", server.addr);
+                return Some(server);
+            }
+            Err(err) => last_error = err.to_string(),
+        }
+    }
+    eprintln!("kubelet: exec listener: {last_error}");
+    None
 }
 
 fn sync(root: &std::path::Path, port: Option<u16>) -> Result<String, k8s_api::ApiError> {

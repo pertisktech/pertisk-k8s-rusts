@@ -22,6 +22,7 @@ mod jsonpath;
 pub mod ipam;
 mod k8s_proto;
 mod kubeconfig;
+mod kubelet_node;
 mod kubelet_sync;
 mod kubectl;
 pub mod kubectl_ops;

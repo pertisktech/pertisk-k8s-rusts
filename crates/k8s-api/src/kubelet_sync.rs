@@ -78,7 +78,10 @@ fn sync_inner(root: &Path, kubelet_port: Option<u16>) -> Result<String, ApiError
     let node_name = config
         .node_name()
         .ok_or_else(|| ApiError::message("kubelet.conf user is not system:node:<name>"))?;
-    let node = upsert_node(&client, &node_name, kubelet_port, max_pods(root))?;
+    let (node, ips) = upsert_node(&client, &node_name, kubelet_port, max_pods(root))?;
+    if kubelet_port.is_some() {
+        crate::kubelet_node::ensure_serving_cert(root, &client, &node_name, &ips);
+    }
     let pods = publish_static_pods(&client, root, &node_name)?;
     let running = crate::reconcile::mark_pods_running(&client, &node_name)?;
     let processes = crate::runtime::supervise(&root.join("pods"), &node_name, &client)?;
@@ -89,7 +92,13 @@ fn sync_inner(root: &Path, kubelet_port: Option<u16>) -> Result<String, ApiError
     ))
 }
 
-fn upsert_node(client: &Client, name: &str, kubelet_port: Option<u16>, max_pods: u32) -> Result<String, ApiError> {
+/// Returns the node name and the InternalIPs it published.
+fn upsert_node(
+    client: &Client,
+    name: &str,
+    kubelet_port: Option<u16>,
+    max_pods: u32,
+) -> Result<(String, Vec<std::net::IpAddr>), ApiError> {
     let path = format!("/api/v1/nodes/{name}");
     let mut node = match client.get_json(&path) {
         Ok(node) => node,
@@ -142,7 +151,9 @@ fn upsert_node(client: &Client, name: &str, kubelet_port: Option<u16>, max_pods:
     });
     let internal_ip = detect_node_ip(client.addr);
     let mut addresses = vec![json!({"type": "InternalIP", "address": internal_ip})];
+    let mut ips: Vec<std::net::IpAddr> = internal_ip.parse().into_iter().collect();
     if let Some(ipv6) = detect_node_ipv6() {
+        ips.extend(ipv6.parse::<std::net::IpAddr>());
         addresses.push(json!({"type": "InternalIP", "address": ipv6}));
     }
     addresses.push(json!({"type": "Hostname", "address": name}));
@@ -167,7 +178,7 @@ fn upsert_node(client: &Client, name: &str, kubelet_port: Option<u16>, max_pods:
     }
     node["status"] = status;
     client.put_json(&path, &node)?;
-    Ok(name.to_string())
+    Ok((name.to_string(), ips))
 }
 
 fn detect_capacity(max_pods: u32) -> Value {
@@ -448,7 +459,7 @@ fn publish_static_pods(client: &Client, root: &Path, node_name: &str) -> Result<
     Ok(names)
 }
 
-fn sample_proc_stat() -> Option<(u64, u64)> {
+pub(crate) fn sample_proc_stat() -> Option<(u64, u64)> {
     let text = std::fs::read_to_string("/proc/stat").ok()?;
     let line = text.lines().find(|l| l.starts_with("cpu "))?;
     let vals: Vec<u64> = line
@@ -465,7 +476,7 @@ fn sample_proc_stat() -> Option<(u64, u64)> {
     Some((busy, total))
 }
 
-fn detect_cpu_nano() -> u64 {
+pub(crate) fn detect_cpu_nano() -> u64 {
     static PREV: std::sync::OnceLock<std::sync::Mutex<Option<(u64, u64)>>> =
         std::sync::OnceLock::new();
     let lock = PREV.get_or_init(|| std::sync::Mutex::new(None));

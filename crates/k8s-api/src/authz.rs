@@ -310,6 +310,9 @@ fn node_builtin(store: &Store, node: &str, attrs: &Attrs, path: &str, body: &[u8
         }
         ("", "persistentvolumes", "get") => node_uses_pv(store, node, &attrs.name),
         ("", "events", "create" | "update" | "patch") => true,
+        // Kubelet authn/authz of its own HTTPS endpoints (upstream `system:node`).
+        ("authentication.k8s.io", "tokenreviews", "create") => true,
+        ("authorization.k8s.io", "subjectaccessreviews", "create") => true,
         _ => false,
     }
 }

@@ -2933,6 +2933,52 @@ fn parse_container_stats(stats: &Value) -> Option<serde_json::Map<String, Value>
     Some(out)
 }
 
+/// One `crictl stats` sample of a running container.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ContainerSample {
+    pub cpu_core_nanos: u64,
+    pub cpu_nano_cores: u64,
+    pub working_set_bytes: u64,
+    pub timestamp_nanos: u64,
+}
+
+/// `crictl stats` keyed by runtime container name, with the cumulative CPU
+/// time the kubelet's `/metrics/resource` serves.
+pub(crate) fn container_samples() -> Option<HashMap<String, ContainerSample>> {
+    let out = Command::new("crictl").args(["stats", "-o", "json"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(parse_container_samples(&serde_json::from_slice(&out.stdout).ok()?))
+}
+
+fn parse_container_samples(stats: &Value) -> HashMap<String, ContainerSample> {
+    let value = |v: &Value| v["value"].as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v["value"].as_u64());
+    let stamp = |v: &Value| v.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v.as_u64());
+    let mut out = HashMap::new();
+    for entry in stats["stats"].as_array().into_iter().flatten() {
+        let Some(name) = entry["attributes"]["metadata"]["name"].as_str() else {
+            continue;
+        };
+        let (Some(cpu_core_nanos), Some(working_set_bytes)) = (
+            value(&entry["cpu"]["usageCoreNanoSeconds"]),
+            value(&entry["memory"]["workingSetBytes"]),
+        ) else {
+            continue;
+        };
+        out.insert(
+            name.to_string(),
+            ContainerSample {
+                cpu_core_nanos,
+                cpu_nano_cores: value(&entry["cpu"]["usageNanoCores"]).unwrap_or(0),
+                working_set_bytes,
+                timestamp_nanos: stamp(&entry["cpu"]["timestamp"]).unwrap_or(0),
+            },
+        );
+    }
+    out
+}
+
 pub(crate) fn parse_cpu_milli(raw: &str) -> Option<u64> {
     let s = raw.trim();
     if let Some(m) = s.strip_suffix('m') {
@@ -3333,6 +3379,28 @@ mod tests {
         let usage = parse_container_stats(&stats).unwrap();
         assert_eq!(usage.len(), 1);
         assert_eq!(usage["k8s-web-a"], json!([1100593, 75173888]));
+    }
+
+    #[test]
+    fn container_samples_keep_cumulative_cpu() {
+        let stats = json!({"stats": [
+            {"attributes": {"metadata": {"name": "k8s-default-web-0"}},
+             "cpu": {"timestamp": "1798031510873662680", "usageCoreNanoSeconds": {"value": "8390000"},
+                     "usageNanoCores": {"value": "120"}},
+             "memory": {"workingSetBytes": {"value": "217088"}}},
+            {"attributes": {"metadata": {"name": "k8s-default-starting"}}, "cpu": {}, "memory": {}}
+        ]});
+        let samples = parse_container_samples(&stats);
+        assert_eq!(samples.len(), 1);
+        assert_eq!(
+            samples["k8s-default-web-0"],
+            ContainerSample {
+                cpu_core_nanos: 8_390_000,
+                cpu_nano_cores: 120,
+                working_set_bytes: 217_088,
+                timestamp_nanos: 1_798_031_510_873_662_680,
+            }
+        );
     }
 
     #[test]
