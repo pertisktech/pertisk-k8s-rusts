@@ -21,6 +21,7 @@ mod k8s_proto;
 mod kubeconfig;
 mod kubelet_sync;
 mod kubectl;
+mod pod_logs;
 mod reconcile;
 mod runtime;
 mod sa_token;
@@ -38,6 +39,7 @@ pub use kubelet_sync::sync_once as kubelet_sync_once;
 pub use kubelet_sync::sync_once_serving as kubelet_sync_serving;
 pub use kubelet_sync::start_static_pods as kubelet_start_static_pods;
 pub use kubelet_sync::set_max_pods as kubelet_set_max_pods;
+pub use pod_logs::rotate_from_config as kubelet_rotate_logs;
 pub use runtime::supervise as supervise_pods;
 pub use alias::remove_all as remove_cluster_ip_aliases;
 pub use reconcile::{

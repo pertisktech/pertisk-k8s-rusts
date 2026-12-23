@@ -157,6 +157,21 @@ enum Command {
         #[arg(short = 'n', long, default_value = "default")]
         namespace: String,
         pod: String,
+        #[arg(short = 'c', long)]
+        container: Option<String>,
+        /// Lines from the end of the log; -1 shows everything.
+        #[arg(long, default_value_t = -1, allow_negative_numbers = true)]
+        tail: i64,
+        /// Only lines newer than this duration (5s, 2m, 3h).
+        #[arg(long)]
+        since: Option<String>,
+        /// Only lines at or after this RFC3339 time.
+        #[arg(long = "since-time")]
+        since_time: Option<String>,
+        #[arg(long = "limit-bytes")]
+        limit_bytes: Option<u64>,
+        #[arg(long)]
+        timestamps: bool,
     },
     /// Forward local ports to a pod, or to a pod selected by a service or workload.
     PortForward {
@@ -448,7 +463,30 @@ fn main() {
             } => parse_literals(&from_literal)
                 .and_then(|pairs| k8s_api::create_secret(&kubeconfig, &namespace, &name, &pairs)),
         },
-        Command::Logs { namespace, pod } => {
+        Command::Logs {
+            namespace,
+            pod,
+            container,
+            tail,
+            since,
+            since_time,
+            limit_bytes,
+            timestamps,
+        } => {
+            let query = match logs_query(
+                container.as_deref(),
+                tail,
+                since.as_deref(),
+                since_time.as_deref(),
+                limit_bytes,
+                timestamps,
+            ) {
+                Ok(query) => query,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    std::process::exit(1);
+                }
+            };
             let client = match k8s_api::Client::from_kubeconfig_file(&kubeconfig) {
                 Ok(client) => client,
                 Err(err) => {
@@ -456,7 +494,8 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-            match client.pod_logs(&namespace, &pod) {
+            let pod = pod.strip_prefix("pod/").or_else(|| pod.strip_prefix("pods/")).unwrap_or(&pod);
+            match client.pod_logs_query(&namespace, pod, &query) {
                 Ok(body) => {
                     let _ = std::io::Write::write_all(&mut std::io::stdout(), &body);
                     return;
@@ -1072,10 +1111,100 @@ fn resolve_kubeconfig_env() -> Option<PathBuf> {
         .cloned()
 }
 
+/// PodLogOptions query for `kubectl logs` flags.
+fn logs_query(
+    container: Option<&str>,
+    tail: i64,
+    since: Option<&str>,
+    since_time: Option<&str>,
+    limit_bytes: Option<u64>,
+    timestamps: bool,
+) -> Result<String, String> {
+    if since.is_some() && since_time.is_some() {
+        return Err("at most one of --since or --since-time may be specified".into());
+    }
+    let mut pairs: Vec<String> = Vec::new();
+    if let Some(c) = container.filter(|c| !c.is_empty()) {
+        pairs.push(format!("container={}", query_escape(c)));
+    }
+    if tail >= 0 {
+        pairs.push(format!("tailLines={tail}"));
+    }
+    if let Some(since) = since {
+        let secs = parse_go_duration_secs(since).ok_or_else(|| format!("invalid --since {since:?}"))?;
+        pairs.push(format!("sinceSeconds={}", secs.max(1)));
+    }
+    if let Some(time) = since_time {
+        pairs.push(format!("sinceTime={}", query_escape(time)));
+    }
+    if let Some(limit) = limit_bytes.filter(|n| *n > 0) {
+        pairs.push(format!("limitBytes={limit}"));
+    }
+    if timestamps {
+        pairs.push("timestamps=true".into());
+    }
+    Ok(pairs.join("&"))
+}
+
+fn query_escape(value: &str) -> String {
+    value
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// Go `time.ParseDuration` subset kubectl accepts for `--since` (`90s`, `5m`, `1h30m`).
+fn parse_go_duration_secs(value: &str) -> Option<u64> {
+    let mut total = 0f64;
+    let mut rest = value.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    while !rest.is_empty() {
+        let split = rest.find(|c: char| !(c.is_ascii_digit() || c == '.'))?;
+        let (number, tail) = rest.split_at(split);
+        let number: f64 = number.parse().ok()?;
+        let unit_len = tail.find(|c: char| c.is_ascii_digit() || c == '.').unwrap_or(tail.len());
+        let (unit, next) = tail.split_at(unit_len);
+        let factor = match unit {
+            "ns" => 1e-9,
+            "us" | "µs" => 1e-6,
+            "ms" => 1e-3,
+            "s" => 1.0,
+            "m" => 60.0,
+            "h" => 3600.0,
+            _ => return None,
+        };
+        total += number * factor;
+        rest = next;
+    }
+    Some(total.ceil() as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn logs_flags_become_pod_log_options() {
+        assert_eq!(logs_query(None, -1, None, None, None, false).unwrap(), "");
+        assert_eq!(
+            logs_query(Some("app"), 20, Some("1h30m"), None, Some(4096), true).unwrap(),
+            "container=app&tailLines=20&sinceSeconds=5400&limitBytes=4096&timestamps=true"
+        );
+        assert_eq!(
+            logs_query(None, 0, None, Some("2026-12-22T10:00:00Z"), None, false).unwrap(),
+            "tailLines=0&sinceTime=2026-12-22T10%3A00%3A00Z"
+        );
+        assert!(logs_query(None, -1, Some("5m"), Some("2026-12-22T10:00:00Z"), None, false).is_err());
+        assert!(logs_query(None, -1, Some("5 minutes"), None, None, false).is_err());
+        assert_eq!(parse_go_duration_secs("500ms"), Some(1));
+        assert_eq!(parse_go_duration_secs("90s"), Some(90));
+    }
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()

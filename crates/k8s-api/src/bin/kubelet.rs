@@ -76,6 +76,10 @@ fn run(cli: Cli) -> Result<(), i32> {
             Ok(message) => println!("{message}"),
             Err(err) => eprintln!("kubelet: {err}"),
         }
+        let rotated = k8s_api::kubelet_rotate_logs(&cli.root_dir);
+        if rotated > 0 {
+            println!("rotated {rotated} container log(s)");
+        }
         std::thread::sleep(Duration::from_secs(cli.sync_interval.max(10)));
     }
 }

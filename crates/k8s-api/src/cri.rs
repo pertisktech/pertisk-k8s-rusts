@@ -299,8 +299,9 @@ fn start_cri(namespace: &str, pod_name: &str, pod: &Value, image: &str, cname: &
         .cloned()
         .unwrap_or_default();
     let mut images_to_pull = vec![image.to_string()];
-    for init in &init_containers {
-        if let Some(img) = init["image"].as_str() {
+    let app_containers = pod["spec"]["containers"].as_array().cloned().unwrap_or_default();
+    for img in init_containers.iter().chain(app_containers.iter().skip(1)).filter_map(|c| c["image"].as_str()) {
+        if !images_to_pull.iter().any(|i| i == img) {
             images_to_pull.push(img.to_string());
         }
     }
@@ -421,6 +422,23 @@ fn start_cri(namespace: &str, pod_name: &str, pod: &Value, image: &str, cname: &
     if !run_ok("crictl", &["start", &container_id]) {
         return StartOutcome::CreateError(format!("crictl start failed for {image}"));
     }
+    for (idx, container) in app_containers.iter().enumerate().skip(1) {
+        let name = container["name"].as_str().unwrap_or("container");
+        let mounts = with_hosts_mount(
+            with_serviceaccount_mount(mounts_for_container(container, &volume_roots), &volume_roots),
+            &dir,
+            pod,
+        );
+        let cri_name = app_container_name(namespace, pod_name, idx, name);
+        let cfg = container_config_for(&cri_name, container["image"].as_str().unwrap_or(image), container, pod, &mounts);
+        let config_path = dir.join(format!("container-{idx}.json"));
+        if let Err(err) = write_json(&config_path, &cfg) {
+            return StartOutcome::CreateError(format!("write container {name} config: {err}"));
+        }
+        if let Err(err) = create_and_start(&pod_id, &cri_name, &config_path, &sandbox_path) {
+            return StartOutcome::CreateError(format!("container {name}: {err}"));
+        }
+    }
     // Keep a copy under /tmp/pertisk-cri for kubectl logs readers that still
     // look there; hard-link when possible so both paths share the CRI file.
     mirror_logs_to_cri_dir(&log_dir, &dir, pod);
@@ -470,10 +488,67 @@ fn mirror_logs_to_cri_dir(log_dir: &Path, cri_dir: &Path, pod: &Value) {
     }
 }
 
+fn create_and_start(pod_id: &str, cri_name: &str, config_path: &Path, sandbox_path: &Path) -> Result<String, String> {
+    remove_containers_named(cri_name);
+    let Some(id) = create_container_in_pod(pod_id, config_path, sandbox_path) else {
+        let detail = capture_err(
+            "crictl",
+            &["create", pod_id, &config_path.to_string_lossy(), &sandbox_path.to_string_lossy()],
+        );
+        return Err(format!("crictl create failed: {detail}"));
+    };
+    if !run_ok("crictl", &["start", &id]) {
+        return Err("crictl start failed".into());
+    }
+    Ok(id)
+}
+
+/// Recreate app container `index` (> 0) of a running pod in its existing
+/// sandbox from the config written when the pod started.
+pub fn restart_sidecar(namespace: &str, pod_name: &str, index: usize, container: &str) -> Result<(), String> {
+    let dir = std::env::temp_dir().join("pertisk-cri").join(format!("{namespace}-{pod_name}"));
+    let config_path = dir.join(format!("container-{index}.json"));
+    if index == 0 || !config_path.is_file() {
+        return Err(format!("no saved config for container {container}"));
+    }
+    let pod_id = existing_sandbox(namespace, pod_name).ok_or("pod sandbox is gone")?;
+    let cri_name = app_container_name(namespace, pod_name, index, container);
+    create_and_start(&pod_id, &cri_name, &config_path, &dir.join("sandbox.json")).map(|_| ())
+}
+
+/// CRI name of the app container at `index`. The first keeps the historical
+/// `k8s-<ns>-<pod>` so pods running before an upgrade are adopted.
+pub fn app_container_name(namespace: &str, pod_name: &str, index: usize, container: &str) -> String {
+    if index == 0 {
+        format!("k8s-{namespace}-{pod_name}")
+    } else {
+        format!("k8s-{namespace}-{pod_name}-{container}")
+    }
+}
+
+/// `crictl --name` takes an unanchored regex: `k8s-ns-web` also lists
+/// `k8s-ns-web-2` and that pod's sidecars.
+fn exact_name_filter(name: &str) -> String {
+    let mut out = String::from("^");
+    for c in name.chars() {
+        if !(c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('$');
+    out
+}
+
+/// Newest container with exactly this CRI metadata name.
+fn container_id(name: &str) -> Option<String> {
+    capture("crictl", &["ps", "-a", "--name", &exact_name_filter(name), "-q"])
+}
+
 /// Remove every container matching CRI metadata name (all sandboxes).
 fn remove_containers_named(name: &str) {
     let out = Command::new("crictl")
-        .args(["ps", "-a", "--name", name, "-q"])
+        .args(["ps", "-a", "--name", &exact_name_filter(name), "-q"])
         .output();
     let Ok(out) = out else {
         return;
@@ -2058,17 +2133,23 @@ fn container_config_for(
     })
 }
 
-/// Runtime state of the first app container for a pod, if any.
+/// Runtime state of one CRI container.
 #[derive(Clone, Debug)]
 pub struct ContainerRuntimeState {
     pub running: bool,
     pub exit_code: Option<i64>,
     pub reason: String,
+    pub started_at: String,
+    pub finished_at: String,
 }
 
+/// State of the first app container of a pod, if any.
 pub fn inspect_app_container(namespace: &str, pod_name: &str) -> Option<ContainerRuntimeState> {
-    let cname = format!("k8s-{namespace}-{pod_name}");
-    let id = capture("crictl", &["ps", "-a", "--name", &cname, "-q"])?;
+    inspect_container(&format!("k8s-{namespace}-{pod_name}"))
+}
+
+pub fn inspect_container(cri_name: &str) -> Option<ContainerRuntimeState> {
+    let id = container_id(cri_name)?;
     let out = Command::new("crictl")
         .args(["inspect", "-o", "json", &id])
         .output()
@@ -2081,10 +2162,19 @@ pub fn inspect_app_container(namespace: &str, pod_name: &str) -> Option<Containe
     let exit_code = v["status"]["exitCode"].as_i64();
     let reason = v["status"]["reason"].as_str().unwrap_or("").to_string();
     let running = state == "CONTAINER_RUNNING" || state.contains("RUNNING");
+    let time = |key: &str| {
+        v["status"][key]
+            .as_str()
+            .filter(|t| !t.starts_with("0001-") && !t.starts_with("1970-"))
+            .unwrap_or("")
+            .to_string()
+    };
     Some(ContainerRuntimeState {
         running,
         exit_code,
         reason,
+        started_at: time("startedAt"),
+        finished_at: time("finishedAt"),
     })
 }
 
@@ -2162,6 +2252,10 @@ fn resolve_runtime_container_name(
         if c.starts_with("init-") || c.starts_with("k8s-") {
             return c.to_string();
         }
+        let sidecar = format!("k8s-{namespace}-{pod_name}-{c}");
+        if container_id(&sidecar).is_some() {
+            return sidecar;
+        }
     }
     format!("k8s-{namespace}-{pod_name}")
 }
@@ -2173,7 +2267,7 @@ fn exec_via_crictl(
     tty: bool,
     interactive: bool,
 ) -> ExecOutput {
-    let Some(id) = capture("crictl", &["ps", "-a", "--name", cname, "-q"]) else {
+    let Some(id) = container_id(cname) else {
         return ExecOutput {
             stdout: Vec::new(),
             stderr: Vec::new(),
@@ -2376,8 +2470,7 @@ pub fn start_exec_in_pod(
     };
     let mut cmd = match host.runtime {
         Runtime::Containerd | Runtime::CriO => {
-            let id = capture("crictl", &["ps", "-a", "--name", &cname, "-q"])
-                .ok_or_else(|| format!("container {cname} not found"))?;
+            let id = container_id(&cname).ok_or_else(|| format!("container {cname} not found"))?;
             let mut cmd = Command::new("crictl");
             cmd.arg("exec").arg("-i");
             if tty {
@@ -2445,66 +2538,6 @@ fn set_nonblocking<T: std::os::unix::io::AsRawFd>(io: &T) -> Result<(), String> 
 #[cfg(not(unix))]
 fn set_nonblocking<T>(_io: &T) -> Result<(), String> {
     Ok(())
-}
-
-/// Read CRI container logs for a pod (`/var/log/pods/...` or `/tmp/pertisk-cri/...`).
-pub fn read_pod_logs(namespace: &str, pod_name: &str) -> Vec<u8> {
-    let mut body = Vec::new();
-    let mut files: Vec<PathBuf> = Vec::new();
-    // Prefer kubelet layout.
-    if let Ok(entries) = fs::read_dir("/var/log/pods") {
-        for ent in entries.flatten() {
-            let name = ent.file_name();
-            let s = name.to_string_lossy();
-            if s.starts_with(&format!("{namespace}_{pod_name}_")) {
-                if let Ok(containers) = fs::read_dir(ent.path()) {
-                    for c in containers.flatten() {
-                        let log = c.path().join("0.log");
-                        if log.is_file() {
-                            files.push(log);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if files.is_empty() {
-        let dir = std::env::temp_dir()
-            .join("pertisk-cri")
-            .join(format!("{namespace}-{pod_name}"));
-        if let Ok(entries) = fs::read_dir(&dir) {
-            files.extend(
-                entries
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| {
-                        p.extension()
-                            .and_then(|e| e.to_str())
-                            .is_some_and(|e| e == "log")
-                    }),
-            );
-        }
-    }
-    files.sort();
-    for path in files {
-        if let Ok(bytes) = fs::read(&path) {
-            if !body.is_empty() {
-                body.push(b'\n');
-            }
-            for line in String::from_utf8_lossy(&bytes).lines() {
-                let msg = line
-                    .split_once(" stdout F ")
-                    .or_else(|| line.split_once(" stderr F "))
-                    .or_else(|| line.split_once(" stdout P "))
-                    .or_else(|| line.split_once(" stderr P "))
-                    .map(|(_, rest)| rest)
-                    .unwrap_or(line);
-                body.extend_from_slice(msg.as_bytes());
-                body.push(b'\n');
-            }
-        }
-    }
-    body
 }
 
 fn extract_kubelet_ca_pem() -> Option<Vec<u8>> {
@@ -2795,6 +2828,14 @@ fn capture_err(bin: &str, args: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn container_names_are_matched_exactly() {
+        assert_eq!(app_container_name("ns", "web", 0, "app"), "k8s-ns-web");
+        assert_eq!(app_container_name("ns", "web", 1, "side"), "k8s-ns-web-side");
+        assert_eq!(exact_name_filter("k8s-ns-web"), "^k8s-ns-web$");
+        assert_eq!(exact_name_filter("k8s-ns-web.v1"), "^k8s-ns-web\\.v1$");
+    }
 
     fn sb(id: &str, uid: &str, ready: bool) -> PodSandbox {
         PodSandbox {

@@ -358,6 +358,120 @@ pub fn sync_proxy(client: &Client) -> Result<String, ApiError> {
     Ok(lines.join("\n"))
 }
 
+#[derive(Debug, PartialEq)]
+enum SidecarDecision {
+    Running { started_at: String },
+    /// Missing from the runtime (never started, or removed): create it.
+    Create,
+    Restart,
+    BackOff { remaining_secs: u64 },
+    Terminated,
+}
+
+/// Upstream back-off: 10s doubling per restart, capped at 5m, counted from exit.
+fn sidecar_decision(
+    state: Option<&crate::cri::ContainerRuntimeState>,
+    restarts: u64,
+    restart_policy: &str,
+    now_secs: u64,
+) -> SidecarDecision {
+    let Some(state) = state else {
+        return SidecarDecision::Create;
+    };
+    if state.running {
+        return SidecarDecision::Running { started_at: state.started_at.clone() };
+    }
+    let failed = state.exit_code != Some(0);
+    if !(restart_policy == "Always" || (restart_policy == "OnFailure" && failed)) {
+        return SidecarDecision::Terminated;
+    }
+    let delay = 10u64.saturating_mul(1u64 << restarts.min(5)).min(300);
+    let finished = crate::kubectl::parse_rfc3339_secs(&state.finished_at).unwrap_or(0);
+    let elapsed = now_secs.saturating_sub(finished);
+    if elapsed >= delay {
+        SidecarDecision::Restart
+    } else {
+        SidecarDecision::BackOff { remaining_secs: delay - elapsed }
+    }
+}
+
+/// Status of app container `idx` (> 0) from its own CRI container, restarting
+/// it in place when it exited; the first container keeps the pod-level path.
+#[allow(clippy::too_many_arguments)]
+fn sidecar_container_status(
+    ns: &str,
+    pod_name: &str,
+    idx: usize,
+    container: &Value,
+    previous: &Value,
+    state: Option<&crate::cri::ContainerRuntimeState>,
+    restart_policy: &str,
+    now_secs: u64,
+    pod_ip: &str,
+) -> Value {
+    let cname = container["name"].as_str().unwrap_or("app");
+    let image = container["image"].as_str().unwrap_or("");
+    let mut restarts = previous["restartCount"].as_u64().unwrap_or(0);
+    let mut last_state = match &previous["lastState"] {
+        Value::Null => json!({}),
+        prev => prev.clone(),
+    };
+    let terminated = |s: &crate::cri::ContainerRuntimeState| {
+        let code = s.exit_code.unwrap_or(1);
+        json!({"terminated": {
+            "exitCode": code,
+            "reason": if code == 0 { "Completed" } else { "Error" },
+            "startedAt": s.started_at,
+            "finishedAt": s.finished_at,
+        }})
+    };
+    let (state_json, ready) = match sidecar_decision(state, restarts, restart_policy, now_secs) {
+        SidecarDecision::Running { started_at } => {
+            let ready = crate::cri::run_probe(&container["readinessProbe"], container, pod_ip);
+            (json!({"running": {"startedAt": started_at}}), ready)
+        }
+        decision @ (SidecarDecision::Create | SidecarDecision::Restart) => {
+            if decision == SidecarDecision::Restart {
+                if let Some(s) = state {
+                    last_state = terminated(s);
+                }
+                restarts += 1;
+            }
+            match crate::cri::restart_sidecar(ns, pod_name, idx, cname) {
+                Ok(()) => (json!({"running": {"startedAt": crate::store::now_rfc3339()}}), false),
+                Err(err) => (
+                    json!({"waiting": {"reason": "CreateContainerError", "message": err}}),
+                    false,
+                ),
+            }
+        }
+        SidecarDecision::BackOff { remaining_secs } => {
+            if let Some(s) = state {
+                last_state = terminated(s);
+            }
+            (
+                json!({"waiting": {
+                    "reason": "CrashLoopBackOff",
+                    "message": format!("back-off {remaining_secs}s restarting failed container={cname} pod={pod_name}"),
+                }}),
+                false,
+            )
+        }
+        SidecarDecision::Terminated => (state.map(terminated).unwrap_or_else(|| json!({})), false),
+    };
+    let running = state_json["running"].is_object();
+    json!({
+        "name": cname,
+        "image": image,
+        "imageID": if running { image } else { "" },
+        "ready": ready,
+        "started": running,
+        "restartCount": restarts,
+        "lastState": last_state,
+        "state": state_json,
+    })
+}
+
 pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiError> {
     let pods = list_items(client, "/api/v1/pods")?;
     let host_ip = detect_host_ip(client.addr);
@@ -511,13 +625,32 @@ pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiE
                 .unwrap_or(true)
         };
 
+        let previous_statuses = pod["status"]["containerStatuses"].clone();
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         let container_statuses: Vec<Value> = pod["spec"]["containers"]
             .as_array()
             .into_iter()
             .flatten()
-            .map(|c| {
+            .enumerate()
+            .map(|(idx, c)| {
                 let cname = c["name"].as_str().unwrap_or("app");
                 let image = c["image"].as_str().unwrap_or("");
+                if idx > 0 && start_error.is_none() && !host_managed && crate::cri::host_runtime().is_some() {
+                    let previous = previous_statuses
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|s| s["name"].as_str() == Some(cname))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let state = crate::cri::inspect_container(&crate::cri::app_container_name(&ns, &name, idx, cname));
+                    return sidecar_container_status(
+                        &ns, &name, idx, c, &previous, state.as_ref(), restart_policy, now_secs, &ip,
+                    );
+                }
                 if let Some((reason, ref msg)) = start_error {
                     let state = if matches!(reason, "Error" | "Completed") {
                         json!({
@@ -573,7 +706,8 @@ pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiE
         } else {
             "Running"
         };
-        let ready_str = if probe_ready { "True" } else { "False" };
+        let all_ready = probe_ready && container_statuses.iter().all(|s| s["ready"].as_bool() == Some(true));
+        let ready_str = if all_ready { "True" } else { "False" };
         pod["status"]["phase"] = json!(phase);
         // Synthetic addresses only without a container runtime (simulation); a real
         // node must never publish an IP no sandbox owns, or Services route nowhere.
@@ -1973,6 +2107,39 @@ fn start_app_container(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidecar_restarts_follow_policy_and_back_off() {
+        let state = |running: bool, code: Option<i64>, finished: &str| crate::cri::ContainerRuntimeState {
+            running,
+            exit_code: code,
+            reason: String::new(),
+            started_at: "2026-12-22T10:00:00Z".into(),
+            finished_at: finished.into(),
+        };
+        let now = crate::kubectl::parse_rfc3339_secs("2026-12-22T10:01:00Z").unwrap();
+        assert_eq!(sidecar_decision(None, 0, "Always", now), SidecarDecision::Create);
+        assert_eq!(
+            sidecar_decision(Some(&state(true, None, "")), 3, "Always", now),
+            SidecarDecision::Running { started_at: "2026-12-22T10:00:00Z".into() }
+        );
+        let crashed_55s_ago = state(false, Some(1), "2026-12-22T10:00:05Z");
+        assert_eq!(sidecar_decision(Some(&crashed_55s_ago), 0, "Always", now), SidecarDecision::Restart);
+        // 10s << 3 = 80s back-off after three restarts.
+        assert_eq!(
+            sidecar_decision(Some(&crashed_55s_ago), 3, "Always", now),
+            SidecarDecision::BackOff { remaining_secs: 25 }
+        );
+        assert_eq!(
+            sidecar_decision(Some(&crashed_55s_ago), 40, "Always", now),
+            SidecarDecision::BackOff { remaining_secs: 245 },
+            "capped at 5m"
+        );
+        let completed = state(false, Some(0), "2026-12-22T10:00:05Z");
+        assert_eq!(sidecar_decision(Some(&completed), 0, "OnFailure", now), SidecarDecision::Terminated);
+        assert_eq!(sidecar_decision(Some(&crashed_55s_ago), 0, "OnFailure", now), SidecarDecision::Restart);
+        assert_eq!(sidecar_decision(Some(&crashed_55s_ago), 0, "Never", now), SidecarDecision::Terminated);
+    }
 
     #[test]
     fn crash_backoff_doubles_caps_and_resets() {

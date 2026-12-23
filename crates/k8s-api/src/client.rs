@@ -92,7 +92,16 @@ impl Client {
     }
 
     pub fn pod_logs(&self, namespace: &str, name: &str) -> Result<Vec<u8>, ApiError> {
-        let path = format!("/api/v1/namespaces/{namespace}/pods/{name}/log");
+        self.pod_logs_query(namespace, name, "")
+    }
+
+    /// `query` is an encoded PodLogOptions query (`container=..&tailLines=..`).
+    pub fn pod_logs_query(&self, namespace: &str, name: &str, query: &str) -> Result<Vec<u8>, ApiError> {
+        let mut path = format!("/api/v1/namespaces/{namespace}/pods/{name}/log");
+        if !query.is_empty() {
+            path.push('?');
+            path.push_str(query);
+        }
         let (status, body) = self.request("GET", &path, b"", Duration::from_secs(5))?;
         if status >= 400 {
             return Err(ApiError::Status {

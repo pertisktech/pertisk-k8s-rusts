@@ -2447,7 +2447,7 @@ async fn terminate_pod(
             if method != "GET" {
                 return (405, "text/plain", b"logs require GET\n".to_vec());
             }
-            (200, "text/plain", pod_log_bytes(service, namespace, name))
+            (200, "text/plain", pod_log_bytes(service, namespace, name, query))
         }
         exec::PodAction::PortForward => {
             if method != "POST" {
@@ -2591,7 +2591,7 @@ async fn exec_stream(
             }
             let output = if session.command().is_empty() {
                 exec::ExecOutput {
-                    stdout: pod_log_bytes(service, namespace, name),
+                    stdout: pod_log_bytes(service, namespace, name, query),
                     stderr: Vec::new(),
                     message: String::new(),
                     code: 0,
@@ -2700,17 +2700,24 @@ async fn exec_stream(
     }
 }
 
-fn pod_log_bytes(service: &Service, namespace: &str, name: &str) -> Vec<u8> {
+fn pod_log_bytes(service: &Service, namespace: &str, name: &str, query: &str) -> Vec<u8> {
     let mut body = Vec::new();
     if let Some(dir) = &service.pod_dir {
         if let Ok(file) = std::fs::read(dir.join(namespace).join(name).join("log")) {
             body.extend(file);
         }
     }
-    let cri = crate::cri::read_pod_logs(namespace, name);
-    if !cri.is_empty() {
-        body.extend(cri);
-    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let options = crate::pod_logs::LogOptions::from_query(query, now);
+    body.extend(crate::pod_logs::read_pod_logs(
+        std::path::Path::new(crate::pod_logs::LOG_ROOT),
+        namespace,
+        name,
+        &options,
+    ));
     let logs = service.logs.lock().unwrap_or_else(|err| err.into_inner());
     if let Some(extra) = logs.get(&(namespace.to_string(), name.to_string())) {
         body.extend(extra);
@@ -3356,7 +3363,7 @@ mod tests {
                 resize: String::new(),
             },
         );
-        let logs = pod_log_bytes(&service, "default", "cov-web");
+        let logs = pod_log_bytes(&service, "default", "cov-web", "");
         assert!(logs.windows(9).any(|w| w == b"from-file"));
         assert!(logs.windows(3).any(|w| w == b"out"));
         assert!(logs.windows(3).any(|w| w == b"err"));

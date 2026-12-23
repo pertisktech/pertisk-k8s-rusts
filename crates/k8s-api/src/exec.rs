@@ -262,7 +262,7 @@ pub fn query_flag(query: &str, key: &str) -> bool {
     )
 }
 
-fn query_value(query: &str, key: &str) -> Option<String> {
+pub(crate) fn query_value(query: &str, key: &str) -> Option<String> {
     query.split('&').find_map(|pair| {
         let (name, value) = pair.split_once('=')?;
         if name == key {
