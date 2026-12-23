@@ -2333,12 +2333,14 @@ fn run_exec_command(mut cmd: Command, stdin: &[u8]) -> ExecOutput {
     }
     match child.wait_with_output() {
         Ok(output) => {
-            let code = output.status.code().unwrap_or(1);
+            let mut stderr = output.stderr;
+            let reported = strip_crictl_exit(&mut stderr);
+            let code = u8::try_from(output.status.code().unwrap_or(1)).unwrap_or(1);
             ExecOutput {
                 stdout: output.stdout,
-                stderr: output.stderr,
+                stderr,
                 message: String::new(),
-                code: u8::try_from(code).unwrap_or(1),
+                code: if code != 0 { reported.unwrap_or(code) } else { code },
                 resize: String::new(),
             }
         }
@@ -2361,6 +2363,8 @@ pub struct LiveExec {
     stdout_buf: Vec<u8>,
     stderr_buf: Vec<u8>,
     exit_code: Option<u8>,
+    /// Command exit code reported by crictl on stderr (crictl itself exits 1).
+    reported_code: Option<u8>,
 }
 
 impl LiveExec {
@@ -2408,25 +2412,19 @@ impl LiveExec {
     }
 
     fn pump(&mut self) -> Result<(), String> {
-        if let Some(stdout) = self.stdout.as_mut() {
-            let _ = read_available(stdout, &mut self.stdout_buf);
-        }
-        if let Some(stderr) = self.stderr.as_mut() {
-            let _ = read_available(stderr, &mut self.stderr_buf);
-        }
+        self.drain();
         if self.exit_code.is_none() {
             match self.child.try_wait() {
                 Ok(Some(status)) => {
-                    self.exit_code =
-                        Some(u8::try_from(status.code().unwrap_or(1)).unwrap_or(1));
                     // Final drain after exit.
                     std::thread::sleep(Duration::from_millis(20));
-                    if let Some(stdout) = self.stdout.as_mut() {
-                        let _ = read_available(stdout, &mut self.stdout_buf);
-                    }
-                    if let Some(stderr) = self.stderr.as_mut() {
-                        let _ = read_available(stderr, &mut self.stderr_buf);
-                    }
+                    self.drain();
+                    let code = u8::try_from(status.code().unwrap_or(1)).unwrap_or(1);
+                    self.exit_code = Some(if code != 0 {
+                        self.reported_code.unwrap_or(code)
+                    } else {
+                        code
+                    });
                 }
                 Ok(None) => {}
                 Err(err) => return Err(err.to_string()),
@@ -2434,6 +2432,48 @@ impl LiveExec {
         }
         Ok(())
     }
+
+    fn drain(&mut self) {
+        if let Some(stdout) = self.stdout.as_mut() {
+            let _ = read_available(stdout, &mut self.stdout_buf);
+        }
+        if let Some(stderr) = self.stderr.as_mut() {
+            let _ = read_available(stderr, &mut self.stderr_buf);
+        }
+        if let Some(code) = strip_crictl_exit(&mut self.stderr_buf) {
+            self.reported_code = Some(code);
+        }
+    }
+}
+
+/// `crictl exec` exits 1 whenever the command fails and reports the real code
+/// on its own stderr (`level=error msg="execing command in container <id>:
+/// command terminated with exit code N"`). Removes that line from the
+/// command's stderr and returns N.
+fn strip_crictl_exit(stderr: &mut Vec<u8>) -> Option<u8> {
+    const MARK: &str = "command terminated with exit code ";
+    let text = String::from_utf8_lossy(stderr);
+    if !text.contains(MARK) {
+        return None;
+    }
+    let mut code = None;
+    let mut kept = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let crictl = line.contains("execing command in container") && line.contains(MARK);
+        if !crictl {
+            kept.push_str(line);
+            continue;
+        }
+        let digits: String = line[line.find(MARK).unwrap_or(0) + MARK.len()..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        code = digits.parse::<u8>().ok().or(code);
+    }
+    if code.is_some() {
+        *stderr = kept.into_bytes();
+    }
+    code
 }
 
 fn read_available(reader: &mut impl Read, out: &mut Vec<u8>) -> std::io::Result<()> {
@@ -2518,6 +2558,7 @@ pub fn start_exec_in_pod(
         stdout_buf: Vec::new(),
         stderr_buf: Vec::new(),
         exit_code: None,
+        reported_code: None,
     })
 }
 
@@ -2828,6 +2869,16 @@ fn capture_err(bin: &str, args: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crictl_exit_line_gives_the_command_exit_code() {
+        let mut stderr = b"err\ntime=\"2026-12-23T04:17:15Z\" level=error msg=\"execing command in container b8213a43: command terminated with exit code 3\"\n".to_vec();
+        assert_eq!(strip_crictl_exit(&mut stderr), Some(3));
+        assert_eq!(stderr, b"err\n");
+        let mut plain = b"command terminated with exit code 9 (my app said so)\n".to_vec();
+        assert_eq!(strip_crictl_exit(&mut plain), None, "only crictl's own line is consumed");
+        assert_eq!(plain, b"command terminated with exit code 9 (my app said so)\n");
+    }
 
     #[test]
     fn container_names_are_matched_exactly() {

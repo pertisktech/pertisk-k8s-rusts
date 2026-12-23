@@ -460,7 +460,7 @@ mod tests {
         assert!(kubelet_conf.contains("system:node:worker"), "{kubelet_conf}");
         let nodes = k8s_api::get(&root.join("admin.conf"), "nodes", "default", None).unwrap();
         assert!(
-            nodes.lines().any(|l| l.split_whitespace().collect::<Vec<_>>() == ["worker", "Ready", "<none>"]),
+            nodes.lines().any(|l| l.split_whitespace().take(3).collect::<Vec<_>>() == ["worker", "Ready", "<none>"]),
             "{nodes}"
         );
         drop(server);
@@ -554,7 +554,7 @@ mod tests {
         );
         let nodes = k8s_api::get(&root.join("admin.conf"), "nodes", "default", None).unwrap();
         assert!(
-            nodes.lines().any(|l| l.split_whitespace().collect::<Vec<_>>() == ["control-plane-2", "Ready", "control-plane"]),
+            nodes.lines().any(|l| l.split_whitespace().take(3).collect::<Vec<_>>() == ["control-plane-2", "Ready", "control-plane"]),
             "{nodes}"
         );
         drop(server);
@@ -675,7 +675,7 @@ mod tests {
         assert!(synced.contains("control-plane"), "{synced}");
         let nodes = k8s_api::get(&root.join("admin.conf"), "nodes", "default", None).unwrap();
         assert!(
-            nodes.lines().any(|l| l.split_whitespace().collect::<Vec<_>>() == ["control-plane", "Ready", "control-plane"]),
+            nodes.lines().any(|l| l.split_whitespace().take(3).collect::<Vec<_>>() == ["control-plane", "Ready", "control-plane"]),
             "{nodes}"
         );
         let pods = k8s_api::get(&root.join("admin.conf"), "pods", "kube-system", None).unwrap();

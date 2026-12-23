@@ -89,6 +89,13 @@ where
     let v4_status = subprotocol
         .as_deref()
         .is_some_and(|p| p.starts_with("v4.") || p.starts_with("v5."));
+    // client-go pings every 5s and fails the stream if no Pong arrives within
+    // 61s, so the socket must be serviced while the command runs. Run plain
+    // commands as live sessions too (stdin closed at once), which also streams
+    // their output instead of returning it at exit.
+    let live_command = !interactive && query.split('&').any(|kv| kv.starts_with("command="));
+    let query = if live_command { with_stdin(query) } else { query.to_string() };
+    let query = query.as_str();
 
     let open_path = format!("{path}?{query}&stream=open");
     let (status, session_body) = exchange("POST".into(), open_path, Vec::new()).await?;
@@ -121,18 +128,21 @@ where
         return Ok(());
     }
 
-    if interactive {
-        let mut stdin_open = true;
+    if interactive || live_command {
+        let mut stdin_open = interactive;
         let mut eof_deadline: Option<tokio::time::Instant> = None;
         let mut exited = false;
+        if live_command {
+            let _ = exchange("POST".into(), format!("{}&eof=true", stream_url(stdin_id)), Vec::new()).await;
+        }
         loop {
             if eof_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
                 break;
             }
             tokio::select! {
-                msg = ws.next(), if stdin_open => {
+                msg = ws.next() => {
                     match msg {
-                        Some(Ok(Message::Binary(data))) if !data.is_empty() => {
+                        Some(Ok(Message::Binary(data))) if !data.is_empty() && stdin_open => {
                             let stream = data[0];
                             let payload = data[1..].to_vec();
                             if stream == stdin_id {
@@ -209,7 +219,18 @@ fn normal_close() -> Message {
     }))
 }
 
-/// How long a process gets to exit once its stdin is closed.
+/// `query` with any `stdin=` replaced by `stdin=true` (the server runs
+/// stdin/tty sessions live).
+fn with_stdin(query: &str) -> String {
+    let mut parts: Vec<&str> = query
+        .split('&')
+        .filter(|kv| !kv.is_empty() && !kv.starts_with("stdin="))
+        .collect();
+    parts.push("stdin=true");
+    parts.join("&")
+}
+
+/// How long an interactive process gets to exit once the client closes stdin.
 const EXIT_AFTER_EOF: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// remotecommand v4+ exit status on the error channel.
@@ -278,6 +299,16 @@ pub fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_commands_are_opened_as_live_sessions() {
+        assert_eq!(
+            with_stdin("command=sh&command=-c&stdin=false&stdout=true"),
+            "command=sh&command=-c&stdout=true&stdin=true"
+        );
+        assert_eq!(with_stdin("command=ls"), "command=ls&stdin=true");
+        assert!(exec::query_flag(&with_stdin("command=ls&stdin=false"), "stdin"));
+    }
 
     #[test]
     fn exit_status_matches_remotecommand_v4() {

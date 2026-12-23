@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use serde_json::{json, Value};
@@ -55,7 +56,7 @@ pub fn sync_controllers(client: &Client) -> Result<String, ApiError> {
     let daemonsets = list_items(client, "/apis/apps/v1/daemonsets")?;
     let statefulsets = list_items(client, "/apis/apps/v1/statefulsets").unwrap_or_default();
     let jobs = list_items(client, "/apis/batch/v1/jobs").unwrap_or_default();
-    let nodes = ready_nodes(client)?;
+    let (all_nodes, nodes) = node_names(client)?;
     let mut deployment_pods = 0usize;
     for deployment in &deployments {
         deployment_pods += ensure_deployment_pods(client, deployment)?;
@@ -80,7 +81,8 @@ pub fn sync_controllers(client: &Client) -> Result<String, ApiError> {
         }
     }
     let bound_pvcs = ensure_pvc_bindings(client).unwrap_or(0);
-    let gc_pods = ensure_garbage_collection(client, &deployments, &daemonsets, &statefulsets, &jobs).unwrap_or(0);
+    let gc_pods = ensure_garbage_collection(client, &deployments, &daemonsets, &statefulsets, &jobs, &all_nodes)
+        .unwrap_or(0);
     let hpas = ensure_hpas(client).unwrap_or(0);
     let cronjobs = ensure_cronjobs(client, &jobs).unwrap_or(0);
     Ok(format!(
@@ -1370,9 +1372,15 @@ fn ensure_endpoints(client: &Client, service: &Value) -> Result<bool, ApiError> 
     Ok(true)
 }
 
-fn ready_nodes(client: &Client) -> Result<Vec<String>, ApiError> {
-    let mut names = Vec::new();
+/// (all node names, Ready node names), sorted, from one LIST.
+fn node_names(client: &Client) -> Result<(Vec<String>, Vec<String>), ApiError> {
+    let mut all = Vec::new();
+    let mut ready_names = Vec::new();
     for node in list_items(client, "/api/v1/nodes")? {
+        let Some(name) = node["metadata"]["name"].as_str() else {
+            continue;
+        };
+        all.push(name.to_string());
         let ready = node["status"]["conditions"]
             .as_array()
             .is_some_and(|conditions| {
@@ -1381,13 +1389,53 @@ fn ready_nodes(client: &Client) -> Result<Vec<String>, ApiError> {
                 })
             });
         if ready {
-            if let Some(name) = node["metadata"]["name"].as_str() {
-                names.push(name.to_string());
-            }
+            ready_names.push(name.to_string());
         }
     }
-    names.sort();
-    Ok(names)
+    all.sort();
+    ready_names.sort();
+    Ok((all, ready_names))
+}
+
+/// Upstream PodGC `quarantineTime`: a node can briefly vanish while it
+/// re-registers.
+const ORPHAN_POD_GRACE: std::time::Duration = std::time::Duration::from_secs(40);
+
+/// Pods bound to a node that has been gone for `ORPHAN_POD_GRACE`. No
+/// kubelet will ever finish their deletion. `first_seen` tracks when each
+/// pod was first seen orphaned; pods whose node is back are forgotten.
+fn orphaned_pods(
+    pods: &[Value],
+    nodes: &[String],
+    first_seen: &mut HashMap<String, std::time::Instant>,
+    now: std::time::Instant,
+) -> Vec<(String, String)> {
+    if nodes.is_empty() {
+        first_seen.clear();
+        return Vec::new();
+    }
+    let mut orphaned = Vec::new();
+    let mut still = HashSet::new();
+    for pod in pods {
+        let node = pod["spec"]["nodeName"].as_str().unwrap_or("");
+        if node.is_empty() || nodes.iter().any(|n| n == node) {
+            continue;
+        }
+        let ns = pod["metadata"]["namespace"].as_str().unwrap_or("default");
+        let name = pod["metadata"]["name"].as_str().unwrap_or("");
+        let uid = pod["metadata"]["uid"].as_str().unwrap_or("");
+        if name.is_empty() {
+            continue;
+        }
+        let key = format!("{ns}/{name}/{uid}");
+        let since = *first_seen.entry(key.clone()).or_insert(now);
+        still.insert(key);
+        if now.duration_since(since) >= ORPHAN_POD_GRACE {
+            orphaned.push((ns.to_string(), name.to_string()));
+        }
+    }
+    first_seen.retain(|k, _| still.contains(k));
+    orphaned
 }
 
 fn detect_host_ip(apiserver: std::net::SocketAddr) -> String {
@@ -1451,9 +1499,24 @@ fn ensure_garbage_collection(
     daemonsets: &[Value],
     statefulsets: &[Value],
     jobs: &[Value],
+    all_nodes: &[String],
 ) -> Result<usize, ApiError> {
+    static ORPHANS: std::sync::Mutex<Option<HashMap<String, std::time::Instant>>> =
+        std::sync::Mutex::new(None);
     let pods = list_items(client, "/api/v1/pods")?;
     let mut deleted = 0usize;
+    let orphaned = {
+        let mut guard = ORPHANS.lock().unwrap_or_else(|e| e.into_inner());
+        orphaned_pods(&pods, all_nodes, guard.get_or_insert_with(HashMap::new), std::time::Instant::now())
+    };
+    for (ns, name) in orphaned {
+        let path = format!("/api/v1/namespaces/{ns}/pods/{name}?gracePeriodSeconds=0");
+        let status = client.request("DELETE", &path, &[], std::time::Duration::from_secs(5));
+        if matches!(status, Ok((code, _)) if code < 300) {
+            eprintln!("pod gc: deleted {ns}/{name}: node no longer exists");
+            deleted += 1;
+        }
+    }
     for pod in pods {
         let Some(owners) = pod["metadata"]["ownerReferences"].as_array() else {
             continue;
@@ -2107,6 +2170,30 @@ fn start_app_container(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pods_on_deleted_nodes_are_collected_after_grace() {
+        let pod = |name: &str, node: &str| {
+            json!({"metadata": {"namespace": "kube-system", "name": name, "uid": name},
+                   "spec": {"nodeName": node}})
+        };
+        let pods = vec![pod("on-live", "wk-1"), pod("on-gone", "wk-4"), pod("unscheduled", "")];
+        let nodes = vec!["wk-1".to_string()];
+        let mut seen = HashMap::new();
+        let t0 = std::time::Instant::now();
+        assert!(orphaned_pods(&pods, &nodes, &mut seen, t0).is_empty(), "quarantine first");
+        let later = t0 + ORPHAN_POD_GRACE;
+        assert_eq!(
+            orphaned_pods(&pods, &nodes, &mut seen, later),
+            vec![("kube-system".to_string(), "on-gone".to_string())]
+        );
+        assert!(orphaned_pods(&pods, &[], &mut seen, later).is_empty(), "empty node list is not trusted");
+        assert!(seen.is_empty());
+        let back = vec!["wk-1".to_string(), "wk-4".to_string()];
+        orphaned_pods(&pods, &nodes, &mut seen, later);
+        assert!(orphaned_pods(&pods, &back, &mut seen, later).is_empty());
+        assert!(seen.is_empty(), "node came back: quarantine resets");
+    }
 
     #[test]
     fn sidecar_restarts_follow_policy_and_back_off() {
