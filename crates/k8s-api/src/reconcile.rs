@@ -895,6 +895,89 @@ fn deployment_max_unavailable(deployment: &Value, replicas: u64) -> u64 {
     }
 }
 
+const POD_TEMPLATE_HASH: &str = "pod-template-hash";
+const CONTROLLER_REVISION_HASH: &str = "controller-revision-hash";
+
+/// Stable hash of `spec.template` (serde_json maps are sorted, so the JSON is canonical).
+fn template_hash(template: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(template.to_string().as_bytes());
+    digest.iter().take(5).map(|b| format!("{b:02x}")).collect()
+}
+
+#[derive(Debug, PartialEq)]
+enum PodRevision {
+    Current,
+    /// Created before pods carried a revision label; adopted as current.
+    Unlabelled,
+    Outdated,
+}
+
+fn pod_revision(pod: &Value, label: &str, hash: &str, restarted_at: &str) -> PodRevision {
+    let pod_restarted = pod["metadata"]["annotations"]["kubectl.kubernetes.io/restartedAt"]
+        .as_str()
+        .unwrap_or("");
+    if pod_restarted != restarted_at {
+        return PodRevision::Outdated;
+    }
+    match pod["metadata"]["labels"][label].as_str() {
+        Some(h) if h == hash => PodRevision::Current,
+        Some(_) => PodRevision::Outdated,
+        None => PodRevision::Unlabelled,
+    }
+}
+
+/// How many pods a rolling update may take down at once. Replacing a pod
+/// that is not Ready costs nothing.
+struct RollBudget {
+    unavailable: u64,
+    max: u64,
+}
+
+impl RollBudget {
+    fn take(&mut self, pod_ready: bool) -> bool {
+        if self.max == 0 {
+            return false;
+        }
+        if !pod_ready {
+            return true;
+        }
+        if self.unavailable < self.max {
+            self.unavailable += 1;
+            return true;
+        }
+        false
+    }
+}
+
+/// Pod names are fixed per ordinal, so there is no surge: a rolling update
+/// replaces at least one pod at a time even when `maxUnavailable` is 0.
+fn deployment_roll_max(deployment: &Value, replicas: u64) -> u64 {
+    if deployment["spec"]["strategy"]["type"].as_str() == Some("Recreate") {
+        return replicas.max(1);
+    }
+    deployment_max_unavailable(deployment, replicas).max(1)
+}
+
+/// `updateStrategy.rollingUpdate.maxUnavailable` (default 1, percentages
+/// round up); `OnDelete` never replaces pods.
+fn daemonset_roll_max(daemonset: &Value, desired: u64) -> u64 {
+    let strategy = &daemonset["spec"]["updateStrategy"];
+    if strategy["type"].as_str() == Some("OnDelete") {
+        return 0;
+    }
+    let max = match &strategy["rollingUpdate"]["maxUnavailable"] {
+        Value::Number(n) => n.as_u64().unwrap_or(1),
+        Value::String(s) => s
+            .strip_suffix('%')
+            .and_then(|p| p.trim().parse::<u64>().ok())
+            .map(|pct| (desired * pct).div_ceil(100))
+            .unwrap_or(1),
+        _ => 1,
+    };
+    max.max(1)
+}
+
 /// One Deployment condition; keeps the previous timestamps while the status is unchanged
 /// so the controller does not rewrite the object every pass.
 fn deployment_condition(old_status: &Value, kind: &str, ok: bool, reason: &str, message: &str) -> Value {
@@ -927,34 +1010,55 @@ fn ensure_deployment_pods(client: &Client, deployment: &Value) -> Result<usize, 
     let replicas = number(&deployment["spec"]["replicas"]).unwrap_or(1);
     let namespace = namespace_of(deployment);
     let name = deployment["metadata"]["name"].as_str().unwrap_or("deploy");
-    let labels = template_labels(deployment, name);
+    let hash = template_hash(&deployment["spec"]["template"]);
+    let mut labels = template_labels(deployment, name);
+    labels[POD_TEMPLATE_HASH] = json!(hash);
     let restarted_at = deployment["spec"]["template"]["metadata"]["annotations"]
         ["kubectl.kubernetes.io/restartedAt"]
         .as_str()
         .unwrap_or("");
+    let pods: Vec<(String, String, Option<Value>)> = (0..replicas)
+        .map(|index| {
+            let pod_name = format!("{name}-{index}");
+            let path = format!("/api/v1/namespaces/{namespace}/pods/{pod_name}");
+            let existing = client.get_json(&path).ok();
+            (pod_name, path, existing)
+        })
+        .collect();
+    let mut budget = RollBudget {
+        unavailable: pods.iter().filter(|(_, _, p)| !p.as_ref().is_some_and(pod_is_ready)).count() as u64,
+        max: deployment_roll_max(deployment, replicas),
+    };
     let mut created = 0usize;
     let mut ready = 0u64;
     let mut current = 0u64;
     let mut updated = 0u64;
-    for index in 0..replicas {
-        let pod_name = format!("{name}-{index}");
-        let path = format!("/api/v1/namespaces/{namespace}/pods/{pod_name}");
-        if let Ok(mut existing) = client.get_json(&path) {
-            let pod_restarted = existing["metadata"]["annotations"]
-                ["kubectl.kubernetes.io/restartedAt"]
-                .as_str()
-                .unwrap_or("");
-            if pod_restarted == restarted_at {
+    for (pod_name, path, existing) in pods {
+        if let Some(mut existing) = existing {
+            let revision = pod_revision(&existing, POD_TEMPLATE_HASH, &hash, restarted_at);
+            let pod_ready = pod_is_ready(&existing);
+            if revision == PodRevision::Outdated && !budget.take(pod_ready) {
+                current += 1;
+                ready += u64::from(pod_ready);
+                continue;
+            }
+            if revision != PodRevision::Outdated {
                 current += 1;
                 updated += 1;
+                let mut patch = false;
                 if existing["metadata"]["ownerReferences"].is_null() {
                     existing["metadata"]["ownerReferences"] =
                         json!([owner_ref(deployment, "apps/v1", "Deployment")]);
+                    patch = true;
+                }
+                if revision == PodRevision::Unlabelled {
+                    existing["metadata"]["labels"][POD_TEMPLATE_HASH] = json!(hash);
+                    patch = true;
+                }
+                if patch {
                     let _ = client.put_json(&path, &existing);
                 }
-                if pod_is_ready(&existing) {
-                    ready += 1;
-                }
+                ready += u64::from(pod_ready);
                 continue;
             }
             let _ = client.request("DELETE", &recreate_delete(&path), &[], std::time::Duration::from_secs(5));
@@ -1068,7 +1172,10 @@ fn ensure_statefulset_pods(client: &Client, sts: &Value) -> Result<usize, ApiErr
     let namespace = namespace_of(sts);
     let name = sts["metadata"]["name"].as_str().unwrap_or("sts");
     let service_name = sts["spec"]["serviceName"].as_str().unwrap_or(name);
-    let labels = template_labels(sts, name);
+    let hash = template_hash(&sts["spec"]["template"]);
+    let on_delete = sts["spec"]["updateStrategy"]["type"].as_str() == Some("OnDelete");
+    let mut labels = template_labels(sts, name);
+    labels[CONTROLLER_REVISION_HASH] = json!(hash);
     let restarted_at = sts["spec"]["template"]["metadata"]["annotations"]
         ["kubectl.kubernetes.io/restartedAt"]
         .as_str()
@@ -1115,17 +1222,20 @@ fn ensure_statefulset_pods(client: &Client, sts: &Value) -> Result<usize, ApiErr
         }
 
         let path = format!("/api/v1/namespaces/{namespace}/pods/{pod_name}");
-        if let Ok(existing) = client.get_json(&path) {
-            let pod_restarted = existing["metadata"]["annotations"]
-                ["kubectl.kubernetes.io/restartedAt"]
-                .as_str()
-                .unwrap_or("");
-            if pod_restarted != restarted_at {
+        if let Ok(mut existing) = client.get_json(&path) {
+            let revision = pod_revision(&existing, CONTROLLER_REVISION_HASH, &hash, restarted_at);
+            if revision == PodRevision::Outdated && !on_delete {
                 let _ = client.request("DELETE", &recreate_delete(&path), &[], std::time::Duration::from_secs(5));
                 crate::cri::stop_pod(&namespace, &pod_name);
             } else {
                 current += 1;
-                updated_count += 1;
+                if revision != PodRevision::Outdated {
+                    updated_count += 1;
+                }
+                if revision == PodRevision::Unlabelled {
+                    existing["metadata"]["labels"][CONTROLLER_REVISION_HASH] = json!(hash);
+                    let _ = client.put_json(&path, &existing);
+                }
                 if pod_is_ready(&existing) {
                     ready += 1;
                     continue;
@@ -1301,7 +1411,9 @@ fn owner_ref(owner: &Value, default_api: &str, default_kind: &str) -> Value {
 fn ensure_daemonset_pods(client: &Client, daemonset: &Value, nodes: &[String]) -> Result<usize, ApiError> {
     let namespace = namespace_of(daemonset);
     let name = daemonset["metadata"]["name"].as_str().unwrap_or("daemonset");
-    let labels = template_labels(daemonset, name);
+    let hash = template_hash(&daemonset["spec"]["template"]);
+    let mut labels = template_labels(daemonset, name);
+    labels[CONTROLLER_REVISION_HASH] = json!(hash);
     let restarted_at = daemonset["spec"]["template"]["metadata"]["annotations"]
         ["kubectl.kubernetes.io/restartedAt"]
         .as_str()
@@ -1309,31 +1421,55 @@ fn ensure_daemonset_pods(client: &Client, daemonset: &Value, nodes: &[String]) -
     let want_host_network = daemonset["spec"]["template"]["spec"]["hostNetwork"]
         .as_bool()
         .unwrap_or(false);
+    let pods: Vec<(&String, String, String, Option<Value>)> = nodes
+        .iter()
+        .map(|node| {
+            let pod_name = format!("{name}-{node}");
+            let path = format!("/api/v1/namespaces/{namespace}/pods/{pod_name}");
+            let existing = client.get_json(&path).ok();
+            (node, pod_name, path, existing)
+        })
+        .collect();
+    let mut budget = RollBudget {
+        unavailable: pods.iter().filter(|(_, _, _, p)| !p.as_ref().is_some_and(pod_is_ready)).count() as u64,
+        max: daemonset_roll_max(daemonset, nodes.len() as u64),
+    };
     let mut created = 0usize;
     let mut ready = 0u64;
     let mut current = 0u64;
     let mut updated = 0u64;
-    for node in nodes {
-        let pod_name = format!("{name}-{node}");
-        let path = format!("/api/v1/namespaces/{namespace}/pods/{pod_name}");
-        if let Ok(mut existing) = client.get_json(&path) {
-            let pod_restarted = existing["metadata"]["annotations"]
-                ["kubectl.kubernetes.io/restartedAt"]
-                .as_str()
-                .unwrap_or("");
+    for (node, pod_name, path, existing) in pods {
+        if let Some(mut existing) = existing {
             let missing_host_net = want_host_network
                 && existing["spec"]["hostNetwork"].as_bool() != Some(true);
-            if pod_restarted == restarted_at && !missing_host_net {
+            let revision = if missing_host_net {
+                PodRevision::Outdated
+            } else {
+                pod_revision(&existing, CONTROLLER_REVISION_HASH, &hash, restarted_at)
+            };
+            let pod_ready = pod_is_ready(&existing);
+            if revision == PodRevision::Outdated && !budget.take(pod_ready) {
+                current += 1;
+                ready += u64::from(pod_ready);
+                continue;
+            }
+            if revision != PodRevision::Outdated {
                 current += 1;
                 updated += 1;
+                let mut patch = false;
                 if existing["metadata"]["ownerReferences"].is_null() {
                     existing["metadata"]["ownerReferences"] =
                         json!([owner_ref(daemonset, "apps/v1", "DaemonSet")]);
+                    patch = true;
+                }
+                if revision == PodRevision::Unlabelled {
+                    existing["metadata"]["labels"][CONTROLLER_REVISION_HASH] = json!(hash);
+                    patch = true;
+                }
+                if patch {
                     let _ = client.put_json(&path, &existing);
                 }
-                if pod_is_ready(&existing) {
-                    ready += 1;
-                }
+                ready += u64::from(pod_ready);
                 continue;
             }
             let _ = client.request("DELETE", &recreate_delete(&path), &[], std::time::Duration::from_secs(5));
@@ -2337,6 +2473,53 @@ mod tests {
         orphaned_pods(&pods, &nodes, &mut seen, later);
         assert!(orphaned_pods(&pods, &back, &mut seen, later).is_empty());
         assert!(seen.is_empty(), "node came back: quarantine resets");
+    }
+
+    #[test]
+    fn template_changes_mark_pods_outdated() {
+        let template = json!({"metadata": {"labels": {"app": "x"}}, "spec": {"containers": [{"name": "c", "image": "a:1"}]}});
+        let hash = template_hash(&template);
+        assert_eq!(hash.len(), 10);
+        assert_eq!(hash, template_hash(&template.clone()), "stable");
+        let mut changed = template.clone();
+        changed["spec"]["containers"][0]["env"] = json!([{"name": "K", "value": "v"}]);
+        assert_ne!(hash, template_hash(&changed), "set env changes the hash");
+
+        let pod = |labels: Value, restarted: Option<&str>| {
+            let mut pod = json!({"metadata": {"labels": labels}});
+            if let Some(r) = restarted {
+                pod["metadata"]["annotations"] = json!({"kubectl.kubernetes.io/restartedAt": r});
+            }
+            pod
+        };
+        let label = POD_TEMPLATE_HASH;
+        assert_eq!(pod_revision(&pod(json!({label: hash}), None), label, &hash, ""), PodRevision::Current);
+        assert_eq!(pod_revision(&pod(json!({label: "old"}), None), label, &hash, ""), PodRevision::Outdated);
+        assert_eq!(pod_revision(&pod(json!({"app": "x"}), None), label, &hash, ""), PodRevision::Unlabelled);
+        assert_eq!(
+            pod_revision(&pod(json!({label: hash}), Some("t1")), label, &hash, "t2"),
+            PodRevision::Outdated,
+            "rollout restart"
+        );
+    }
+
+    #[test]
+    fn rolling_updates_respect_max_unavailable() {
+        let mut budget = RollBudget { unavailable: 0, max: 1 };
+        assert!(budget.take(true));
+        assert!(!budget.take(true), "one Ready pod down at a time");
+        assert!(budget.take(false), "replacing a broken pod is free");
+        let mut on_delete = RollBudget { unavailable: 0, max: 0 };
+        assert!(!on_delete.take(false));
+
+        assert_eq!(daemonset_roll_max(&json!({}), 6), 1);
+        assert_eq!(daemonset_roll_max(&json!({"spec": {"updateStrategy": {"rollingUpdate": {"maxUnavailable": "34%"}}}}), 6), 3);
+        assert_eq!(daemonset_roll_max(&json!({"spec": {"updateStrategy": {"rollingUpdate": {"maxUnavailable": 0}}}}), 6), 1);
+        assert_eq!(daemonset_roll_max(&json!({"spec": {"updateStrategy": {"type": "OnDelete"}}}), 6), 0);
+
+        assert_eq!(deployment_roll_max(&json!({}), 2), 1, "25% of 2 rounds to 0; no surge, so 1");
+        assert_eq!(deployment_roll_max(&json!({}), 8), 2);
+        assert_eq!(deployment_roll_max(&json!({"spec": {"strategy": {"type": "Recreate"}}}), 3), 3);
     }
 
     #[test]
