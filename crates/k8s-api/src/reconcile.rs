@@ -88,9 +88,59 @@ pub fn sync_controllers(client: &Client) -> Result<String, ApiError> {
         0
     });
     let cronjobs = ensure_cronjobs(client, &jobs).unwrap_or(0);
+    let root_ca = ensure_root_ca_configmaps(client).unwrap_or_else(|err| {
+        eprintln!("root-ca publisher: {err}");
+        0
+    });
     Ok(format!(
-        "controllers: {deployment_pods} deployment pods, {daemonset_pods} daemonset pods, {statefulset_pods} statefulset pods, {job_pods} job pods, {endpoints} endpoints, {bound_pvcs} pvcs bound, {gc_pods} gc pods, {hpas} hpas, {cronjobs} cronjobs"
+        "controllers: {deployment_pods} deployment pods, {daemonset_pods} daemonset pods, {statefulset_pods} statefulset pods, {job_pods} job pods, {endpoints} endpoints, {bound_pvcs} pvcs bound, {gc_pods} gc pods, {hpas} hpas, {cronjobs} cronjobs, {root_ca} root-ca configmaps"
     ))
+}
+
+pub(crate) const ROOT_CA_CONFIGMAP: &str = "kube-root-ca.crt";
+
+/// Upstream's root-ca-cert-publisher: every active namespace carries
+/// `kube-root-ca.crt` with the cluster CA under `ca.crt`. Returns how many it wrote.
+fn ensure_root_ca_configmaps(client: &Client) -> Result<usize, ApiError> {
+    let ca = client.ca_pem.trim();
+    if ca.is_empty() {
+        return Ok(0);
+    }
+    let ca = format!("{ca}\n");
+    let namespaces = list_items(client, "/api/v1/namespaces")?;
+    let existing = list_items(
+        client,
+        &format!("/api/v1/configmaps?fieldSelector=metadata.name%3D{ROOT_CA_CONFIGMAP}"),
+    )?;
+    let mut written = 0;
+    for ns in &namespaces {
+        if ns["status"]["phase"].as_str() == Some("Terminating") || !ns["metadata"]["deletionTimestamp"].is_null() {
+            continue;
+        }
+        let Some(name) = ns["metadata"]["name"].as_str() else { continue };
+        let current = existing
+            .iter()
+            .find(|cm| cm["metadata"]["namespace"].as_str() == Some(name));
+        if current.is_some_and(|cm| cm["data"]["ca.crt"].as_str() == Some(ca.as_str())) {
+            continue;
+        }
+        let path = format!("/api/v1/namespaces/{name}/configmaps/{ROOT_CA_CONFIGMAP}");
+        let mut object = current.cloned().unwrap_or_else(|| {
+            json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {
+                    "name": ROOT_CA_CONFIGMAP,
+                    "namespace": name,
+                    "annotations": {"kubernetes.io/description": "Contains a CA bundle that can be used to verify the kube-apiserver when using internal endpoints such as the internal service IP or kubernetes.default.svc. No other usage is guaranteed across distributions of Kubernetes clusters."}
+                },
+            })
+        });
+        object["data"] = json!({"ca.crt": ca});
+        client.put_json(&path, &object)?;
+        written += 1;
+    }
+    Ok(written)
 }
 
 pub fn sync_scheduler(client: &Client) -> Result<String, ApiError> {

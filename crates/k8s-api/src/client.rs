@@ -32,6 +32,19 @@ pub struct Client {
     pub key_pem: String,
 }
 
+static SERVER_OVERRIDE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static REQUEST_TIMEOUT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+
+/// `kubectl --server`: use this apiserver instead of the kubeconfig's.
+pub fn set_server_override(server: &str) {
+    let _ = SERVER_OVERRIDE.set(server.to_string());
+}
+
+/// `kubectl --request-timeout`: replaces every per-request timeout.
+pub fn set_request_timeout(timeout: Duration) {
+    let _ = REQUEST_TIMEOUT.set(timeout);
+}
+
 fn pick_healthy_endpoint(primary: SocketAddr) -> SocketAddr {
     let Ok(raw) = std::env::var("PERTISK_APISERVER_ENDPOINTS") else {
         return primary;
@@ -70,8 +83,14 @@ impl Client {
         let text = std::fs::read_to_string(path).map_err(|err| {
             ApiError::message(format!("read {}: {err}", path.display()))
         })?;
-        let config = Kubeconfig::parse_with_context(&text, context)?;
-        let addr = pick_healthy_endpoint(config.socket_addr()?);
+        let mut config = Kubeconfig::parse_with_context(&text, context)?;
+        let addr = match SERVER_OVERRIDE.get() {
+            Some(server) => {
+                config.server = server.clone();
+                config.socket_addr()?
+            }
+            None => pick_healthy_endpoint(config.socket_addr()?),
+        };
         Ok(Self {
             addr,
             server_name: config.server_name(),
@@ -207,6 +226,7 @@ impl Client {
         headers: &[(&str, &str)],
         timeout: Duration,
     ) -> Result<(u16, Vec<u8>), ApiError> {
+        let timeout = REQUEST_TIMEOUT.get().copied().unwrap_or(timeout);
         let client = self.clone();
         let method = method.to_string();
         let path = path.to_string();
@@ -310,6 +330,60 @@ impl Client {
             crate::exec::exec_query_options(command, container, stdin, tty)
         );
         self.open_exec_streams(&path, protocol)
+    }
+
+    /// `kubectl exec -i[t]`: stream local stdin to a live process and copy its
+    /// output as it arrives. Returns the remote exit code.
+    pub fn exec_pod_streaming(
+        &self,
+        namespace: &str,
+        name: &str,
+        container: Option<&str>,
+        command: &[String],
+        protocol: &str,
+        tty: bool,
+        size: (u16, u16),
+    ) -> Result<u8, ApiError> {
+        let path = format!(
+            "/api/v1/namespaces/{namespace}/pods/{name}/exec?{}",
+            crate::exec::exec_query_options(command, container, true, tty)
+        );
+        install_crypto();
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in load_certs(&self.ca_pem)? {
+            roots.add(cert).map_err(ApiError::message)?;
+        }
+        let mut tls = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(load_certs(&self.cert_pem)?, load_key(&self.key_pem)?)
+            .map_err(ApiError::message)?;
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Option<Vec<u8>>>();
+        std::thread::spawn(move || {
+            let mut stdin = std::io::stdin().lock();
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                match std::io::Read::read(&mut stdin, &mut buf) {
+                    Ok(0) | Err(_) => {
+                        let _ = tx.send(None);
+                        return;
+                    }
+                    Ok(n) => {
+                        if tx.send(Some(buf[..n].to_vec())).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(ApiError::message)?;
+        let addr = self.addr;
+        let server_name = self.server_name.clone();
+        let protocol = protocol.to_string();
+        runtime.block_on(exec_live(addr, &server_name, tls, &path, &protocol, size, rx))
     }
 
     pub fn attach_pod(
@@ -1039,6 +1113,177 @@ async fn exec_channels(
         code: close.first().copied().unwrap_or(1),
         resize: String::from_utf8_lossy(&resize).into_owned(),
     })
+}
+
+const STDIN_POST_MAX: usize = 1024 * 1024;
+
+async fn exec_live(
+    addr: SocketAddr,
+    server_name: &str,
+    tls: rustls::ClientConfig,
+    path: &str,
+    protocol: &str,
+    (width, height): (u16, u16),
+    mut input: tokio::sync::mpsc::UnboundedReceiver<Option<Vec<u8>>>,
+) -> Result<u8, ApiError> {
+    use std::io::Write;
+    let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse().expect("unspecified"))
+        .map_err(|err| ApiError::Unreachable(err.to_string()))?;
+    let crypto = QuicClientConfig::try_from(tls).map_err(ApiError::message)?;
+    endpoint.set_default_client_config(quic_client_config(crypto));
+    let connection = endpoint
+        .connect(addr, server_name)
+        .map_err(|err| ApiError::Unreachable(err.to_string()))?
+        .await
+        .map_err(|err| ApiError::Unreachable(err.to_string()))?;
+    let (mut driver, mut send_request) = h3::client::new(h3_quinn::Connection::new(connection))
+        .await
+        .map_err(ApiError::message)?;
+    let drive = async move { futures::future::poll_fn(|cx| driver.poll_close(cx)).await };
+    let mut drive = std::pin::pin!(drive);
+    let headers = [
+        (crate::exec::PROTOCOL_HEADER, protocol),
+        ("content-type", "application/octet-stream"),
+    ];
+    let joiner = if path.contains('?') { "&" } else { "?" };
+    let (_, body) = channel_round(
+        &mut send_request,
+        &mut drive,
+        server_name,
+        "POST",
+        &format!("{path}{joiner}stream=open"),
+        b"",
+        &headers,
+    )
+    .await?;
+    let session = String::from_utf8_lossy(&body).trim().to_string();
+    let base = format!("{path}{joiner}session={session}");
+    let stream_path = |stream: k8s_transport::CommandStream| format!("{base}&stream={}", stream.id());
+    let resize = format!(r#"{{"width":{width},"height":{height}}}"#);
+    channel_round(
+        &mut send_request,
+        &mut drive,
+        server_name,
+        "POST",
+        &stream_path(k8s_transport::CommandStream::Resize),
+        resize.as_bytes(),
+        &headers,
+    )
+    .await?;
+    // The first stdin POST starts the process.
+    let stdin_path = stream_path(k8s_transport::CommandStream::StdIn);
+    channel_round(&mut send_request, &mut drive, server_name, "POST", &stdin_path, b"", &headers).await?;
+    let stdout_path = stream_path(k8s_transport::CommandStream::StdOut);
+    let stderr_path = stream_path(k8s_transport::CommandStream::StdErr);
+    let mut input_open = true;
+    let mut idle = Duration::from_millis(10);
+    loop {
+        let mut active = false;
+        if input_open {
+            let mut chunk = Vec::new();
+            let mut eof = false;
+            while chunk.len() < STDIN_POST_MAX {
+                match input.try_recv() {
+                    Ok(Some(bytes)) => chunk.extend_from_slice(&bytes),
+                    Ok(None) | Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                        eof = true;
+                        break;
+                    }
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                }
+            }
+            if !chunk.is_empty() {
+                active = true;
+                channel_round(&mut send_request, &mut drive, server_name, "POST", &stdin_path, &chunk, &headers)
+                    .await?;
+            }
+            if eof {
+                input_open = false;
+                channel_round(
+                    &mut send_request,
+                    &mut drive,
+                    server_name,
+                    "POST",
+                    &format!("{stdin_path}&eof=true"),
+                    b"",
+                    &headers,
+                )
+                .await?;
+            }
+        }
+        let (status, out) =
+            channel_round(&mut send_request, &mut drive, server_name, "GET", &stdout_path, b"", &headers).await?;
+        let (_, err) =
+            channel_round(&mut send_request, &mut drive, server_name, "GET", &stderr_path, b"", &headers).await?;
+        if !out.is_empty() {
+            active = true;
+            let mut stdout = std::io::stdout().lock();
+            let _ = stdout.write_all(&out);
+            let _ = stdout.flush();
+        }
+        if !err.is_empty() {
+            active = true;
+            let mut stderr = std::io::stderr().lock();
+            let _ = stderr.write_all(&err);
+            let _ = stderr.flush();
+        }
+        if status == 204 {
+            break;
+        }
+        if active {
+            idle = Duration::from_millis(10);
+            continue;
+        }
+        if input_open {
+            // Wake early when the user types instead of sleeping the full idle interval.
+            if let Ok(next) = tokio::time::timeout(idle, input.recv()).await {
+                match next {
+                    Some(Some(bytes)) => {
+                        channel_round(
+                            &mut send_request,
+                            &mut drive,
+                            server_name,
+                            "POST",
+                            &stdin_path,
+                            &bytes,
+                            &headers,
+                        )
+                        .await?;
+                    }
+                    Some(None) | None => {
+                        input_open = false;
+                        channel_round(
+                            &mut send_request,
+                            &mut drive,
+                            server_name,
+                            "POST",
+                            &format!("{stdin_path}&eof=true"),
+                            b"",
+                            &headers,
+                        )
+                        .await?;
+                    }
+                }
+                idle = Duration::from_millis(10);
+                continue;
+            }
+        } else {
+            tokio::time::sleep(idle).await;
+        }
+        idle = (idle * 2).min(Duration::from_millis(200));
+    }
+    let (_, close) = channel_round(
+        &mut send_request,
+        &mut drive,
+        server_name,
+        "GET",
+        &stream_path(k8s_transport::CommandStream::Close),
+        b"",
+        &headers,
+    )
+    .await?;
+    close_endpoint(&endpoint, b"done").await;
+    Ok(close.first().copied().unwrap_or(1))
 }
 
 async fn channel_round(

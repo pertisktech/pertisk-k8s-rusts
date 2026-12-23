@@ -194,6 +194,13 @@ impl ChannelSession {
     pub fn set_resize(&self, text: String) {
         *self.resize.lock().unwrap_or_else(|err| err.into_inner()) = text;
     }
+
+    /// (width, height) from the last resize message.
+    pub fn terminal_size(&self) -> Option<(u16, u16)> {
+        let text = self.resize.lock().unwrap_or_else(|err| err.into_inner()).clone();
+        let (w, h) = text.split_once('x')?;
+        Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+    }
 }
 
 pub fn exec_channel(query: &str) -> Result<ExecChannel, String> {

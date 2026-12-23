@@ -15,6 +15,15 @@ struct Cli {
     /// Global so IDE/tooling forms like `kubectl exec --context NAME ...` parse.
     #[arg(long, global = true)]
     context: Option<String>,
+    /// API server address (`https://host:port`), overriding the kubeconfig cluster.
+    #[arg(short = 's', long, global = true)]
+    server: Option<String>,
+    /// Per-request timeout (`30s`, `1m`); `0` keeps the built-in timeouts.
+    #[arg(long = "request-timeout", global = true)]
+    request_timeout: Option<String>,
+    /// Log verbosity (accepted for kubectl compatibility).
+    #[arg(short = 'v', long = "v", global = true, hide = true)]
+    verbosity: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -23,10 +32,9 @@ struct Cli {
 enum Command {
     /// Print the kubectl and API release versions.
     Version,
-    /// List or describe objects.
+    /// List or describe objects: `TYPE[,TYPE]`, `TYPE NAME…` or `TYPE/NAME…`.
     Get {
-        resource: String,
-        name: Option<String>,
+        targets: Vec<String>,
         #[arg(short = 'n', long, default_value = "default")]
         namespace: String,
         /// List namespaced objects in every namespace.
@@ -35,48 +43,124 @@ enum Command {
         /// Watch for changes over an HTTP/3 watch stream.
         #[arg(short = 'w', long)]
         watch: bool,
+        /// wide, json, yaml, name or jsonpath=TEMPLATE.
         #[arg(short = 'o', long)]
         output: Option<String>,
+        #[arg(short = 'l', long)]
+        selector: Option<String>,
+        #[arg(long = "field-selector")]
+        field_selector: Option<String>,
+        #[arg(long = "no-headers")]
+        no_headers: bool,
+        #[arg(long = "ignore-not-found", num_args = 0..=1, require_equals = true,
+              default_missing_value = "true", default_value_t = false, action = clap::ArgAction::Set)]
+        ignore_not_found: bool,
+        /// GET this API path and print the response body.
+        #[arg(long)]
+        raw: Option<String>,
     },
     /// Display CPU and memory usage for nodes or pods.
     Top {
         resource: String,
+        name: Option<String>,
         #[arg(short = 'n', long, default_value = "default")]
         namespace: String,
         #[arg(short = 'A', long = "all-namespaces")]
         all_namespaces: bool,
+        #[arg(long = "no-headers")]
+        no_headers: bool,
     },
-    /// Scale a Deployment or StatefulSet.
+    /// Scale a Deployment or StatefulSet (`TYPE NAME` or `TYPE/NAME`).
     Scale {
         resource: String,
-        name: String,
+        name: Option<String>,
         #[arg(short = 'n', long, default_value = "default")]
         namespace: String,
         #[arg(long)]
         replicas: u64,
+    },
+    /// Wait for a condition on one or more resources.
+    Wait {
+        targets: Vec<String>,
+        #[arg(short = 'n', long, default_value = "default")]
+        namespace: String,
+        #[arg(short = 'A', long = "all-namespaces")]
+        all_namespaces: bool,
+        #[arg(short = 'l', long)]
+        selector: Option<String>,
+        #[arg(long)]
+        all: bool,
+        /// delete, condition=NAME[=VALUE] or jsonpath={…}[=VALUE].
+        #[arg(long = "for")]
+        for_: String,
+        #[arg(long, default_value = "30s")]
+        timeout: String,
+    },
+    /// Cordon a node and evict its pods.
+    Drain {
+        node: String,
+        #[arg(long = "ignore-daemonsets")]
+        ignore_daemonsets: bool,
+        #[arg(long = "delete-emptydir-data", alias = "delete-local-data")]
+        delete_emptydir_data: bool,
+        #[arg(long)]
+        force: bool,
+        /// Seconds each pod gets to terminate; negative uses the pod's own value.
+        #[arg(long = "grace-period", default_value_t = -1, allow_negative_numbers = true)]
+        grace_period: i64,
+        /// Give up after this long (`0` waits forever).
+        #[arg(long, default_value = "0")]
+        timeout: String,
+        #[arg(long = "disable-eviction")]
+        disable_eviction: bool,
+        #[arg(long = "pod-selector")]
+        pod_selector: Option<String>,
+    },
+    /// Approve or deny certificate signing requests.
+    Certificate {
+        #[command(subcommand)]
+        action: CertificateCommand,
+    },
+    /// Add or remove node taints: `KEY[=VALUE]:EFFECT`, `KEY[:EFFECT]-`.
+    Taint {
+        /// `nodes NAME… SPEC…`, `node/NAME SPEC…`, or `nodes --all SPEC…`.
+        #[arg(required = true)]
+        args: Vec<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(short = 'l', long)]
+        selector: Option<String>,
+        #[arg(long)]
+        overwrite: bool,
+    },
+    /// Set fields on workloads.
+    Set {
+        #[command(subcommand)]
+        action: SetCommand,
     },
     /// Manage rollout of a workload (restart, status).
     Rollout {
         #[command(subcommand)]
         action: RolloutCommand,
     },
-    /// Update labels on a resource.
+    /// Update labels on a resource: `TYPE NAME KEY=VAL… KEY-…` or `TYPE/NAME …`.
     Label {
-        resource: String,
-        name: String,
+        #[arg(required = true)]
+        args: Vec<String>,
         #[arg(short = 'n', long, default_value = "default")]
         namespace: String,
-        #[arg(required = true)]
-        labels: Vec<String>,
+        /// Existing values are always replaced; accepted for kubectl compatibility.
+        #[arg(long)]
+        overwrite: bool,
     },
-    /// Update annotations on a resource.
+    /// Update annotations on a resource: `TYPE NAME KEY=VAL… KEY-…` or `TYPE/NAME …`.
     Annotate {
-        resource: String,
-        name: String,
+        #[arg(required = true)]
+        args: Vec<String>,
         #[arg(short = 'n', long, default_value = "default")]
         namespace: String,
-        #[arg(required = true)]
-        annotations: Vec<String>,
+        #[arg(long)]
+        overwrite: bool,
     },
     /// Create and run a particular image in a pod.
     Run {
@@ -115,10 +199,13 @@ enum Command {
     Config { action: String },
     /// Inspect authentication (whoami).
     Auth { action: String },
-    /// Create or replace an object from a YAML file or HTTP/HTTPS URL.
+    /// Create or replace objects from a YAML file, HTTP/HTTPS URL, or `-` for stdin.
     Apply {
         #[arg(short = 'f', long)]
         filename: PathBuf,
+        /// Accepted for kubectl compatibility; the server validates objects.
+        #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+        validate: Option<String>,
     },
     /// Patch a resource using JSON Patch, merge patch, or strategic merge patch.
     Patch {
@@ -131,14 +218,35 @@ enum Command {
         #[arg(short = 'p', long = "patch")]
         patch: String,
     },
-    /// Delete an object by resource/name or from a YAML file.
+    /// Delete objects: `TYPE NAME…`, `TYPE/NAME…`, `TYPE -l SEL`, `TYPE --all`, or `-f FILE`.
     Delete {
-        resource: Option<String>,
-        name: Option<String>,
+        targets: Vec<String>,
         #[arg(short = 'n', long, default_value = "default")]
         namespace: String,
+        #[arg(short = 'A', long = "all-namespaces")]
+        all_namespaces: bool,
         #[arg(short = 'f', long)]
         filename: Option<PathBuf>,
+        #[arg(short = 'l', long)]
+        selector: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long = "ignore-not-found", num_args = 0..=1, require_equals = true,
+              default_missing_value = "true", default_value_t = false, action = clap::ArgAction::Set)]
+        ignore_not_found: bool,
+        /// Wait for the objects to be gone before returning.
+        #[arg(long, num_args = 0..=1, require_equals = true,
+              default_missing_value = "true", default_value_t = true, action = clap::ArgAction::Set)]
+        wait: bool,
+        #[arg(long)]
+        timeout: Option<String>,
+        #[arg(long = "grace-period", default_value_t = -1, allow_negative_numbers = true)]
+        grace_period: i64,
+        #[arg(long)]
+        force: bool,
+        /// Same as --grace-period=1.
+        #[arg(long)]
+        now: bool,
     },
     /// Show details of a specific resource.
     Describe {
@@ -203,10 +311,10 @@ enum Command {
         /// Container name. Defaults to the only container, or the first container when unset.
         #[arg(short = 'c', long)]
         container: Option<String>,
-        /// Pass stdin to the container (accepted for kubectl compatibility).
+        /// Stream local stdin to the container.
         #[arg(short = 'i', long = "stdin", default_value_t = false)]
         stdin: bool,
-        /// Allocate a TTY (accepted for kubectl compatibility).
+        /// Allocate a TTY; the local terminal is put in raw mode.
         #[arg(short = 't', long = "tty", default_value_t = false)]
         tty: bool,
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
@@ -254,6 +362,41 @@ enum RolloutCommand {
         name: Option<String>,
         #[arg(short = 'n', long, default_value = "default")]
         namespace: String,
+        /// Keep polling until the rollout finishes.
+        #[arg(short = 'w', long, num_args = 0..=1, require_equals = true,
+              default_missing_value = "true", default_value_t = true, action = clap::ArgAction::Set)]
+        watch: bool,
+        #[arg(long, default_value = "0")]
+        timeout: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum CertificateCommand {
+    Approve {
+        #[arg(required = true)]
+        names: Vec<String>,
+        #[arg(long)]
+        force: bool,
+    },
+    Deny {
+        #[arg(required = true)]
+        names: Vec<String>,
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SetCommand {
+    /// `set env TYPE/NAME [-c CONTAINER] KEY=VALUE… KEY-…`.
+    Env {
+        #[arg(required = true)]
+        args: Vec<String>,
+        #[arg(short = 'n', long, default_value = "default")]
+        namespace: String,
+        #[arg(short = 'c', long = "containers")]
+        containers: Option<String>,
     },
 }
 
@@ -295,6 +438,16 @@ fn main() {
     // `kubectl -n kube-system exec ...` so -n is not rejected as an unknown top-level flag.
     let args = hoist_global_flags(args);
     let cli = Cli::parse_from(std::iter::once(String::from("kubectl")).chain(args));
+    if let Some(server) = cli.server.as_deref().filter(|s| !s.is_empty()) {
+        k8s_api::set_server_override(server);
+    }
+    if let Some(raw) = cli.request_timeout.as_deref() {
+        match k8s_api::kubectl_ops::parse_duration(raw) {
+            Ok(Some(timeout)) => k8s_api::set_request_timeout(timeout),
+            Ok(None) => {}
+            Err(err) => fail(err),
+        }
+    }
     let kubeconfig = cli
         .kubeconfig
         .or_else(resolve_kubeconfig_env)
@@ -316,37 +469,148 @@ fn main() {
             return;
         }
         Command::Get {
-            resource,
-            name,
+            targets,
             namespace,
             all_namespaces,
             watch,
             output,
+            selector,
+            field_selector,
+            no_headers,
+            ignore_not_found,
+            raw,
         } => {
+            if let Some(path) = raw {
+                match k8s_api::kubectl_ops::get_raw(&kubeconfig, &path) {
+                    Ok(body) => {
+                        let _ = std::io::stdout().write_all(&body);
+                        return;
+                    }
+                    Err(err) => fail(err),
+                }
+            }
             let namespace = if all_namespaces { "" } else { namespace.as_str() };
             if watch {
+                let resource = targets.first().cloned().unwrap_or_default();
                 if let Err(err) = k8s_api::watch_get(&kubeconfig, &resource, namespace, output.as_deref()) {
-                    eprintln!("kubectl: {err}");
-                    std::process::exit(1);
+                    fail(err);
                 }
                 return;
             }
-            k8s_api::get_with_output(&kubeconfig, &resource, namespace, name.as_deref(), output.as_deref())
+            k8s_api::kubectl_ops::get(
+                &kubeconfig,
+                &k8s_api::kubectl_ops::GetOptions {
+                    targets: &targets,
+                    namespace,
+                    output: output.as_deref(),
+                    selector: selector.as_deref(),
+                    field_selector: field_selector.as_deref(),
+                    no_headers,
+                    ignore_not_found,
+                },
+            )
         }
         Command::Top {
             resource,
+            name,
             namespace,
             all_namespaces,
+            no_headers,
         } => {
             let ns = if all_namespaces { None } else { Some(namespace.as_str()) };
-            k8s_api::top(&kubeconfig, &resource, ns)
+            let (resource, name) = split_type_name(&resource, name);
+            k8s_api::top(&kubeconfig, &resource, name.as_deref(), ns, no_headers)
         }
         Command::Scale {
             resource,
             name,
             namespace,
             replicas,
-        } => k8s_api::scale(&kubeconfig, &resource, &namespace, &name, replicas),
+        } => match split_type_name(&resource, name) {
+            (resource, Some(name)) => k8s_api::scale(&kubeconfig, &resource, &namespace, &name, replicas),
+            _ => Err(k8s_api::ApiError::message("expected <resource>/<name> or <resource> <name>")),
+        },
+        Command::Wait {
+            targets,
+            namespace,
+            all_namespaces,
+            selector,
+            all,
+            for_,
+            timeout,
+        } => k8s_api::kubectl_ops::WaitFor::parse(&for_).and_then(|condition| {
+            let timeout = k8s_api::kubectl_ops::parse_duration(&timeout)?
+                .unwrap_or(Duration::from_secs(7 * 24 * 3600));
+            let namespace = if all_namespaces { "" } else { namespace.as_str() };
+            k8s_api::kubectl_ops::wait(
+                &kubeconfig,
+                &k8s_api::kubectl_ops::WaitOptions {
+                    targets: &targets,
+                    namespace,
+                    selector: selector.as_deref(),
+                    all,
+                    condition: &condition,
+                    timeout,
+                },
+            )
+        }),
+        Command::Drain {
+            node,
+            ignore_daemonsets,
+            delete_emptydir_data,
+            force,
+            grace_period,
+            timeout,
+            disable_eviction,
+            pod_selector,
+        } => k8s_api::kubectl_ops::parse_duration(&timeout).and_then(|timeout| {
+            let node = node.strip_prefix("node/").or_else(|| node.strip_prefix("nodes/")).unwrap_or(&node);
+            k8s_api::kubectl_ops::drain(
+                &kubeconfig,
+                node,
+                &k8s_api::kubectl_ops::DrainOptions {
+                    ignore_daemonsets,
+                    delete_emptydir_data,
+                    force,
+                    grace_period: (grace_period >= 0).then_some(grace_period),
+                    timeout,
+                    disable_eviction,
+                    pod_selector,
+                },
+            )
+        }),
+        Command::Certificate { action } => match action {
+            CertificateCommand::Approve { names, force } => {
+                k8s_api::kubectl_ops::certificate(&kubeconfig, true, &names, force)
+            }
+            CertificateCommand::Deny { names, force } => {
+                k8s_api::kubectl_ops::certificate(&kubeconfig, false, &names, force)
+            }
+        },
+        Command::Taint {
+            args,
+            all,
+            selector,
+            overwrite,
+        } => taint_args(&args).and_then(|(nodes, specs)| {
+            k8s_api::kubectl_ops::taint(&kubeconfig, &nodes, all, selector.as_deref(), &specs, overwrite)
+        }),
+        Command::Set { action } => match action {
+            SetCommand::Env {
+                args,
+                namespace,
+                containers,
+            } => {
+                let split = args.iter().position(|a| a.contains('=') || a.ends_with('-')).unwrap_or(args.len());
+                k8s_api::kubectl_ops::set_env(
+                    &kubeconfig,
+                    &args[..split],
+                    &namespace,
+                    containers.as_deref(),
+                    &args[split..],
+                )
+            }
+        },
         Command::Rollout { action } => match action {
             RolloutCommand::Restart {
                 resource,
@@ -365,35 +629,35 @@ fn main() {
                 resource,
                 name,
                 namespace,
-            } => match name.or_else(|| resource.split_once('/').map(|(_, n)| n.to_string())) {
-                Some(nm) => {
-                    let res = resource.split('/').next().unwrap_or(&resource);
-                    k8s_api::rollout_status(&kubeconfig, res, &namespace, &nm)
-                }
-                None => Err(k8s_api::ApiError::message(
+                watch,
+                timeout,
+            } => match split_type_name(&resource, name) {
+                (res, Some(nm)) => k8s_api::kubectl_ops::parse_duration(&timeout).and_then(|timeout| {
+                    k8s_api::rollout_status(&kubeconfig, &res, &namespace, &nm, watch, timeout)
+                }),
+                _ => Err(k8s_api::ApiError::message(
                     "expected <resource>/<name> or <resource> <name>",
                 )),
             },
         },
         Command::Label {
-            resource,
-            name,
+            args,
             namespace,
-            labels,
-        } => k8s_api::label_or_annotate(&kubeconfig, &resource, &namespace, &name, "labels", &labels),
+            overwrite: _,
+        } => label_args(&args).and_then(|(objects, updates)| {
+            each_object(&objects, |res, name| {
+                k8s_api::label_or_annotate(&kubeconfig, res, &namespace, name, "labels", &updates)
+            })
+        }),
         Command::Annotate {
-            resource,
-            name,
+            args,
             namespace,
-            annotations,
-        } => k8s_api::label_or_annotate(
-            &kubeconfig,
-            &resource,
-            &namespace,
-            &name,
-            "annotations",
-            &annotations,
-        ),
+            overwrite: _,
+        } => label_args(&args).and_then(|(objects, updates)| {
+            each_object(&objects, |res, name| {
+                k8s_api::label_or_annotate(&kubeconfig, res, &namespace, name, "annotations", &updates)
+            })
+        }),
         Command::Run {
             name,
             image,
@@ -426,7 +690,7 @@ fn main() {
             "whoami" => k8s_api::auth_whoami(&kubeconfig),
             other => Err(k8s_api::ApiError::message(format!("unsupported auth subcommand: {other}"))),
         },
-        Command::Apply { filename } => k8s_api::apply_file(&kubeconfig, &filename),
+        Command::Apply { filename, validate: _ } => k8s_api::apply_file(&kubeconfig, &filename),
         Command::Patch {
             resource,
             name,
@@ -435,18 +699,43 @@ fn main() {
             patch,
         } => k8s_api::patch_resource(&kubeconfig, &resource, &namespace, &name, &patch_type, &patch),
         Command::Delete {
-            resource,
-            name,
+            targets,
             namespace,
+            all_namespaces,
             filename,
-        } => match (filename, resource, name) {
-            (Some(file), _, _) => k8s_api::delete_file(&kubeconfig, &file),
-            (None, Some(resource), Some(name)) => {
-                k8s_api::delete(&kubeconfig, &resource, &namespace, &name)
-            }
-            _ => Err(k8s_api::ApiError::message(
-                "delete requires either -f <file> or <resource> <name>",
-            )),
+            selector,
+            all,
+            ignore_not_found,
+            wait,
+            timeout,
+            grace_period,
+            force,
+            now,
+        } => match filename {
+            Some(file) => k8s_api::delete_file(&kubeconfig, &file, ignore_not_found),
+            None => timeout
+                .as_deref()
+                .map(k8s_api::kubectl_ops::parse_duration)
+                .transpose()
+                .map(Option::flatten)
+                .and_then(|timeout| {
+                    let grace = if now { 1 } else { grace_period };
+                    let namespace = if all_namespaces { "" } else { namespace.as_str() };
+                    k8s_api::kubectl_ops::delete(
+                        &kubeconfig,
+                        &k8s_api::kubectl_ops::DeleteOptions {
+                            targets: &targets,
+                            namespace,
+                            selector: selector.as_deref(),
+                            all,
+                            ignore_not_found,
+                            wait,
+                            timeout,
+                            grace_period: (grace >= 0).then_some(grace),
+                            force,
+                        },
+                    )
+                }),
         },
         Command::Describe {
             resource,
@@ -510,7 +799,11 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-            let pod = pod.strip_prefix("pod/").or_else(|| pod.strip_prefix("pods/")).unwrap_or(&pod);
+            let pod = match k8s_api::kubectl_ops::workload_pod(&kubeconfig, &namespace, &pod) {
+                Ok(pod) => pod,
+                Err(err) => fail(err),
+            };
+            let pod = pod.as_str();
             if follow {
                 let mut stdout = std::io::stdout();
                 let result = client.follow_pod_logs(&namespace, pod, &query, |chunk| {
@@ -562,13 +855,34 @@ fn main() {
                     std::process::exit(1);
                 }
             };
+            let pod = match k8s_api::kubectl_ops::workload_pod(&kubeconfig, &namespace, &pod) {
+                Ok(pod) => pod,
+                Err(err) => fail(err),
+            };
+            if stdin || tty {
+                let raw = (tty && stdin && terminal::is_tty(0)).then(terminal::RawMode::enable).flatten();
+                let result = client.exec_pod_streaming(
+                    &namespace,
+                    &pod,
+                    container.as_deref(),
+                    &command,
+                    k8s_api::native_exec_protocol(),
+                    tty,
+                    terminal::size(),
+                );
+                drop(raw);
+                match result {
+                    Ok(code) => std::process::exit(code.into()),
+                    Err(err) => fail(err),
+                }
+            }
             match client.exec_pod_in_container_opts(
                 &namespace,
                 &pod,
                 container.as_deref(),
                 &command,
                 k8s_api::native_exec_protocol(),
-                stdin || tty,
+                false,
                 tty,
             ) {
                 Ok(output) => {
@@ -673,10 +987,148 @@ fn main() {
         }
     };
     match result {
+        Ok(text) if text.is_empty() => {}
         Ok(text) => println!("{text}"),
-        Err(err) => {
-            eprintln!("kubectl: {err}");
-            std::process::exit(1);
+        Err(err) => fail(err),
+    }
+}
+
+/// Print like upstream (`Error from server (NotFound): …`) and exit 1.
+fn fail(err: k8s_api::ApiError) -> ! {
+    match &err {
+        k8s_api::ApiError::Status { code, body } => {
+            let status: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+            let message = status["message"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| body.trim().to_string());
+            let reason = status["reason"].as_str().map(str::to_string).unwrap_or_else(|| match code {
+                400 => "BadRequest".into(),
+                401 => "Unauthorized".into(),
+                403 => "Forbidden".into(),
+                404 => "NotFound".into(),
+                409 => "Conflict".into(),
+                422 => "Invalid".into(),
+                _ => format!("HTTP {code}"),
+            });
+            eprintln!("Error from server ({reason}): {message}");
+        }
+        other => eprintln!("error: {other}"),
+    }
+    std::process::exit(1);
+}
+
+/// `TYPE NAME` or `TYPE/NAME` → (TYPE, NAME).
+fn split_type_name(resource: &str, name: Option<String>) -> (String, Option<String>) {
+    match (name, resource.split_once('/')) {
+        (Some(name), _) => (resource.to_string(), Some(name)),
+        (None, Some((kind, name))) => (kind.to_string(), Some(name.to_string())),
+        (None, None) => (resource.to_string(), None),
+    }
+}
+
+fn is_update(arg: &str) -> bool {
+    arg.contains('=') || arg.ends_with('-')
+}
+
+/// `label TYPE NAME… UPDATES` / `label TYPE/NAME… UPDATES` → ([(type, name)], updates).
+fn label_args(args: &[String]) -> Result<(Vec<(String, String)>, Vec<String>), k8s_api::ApiError> {
+    let split = args.iter().position(|a| is_update(a)).unwrap_or(args.len());
+    let (objects, updates) = args.split_at(split);
+    if updates.is_empty() {
+        return Err(k8s_api::ApiError::message("at least one label update is required"));
+    }
+    let targets = k8s_api::kubectl_ops::parse_targets(objects)?;
+    let objects = targets
+        .into_iter()
+        .map(|t| {
+            t.name
+                .map(|name| (t.kind.clone(), name))
+                .ok_or_else(|| k8s_api::ApiError::message(format!("a name is required for {}", t.kind)))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((objects, updates.to_vec()))
+}
+
+fn each_object(
+    objects: &[(String, String)],
+    mut f: impl FnMut(&str, &str) -> Result<String, k8s_api::ApiError>,
+) -> Result<String, k8s_api::ApiError> {
+    let mut lines = Vec::new();
+    for (kind, name) in objects {
+        lines.push(f(kind, name)?);
+    }
+    Ok(lines.join("\n"))
+}
+
+/// `taint nodes A B SPEC…` / `taint node/A SPEC…` / `taint nodes --all SPEC…`.
+fn taint_args(
+    args: &[String],
+) -> Result<(Vec<String>, Vec<k8s_api::kubectl_ops::TaintSpec>), k8s_api::ApiError> {
+    use k8s_api::kubectl_ops::TaintSpec;
+    let split = args
+        .iter()
+        .position(|a| !a.contains('/') && TaintSpec::looks_like_spec(a))
+        .unwrap_or(args.len());
+    let (objects, specs) = args.split_at(split);
+    let mut nodes = Vec::new();
+    match objects.first() {
+        Some(first) if first.contains('/') => {
+            for obj in objects {
+                let (kind, name) = obj.split_once('/').unwrap_or(("node", obj));
+                if !matches!(kind, "node" | "nodes" | "no") {
+                    return Err(k8s_api::ApiError::message(format!("taint only applies to nodes, not {kind}")));
+                }
+                nodes.push(name.to_string());
+            }
+        }
+        Some(kind) if matches!(kind.as_str(), "node" | "nodes" | "no") => nodes.extend(objects[1..].iter().cloned()),
+        Some(kind) => return Err(k8s_api::ApiError::message(format!("taint only applies to nodes, not {kind}"))),
+        None => return Err(k8s_api::ApiError::message("expected `taint nodes NAME KEY=VALUE:EFFECT`")),
+    }
+    let specs = specs.iter().map(|s| TaintSpec::parse(s)).collect::<Result<Vec<_>, _>>()?;
+    Ok((nodes, specs))
+}
+
+mod terminal {
+    pub fn is_tty(fd: i32) -> bool {
+        unsafe { libc::isatty(fd) == 1 }
+    }
+
+    /// (width, height) of the controlling terminal, 80x24 when unknown.
+    pub fn size() -> (u16, u16) {
+        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        for fd in [1, 0, 2] {
+            if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0 {
+                return (ws.ws_col, ws.ws_row);
+            }
+        }
+        (80, 24)
+    }
+
+    /// Restores the saved termios when dropped.
+    pub struct RawMode(libc::termios);
+
+    impl RawMode {
+        pub fn enable() -> Option<Self> {
+            let mut saved: libc::termios = unsafe { std::mem::zeroed() };
+            if unsafe { libc::tcgetattr(0, &mut saved) } != 0 {
+                return None;
+            }
+            let mut raw = saved;
+            unsafe {
+                libc::cfmakeraw(&mut raw);
+                libc::tcsetattr(0, libc::TCSANOW, &raw);
+            }
+            Some(Self(saved))
+        }
+    }
+
+    impl Drop for RawMode {
+        fn drop(&mut self) {
+            unsafe {
+                libc::tcsetattr(0, libc::TCSANOW, &self.0);
+            }
         }
     }
 }
@@ -1050,6 +1502,11 @@ fn hoist_global_flags(args: Vec<String>) -> Vec<String> {
         "port-forward",
         "exec",
         "debug",
+        "wait",
+        "drain",
+        "certificate",
+        "taint",
+        "set",
         "help",
     ];
     let Some(cmd_idx) = args.iter().position(|a| COMMANDS.contains(&a.as_str())) else {

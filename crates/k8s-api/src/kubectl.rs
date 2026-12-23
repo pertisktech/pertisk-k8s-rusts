@@ -192,6 +192,8 @@ pub fn rollout_status(
     resource: &str,
     namespace: &str,
     name: &str,
+    watch: bool,
+    timeout: Option<Duration>,
 ) -> Result<String, ApiError> {
     let client = Client::from_kubeconfig_file(kubeconfig)?;
     let (plural, api_prefix, namespaced) = resolve_resource(resource)?;
@@ -200,29 +202,95 @@ pub fn rollout_status(
     } else {
         format!("{api_prefix}/{plural}/{name}")
     };
-    let object = client.get_json(&path)?;
-    let kind = object["kind"].as_str().unwrap_or(resource);
-    let (desired, ready) = if kind == "DaemonSet" {
-        (
-            object["status"]["desiredNumberScheduled"]
-                .as_u64()
-                .or_else(|| object["status"]["updatedNumberScheduled"].as_u64())
-                .unwrap_or(1),
-            object["status"]["numberReady"]
-                .as_u64()
-                .or_else(|| object["status"]["numberAvailable"].as_u64())
-                .unwrap_or(0),
-        )
-    } else {
-        (
-            object["spec"]["replicas"].as_u64().unwrap_or(1),
-            object["status"]["readyReplicas"].as_u64().unwrap_or(0),
-        )
-    };
-    if ready >= desired {
-        Ok(format!("{kind} \"{name}\" successfully rolled out ({ready}/{desired} ready)"))
-    } else {
-        Ok(format!("Waiting for {kind} \"{name}\" rollout to finish: {ready} of {desired} replicas ready"))
+    let deadline = timeout.map(|t| std::time::Instant::now() + t);
+    let mut last = String::new();
+    loop {
+        let object = client.get_json(&path)?;
+        let (done, message) = rollout_progress(&object, name);
+        if done || !watch {
+            return Ok(message);
+        }
+        if message != last {
+            println!("{message}");
+            last = message;
+        }
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return Err(ApiError::message("timed out waiting for the condition"));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// Upstream's rollout status checks; counters the controller omits fall back to ready counts.
+fn rollout_progress(object: &Value, name: &str) -> (bool, String) {
+    let kind = object["kind"].as_str().unwrap_or("");
+    let status = &object["status"];
+    let count = |key: &str| status[key].as_u64();
+    let lower = kind.to_ascii_lowercase();
+    let generation = object["metadata"]["generation"].as_u64();
+    let observed = count("observedGeneration");
+    if let (Some(generation), Some(observed)) = (generation, observed) {
+        if observed < generation {
+            return (false, format!("Waiting for {lower} spec update to be observed..."));
+        }
+    }
+    match kind {
+        "DaemonSet" => {
+            let desired = count("desiredNumberScheduled").unwrap_or(0);
+            let ready = count("numberReady").unwrap_or(0);
+            let updated = count("updatedNumberScheduled").unwrap_or(ready);
+            let available = count("numberAvailable").unwrap_or(ready);
+            if updated < desired {
+                return (false, format!(
+                    "Waiting for daemon set \"{name}\" rollout to finish: {updated} out of {desired} new pods have been updated..."
+                ));
+            }
+            if available < desired {
+                return (false, format!(
+                    "Waiting for daemon set \"{name}\" rollout to finish: {available} of {desired} updated pods are available..."
+                ));
+            }
+            (true, format!("daemon set \"{name}\" successfully rolled out"))
+        }
+        "StatefulSet" => {
+            let desired = object["spec"]["replicas"].as_u64().unwrap_or(1);
+            let ready = count("readyReplicas").unwrap_or(0);
+            let updated = count("updatedReplicas").unwrap_or(ready);
+            if ready < desired {
+                return (false, format!("Waiting for {desired} pods to be ready..."));
+            }
+            if updated < desired {
+                return (false, format!(
+                    "Waiting for partitioned roll out to finish: {updated} out of {desired} new pods have been updated..."
+                ));
+            }
+            (true, format!("statefulset rolling update complete {ready} pods at revision {}...",
+                status["currentRevision"].as_str().unwrap_or("")))
+        }
+        _ => {
+            let desired = object["spec"]["replicas"].as_u64().unwrap_or(1);
+            let ready = count("readyReplicas").unwrap_or(0);
+            let updated = count("updatedReplicas").unwrap_or(ready);
+            let total = count("replicas").unwrap_or(updated);
+            let available = count("availableReplicas").unwrap_or(ready);
+            if updated < desired {
+                return (false, format!(
+                    "Waiting for {lower} \"{name}\" rollout to finish: {updated} out of {desired} new replicas have been updated..."
+                ));
+            }
+            if total > updated {
+                return (false, format!(
+                    "Waiting for {lower} \"{name}\" rollout to finish: {} old replicas are pending termination...",
+                    total - updated
+                ));
+            }
+            if available < updated {
+                return (false, format!(
+                    "Waiting for {lower} \"{name}\" rollout to finish: {available} of {updated} updated replicas are available..."
+                ));
+            }
+            (true, format!("{lower} \"{name}\" successfully rolled out"))
+        }
     }
 }
 
@@ -579,9 +647,25 @@ fn format_memory(raw: &str) -> String {
 pub fn top(
     kubeconfig: &Path,
     resource: &str,
+    name: Option<&str>,
     namespace: Option<&str>,
+    no_headers: bool,
 ) -> Result<String, ApiError> {
     let client = Client::from_kubeconfig_file(kubeconfig)?;
+    let keep = |item: &Value| name.is_none_or(|n| item["metadata"]["name"].as_str() == Some(n));
+    let finish = |lines: Vec<String>| {
+        if lines.len() == 1 {
+            if let Some(n) = name {
+                return Err(ApiError::message(format!("{resource} \"{n}\" not found")));
+            }
+        }
+        let text = align_columns(&lines);
+        Ok(if no_headers {
+            text.lines().skip(1).collect::<Vec<_>>().join("\n")
+        } else {
+            text
+        })
+    };
     match resource {
         "nodes" | "node" | "no" => {
             let list = client.get_json("/apis/metrics.k8s.io/v1beta1/nodes")?;
@@ -597,7 +681,7 @@ pub fn top(
             };
             let mut lines =
                 vec!["NAME\tCPU(cores)\tCPU(%)\tMEMORY(bytes)\tMEMORY(%)".to_string()];
-            for item in list["items"].as_array().into_iter().flatten() {
+            for item in list["items"].as_array().into_iter().flatten().filter(|i| keep(i)) {
                 let name = item["metadata"]["name"].as_str().unwrap_or("");
                 let cpu_raw = item["usage"]["cpu"].as_str().unwrap_or("0");
                 let mem_raw = item["usage"]["memory"].as_str().unwrap_or("0");
@@ -614,7 +698,7 @@ pub fn top(
                 let mem = format_memory(mem_raw);
                 lines.push(format!("{name}\t{cpu}\t{cpu_pct}\t{mem}\t{mem_pct}"));
             }
-            Ok(align_columns(&lines))
+            finish(lines)
         }
         "pods" | "pod" | "po" => {
             let path = match namespace {
@@ -622,16 +706,30 @@ pub fn top(
                 None => "/apis/metrics.k8s.io/v1beta1/pods".to_string(),
             };
             let list = client.get_json(&path)?;
-            let mut lines = vec!["NAMESPACE\tNAME\tCPU(cores)\tMEMORY(bytes)".to_string()];
-            for item in list["items"].as_array().into_iter().flatten() {
+            let all = namespace.is_none();
+            let header = "NAME\tCPU(cores)\tMEMORY(bytes)";
+            let mut lines = vec![if all { format!("NAMESPACE\t{header}") } else { header.to_string() }];
+            for item in list["items"].as_array().into_iter().flatten().filter(|i| keep(i)) {
                 let ns = item["metadata"]["namespace"].as_str().unwrap_or("");
                 let name = item["metadata"]["name"].as_str().unwrap_or("");
-                let first = item["containers"].as_array().and_then(|c| c.first());
-                let cpu = format_cpu(first.and_then(|c| c["usage"]["cpu"].as_str()).unwrap_or("0"));
-                let mem = format_memory(first.and_then(|c| c["usage"]["memory"].as_str()).unwrap_or("0"));
-                lines.push(format!("{ns}\t{name}\t{cpu}\t{mem}"));
+                let containers = item["containers"].as_array().cloned().unwrap_or_default();
+                let cpu_nanos: u64 = containers
+                    .iter()
+                    .filter_map(|c| cpu_nano(c["usage"]["cpu"].as_str().unwrap_or("0")))
+                    .sum();
+                let mem_bytes: u64 = containers
+                    .iter()
+                    .filter_map(|c| crate::cri::parse_mem_bytes(c["usage"]["memory"].as_str().unwrap_or("0")))
+                    .sum();
+                let cpu = format_cpu(&format!("{cpu_nanos}n"));
+                let mem = format!("{}Mi", mem_bytes / (1024 * 1024));
+                lines.push(if all {
+                    format!("{ns}\t{name}\t{cpu}\t{mem}")
+                } else {
+                    format!("{name}\t{cpu}\t{mem}")
+                });
             }
-            Ok(align_columns(&lines))
+            finish(lines)
         }
         other => Err(ApiError::message(format!("unsupported top resource: {other} (use nodes or pods)"))),
     }
@@ -744,6 +842,12 @@ pub fn patch_resource(
 
 fn read_manifest_source(file: &Path) -> Result<String, ApiError> {
     let raw = file.to_string_lossy();
+    if raw == "-" {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+            .map_err(|err| ApiError::message(format!("read stdin: {err}")))?;
+        return Ok(text);
+    }
     if raw.starts_with("http://") || raw.starts_with("https://") {
         let output = std::process::Command::new("curl")
             .args(["-fsSL", raw.as_ref()])
@@ -856,22 +960,31 @@ pub fn delete(kubeconfig: &Path, resource: &str, namespace: &str, name: &str) ->
     Ok(format!("{plural} \"{name}\" deleted"))
 }
 
-pub fn delete_file(kubeconfig: &Path, file: &Path) -> Result<String, ApiError> {
+pub fn delete_file(kubeconfig: &Path, file: &Path, ignore_not_found: bool) -> Result<String, ApiError> {
     let client = Client::from_kubeconfig_file(kubeconfig)?;
-    let text = std::fs::read_to_string(file)
-        .map_err(|err| ApiError::message(format!("read {}: {err}", file.display())))?;
-    let object: Value = serde_yaml::from_str(&text).map_err(ApiError::message)?;
-    let path = object_path_resolved(&client, &object)?;
-    let (status, body) = client.request("DELETE", &path, b"", Duration::from_secs(2))?;
-    if status >= 400 {
-        return Err(ApiError::Status {
-            code: status,
-            body: String::from_utf8_lossy(&body).to_string(),
-        });
+    let text = read_manifest_source(file)?;
+    let mut lines = Vec::new();
+    for doc in serde_yaml::Deserializer::from_str(&text) {
+        let object = Value::deserialize(doc).map_err(ApiError::message)?;
+        if object.is_null() {
+            continue;
+        }
+        let path = object_path_resolved(&client, &object)?;
+        let (status, body) = client.request("DELETE", &path, b"", Duration::from_secs(10))?;
+        if status == 404 && ignore_not_found {
+            continue;
+        }
+        if status >= 400 {
+            return Err(ApiError::Status {
+                code: status,
+                body: String::from_utf8_lossy(&body).to_string(),
+            });
+        }
+        let kind = object["kind"].as_str().unwrap_or("Object");
+        let name = object["metadata"]["name"].as_str().unwrap_or("");
+        lines.push(format!("{kind}/{name} deleted"));
     }
-    let kind = object["kind"].as_str().unwrap_or("Object");
-    let name = object["metadata"]["name"].as_str().unwrap_or("");
-    Ok(format!("{kind}/{name} deleted"))
+    Ok(lines.join("\n"))
 }
 
 pub fn describe(kubeconfig: &Path, resource: &str, namespace: &str, name: &str) -> Result<String, ApiError> {
@@ -990,7 +1103,7 @@ pub fn health(kubeconfig: &Path) -> Result<(), ApiError> {
     }
 }
 
-fn resolve_resource_live(client: &Client, resource: &str) -> Result<(String, String, bool), ApiError> {
+pub(crate) fn resolve_resource_live(client: &Client, resource: &str) -> Result<(String, String, bool), ApiError> {
     match resolve_resource(resource) {
         Ok((plural, prefix, namespaced)) => {
             Ok((plural.to_string(), prefix.to_string(), namespaced))
@@ -1104,7 +1217,7 @@ fn resolve_resource(resource: &str) -> Result<(&'static str, &'static str, bool)
 /// Render a list (or a `{kind: XList, items: [obj]}` wrapper) like upstream kubectl's
 /// server-side printers: same columns, wide-only columns behind `-o wide`, and a
 /// leading NAMESPACE column only for `-A`.
-fn table(list: &Value, wide: bool, show_namespace: bool) -> String {
+pub(crate) fn table(list: &Value, wide: bool, show_namespace: bool) -> String {
     let Some(items) = list["items"].as_array() else {
         return list.to_string();
     };

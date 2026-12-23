@@ -2966,6 +2966,7 @@ async fn exec_stream(
                 let pod = name.to_string();
                 let container = exec::query_container(query);
                 let tty = session.tty() || exec::query_flag(query, "tty");
+                let size = session.terminal_size();
                 let started = match tokio::task::spawn_blocking(move || {
                     crate::cri::start_exec_in_pod(
                         &ns,
@@ -2973,6 +2974,7 @@ async fn exec_stream(
                         container.as_deref(),
                         &command,
                         tty,
+                        size,
                     )
                 })
                 .await

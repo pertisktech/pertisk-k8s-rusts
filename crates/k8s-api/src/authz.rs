@@ -66,6 +66,8 @@ fn bootstrap_objects() -> Vec<(String, Value)> {
             {"apiGroups": ["autoscaling"], "resources": ["horizontalpodautoscalers"], "verbs": ["get", "list", "watch", "update"]},
             {"apiGroups": ["metrics.k8s.io"], "resources": ["pods"], "verbs": ["get", "list"]},
             {"apiGroups": ["apps"], "resources": ["replicasets"], "verbs": ["get", "update"]},
+            {"apiGroups": [""], "resources": ["namespaces"], "verbs": ["get", "list", "watch"]},
+            {"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get", "list", "watch", "create", "update"]},
             {"apiGroups": [""], "resources": ["pods"], "verbs": ["get", "list", "watch", "create", "update", "delete"]},
             {"apiGroups": [""], "resources": ["services", "nodes"], "verbs": ["get", "list", "watch"]},
             {"apiGroups": [""], "resources": ["endpoints", "events", "persistentvolumes", "persistentvolumeclaims"], "verbs": ["get", "list", "watch", "create", "update"]},
@@ -136,6 +138,16 @@ fn ensure_upgraded_rules(store: &Store) {
         store,
         "system:kube-controller-manager",
         json!({"apiGroups": ["apps"], "resources": ["replicasets"], "verbs": ["get", "update"]}),
+    );
+    ensure_rule(
+        store,
+        "system:kube-controller-manager",
+        json!({"apiGroups": [""], "resources": ["namespaces"], "verbs": ["get", "list", "watch"]}),
+    );
+    ensure_rule(
+        store,
+        "system:kube-controller-manager",
+        json!({"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get", "list", "watch", "create", "update"]}),
     );
 }
 

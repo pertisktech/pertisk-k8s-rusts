@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -2422,9 +2422,10 @@ fn run_exec_command(mut cmd: Command, stdin: &[u8]) -> ExecOutput {
 /// Long-lived container exec used for interactive shells (WebSocket / `-it`).
 pub struct LiveExec {
     child: Child,
-    stdin: Option<ChildStdin>,
-    stdout: Option<ChildStdout>,
-    stderr: Option<ChildStderr>,
+    /// Pipes, or the PTY master (stdin and stdout) when a TTY was requested.
+    stdin: Option<fs::File>,
+    stdout: Option<fs::File>,
+    stderr: Option<fs::File>,
     stdout_buf: Vec<u8>,
     stderr_buf: Vec<u8>,
     exit_code: Option<u8>,
@@ -2437,8 +2438,29 @@ impl LiveExec {
         let Some(stdin) = self.stdin.as_mut() else {
             return Ok(());
         };
-        stdin.write_all(data).map_err(|err| err.to_string())?;
-        stdin.flush().map_err(|err| err.to_string())
+        // A PTY master shares O_NONBLOCK with its non-blocking reader clone.
+        let mut rest = data;
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !rest.is_empty() {
+            match stdin.write(rest) {
+                Ok(0) => return Err("stdin closed".into()),
+                Ok(n) => rest = &rest[n..],
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err("stdin write timed out".into());
+                    }
+                    let mut drained = Vec::new();
+                    if let Some(out) = self.stdout.as_mut() {
+                        let _ = read_available(out, &mut drained);
+                    }
+                    self.stdout_buf.extend_from_slice(&drained);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => return Err(err.to_string()),
+            }
+        }
+        Ok(())
     }
 
     pub fn close_stdin(&mut self) {
@@ -2565,6 +2587,7 @@ pub fn start_exec_in_pod(
     container: Option<&str>,
     argv: &[String],
     tty: bool,
+    size: Option<(u16, u16)>,
 ) -> Result<LiveExec, String> {
     if argv.is_empty() {
         return Err("command is required".into());
@@ -2601,20 +2624,51 @@ pub fn start_exec_in_pod(
             cmd
         }
     };
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    // `crictl exec -t` refuses piped stdin, so a TTY session gets a PTY for
+    // stdin/stdout; crictl's own stderr stays a pipe for its exit-code line.
+    let pty = if tty { Some(open_pty(size.unwrap_or((80, 24)))?) } else { None };
+    cmd.stderr(Stdio::piped());
+    match &pty {
+        Some((_, slave)) => {
+            let input = slave.try_clone().map_err(|err| format!("pty: {err}"))?;
+            let output = slave.try_clone().map_err(|err| format!("pty: {err}"))?;
+            cmd.stdin(Stdio::from(input)).stdout(Stdio::from(output));
+            unsafe {
+                use std::os::unix::process::CommandExt;
+                cmd.pre_exec(|| {
+                    if libc::setsid() < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+                    Ok(())
+                });
+            }
+        }
+        None => {
+            cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+        }
+    }
     let mut child = cmd.spawn().map_err(|err| format!("exec: {err}"))?;
-    // Non-blocking stdout/stderr so poll_stdout does not stall the HTTP handler.
-    if let Some(out) = child.stdout.as_mut() {
+    let to_file = |fd: std::os::fd::OwnedFd| fs::File::from(fd);
+    let (stdin, stdout) = match pty {
+        Some((master, slave)) => {
+            drop(slave);
+            let reader = master.try_clone().map_err(|err| format!("pty: {err}"))?;
+            (Some(master), Some(reader))
+        }
+        None => (
+            child.stdin.take().map(|s| to_file(s.into())),
+            child.stdout.take().map(|s| to_file(s.into())),
+        ),
+    };
+    let stderr = child.stderr.take().map(|s| to_file(s.into()));
+    // Non-blocking output so poll_stdout does not stall the HTTP handler.
+    if let Some(out) = stdout.as_ref() {
         set_nonblocking(out)?;
     }
-    if let Some(err) = child.stderr.as_mut() {
+    if let Some(err) = stderr.as_ref() {
         set_nonblocking(err)?;
     }
-    let stdin = child.stdin.take();
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
     Ok(LiveExec {
         child,
         stdin,
@@ -2625,6 +2679,53 @@ pub fn start_exec_in_pod(
         exit_code: None,
         reported_code: None,
     })
+}
+
+/// (master, slave) of a new pseudo-terminal sized `width`x`height`.
+fn open_pty((width, height): (u16, u16)) -> Result<(fs::File, fs::File), String> {
+    use std::os::fd::FromRawFd;
+    let master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+    if master < 0 {
+        return Err(format!("posix_openpt: {}", std::io::Error::last_os_error()));
+    }
+    let master = unsafe { fs::File::from_raw_fd(master) };
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&master);
+    if unsafe { libc::grantpt(fd) } != 0 || unsafe { libc::unlockpt(fd) } != 0 {
+        return Err(format!("unlockpt: {}", std::io::Error::last_os_error()));
+    }
+    #[cfg(target_os = "linux")]
+    let path = {
+        let mut name = [0 as libc::c_char; 128];
+        if unsafe { libc::ptsname_r(fd, name.as_mut_ptr(), name.len()) } != 0 {
+            return Err(format!("ptsname: {}", std::io::Error::last_os_error()));
+        }
+        unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    #[cfg(not(target_os = "linux"))]
+    let path = {
+        let name = unsafe { libc::ptsname(fd) };
+        if name.is_null() {
+            return Err(format!("ptsname: {}", std::io::Error::last_os_error()));
+        }
+        unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy().into_owned()
+    };
+    use std::os::unix::fs::OpenOptionsExt;
+    let slave = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY)
+        .open(&path)
+        .map_err(|err| format!("open {path}: {err}"))?;
+    let ws = libc::winsize {
+        ws_row: height,
+        ws_col: width,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    unsafe { libc::ioctl(fd, libc::TIOCSWINSZ as _, &ws) };
+    Ok((master, slave))
 }
 
 #[cfg(unix)]
