@@ -361,7 +361,11 @@ enum Target {
     Binding(String, String),
     /// `pods/{name}/eviction` — policy eviction subresource.
     Eviction(String, String),
+    /// `{deployments,statefulsets,replicasets}/{name}/scale` — `kubectl scale`, HPA.
+    Scale(Resource, String, String),
 }
+
+const SCALABLE: [&str; 3] = ["deployments", "statefulsets", "replicasets"];
 
 impl Store {
     pub fn handle(&self, method: &str, path: &str, body: &[u8]) -> (u16, Vec<u8>) {
@@ -406,6 +410,9 @@ impl Store {
             }
             Target::Eviction(namespace, name) => {
                 self.pod_eviction(method, &namespace, &name, query, body)
+            }
+            Target::Scale(resource, namespace, name) => {
+                self.scale_subresource(method, resource, &namespace, &name, body)
             }
         }
     }
@@ -877,6 +884,53 @@ impl Store {
                 self.insert(resource, namespace, Some(name), &bytes, false)
             }
             _ => status(405, format!("method {method} is not allowed on status")),
+        }
+    }
+
+    /// `autoscaling/v1` Scale view of `spec.replicas`; PUT and PATCH change only that field.
+    fn scale_subresource(
+        &self,
+        method: &str,
+        resource: Resource,
+        namespace: &str,
+        name: &str,
+        body: &[u8],
+    ) -> (u16, Vec<u8>) {
+        let mut current = match self.get(resource, namespace, name) {
+            Ok(Some(obj)) => obj,
+            Ok(None) => return status(404, format!("{} {name} not found", resource.kind)),
+            Err(err) => return etcd_status(err),
+        };
+        match method {
+            "GET" => json_response(200, &scale_view(&current)),
+            "PUT" | "PATCH" => {
+                let incoming: Value = match serde_json::from_slice(body)
+                    .or_else(|_| serde_yaml::from_slice(body))
+                {
+                    Ok(value) => value,
+                    Err(err) => return status(400, format!("invalid scale body: {err}")),
+                };
+                let Some(replicas) = incoming["spec"]["replicas"].as_u64() else {
+                    return status(422, "scale: spec.replicas must be a non-negative integer".into());
+                };
+                if let Some(rv) = incoming["metadata"]["resourceVersion"].as_str() {
+                    current["metadata"]["resourceVersion"] = json!(rv);
+                }
+                current["spec"]["replicas"] = json!(replicas);
+                let bytes = match serde_json::to_vec(&current) {
+                    Ok(b) => b,
+                    Err(err) => return status(500, format!("encode scale update: {err}")),
+                };
+                let (code, stored) = self.insert(resource, namespace, Some(name), &bytes, false);
+                if code >= 300 {
+                    return (code, stored);
+                }
+                match serde_json::from_slice::<Value>(&stored) {
+                    Ok(obj) => json_response(code, &scale_view(&obj)),
+                    Err(_) => (code, stored),
+                }
+            }
+            _ => status(405, format!("method {method} is not allowed on scale")),
         }
     }
 
@@ -2058,8 +2112,45 @@ fn route_resource(api_version: &str, rest: &[&str]) -> Option<Target> {
                 (*name).to_string(),
             ))
         }
+        ["namespaces", namespace, plural, name, "scale"] if SCALABLE.contains(plural) => {
+            let resource = find(plural, api_version)?;
+            Some(Target::Scale(
+                resource,
+                (*namespace).to_string(),
+                (*name).to_string(),
+            ))
+        }
         _ => None,
     }
+}
+
+fn scale_view(obj: &Value) -> Value {
+    let selector = obj["spec"]["selector"]["matchLabels"]
+        .as_object()
+        .map(|labels| {
+            labels
+                .iter()
+                .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or("")))
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default();
+    json!({
+        "kind": "Scale",
+        "apiVersion": "autoscaling/v1",
+        "metadata": {
+            "name": obj["metadata"]["name"],
+            "namespace": obj["metadata"]["namespace"],
+            "uid": obj["metadata"]["uid"],
+            "resourceVersion": obj["metadata"]["resourceVersion"],
+            "creationTimestamp": obj["metadata"]["creationTimestamp"]
+        },
+        "spec": {"replicas": obj["spec"]["replicas"].as_u64().unwrap_or(1)},
+        "status": {
+            "replicas": obj["status"]["replicas"].as_u64().unwrap_or(0),
+            "selector": selector
+        }
+    })
 }
 
 fn merge_patch(target: &mut Value, patch: &Value) {
@@ -2474,6 +2565,19 @@ fn api_resource_list_body(group_version: &str) -> Value {
             "version": "v1",
             "verbs": ["create"]
         }));
+    }
+    if group_version == "apps/v1" {
+        for plural in SCALABLE {
+            resources.push(json!({
+                "name": format!("{plural}/scale"),
+                "singularName": "",
+                "namespaced": true,
+                "kind": "Scale",
+                "group": "autoscaling",
+                "version": "v1",
+                "verbs": ["get", "patch", "update"]
+            }));
+        }
     }
     for r in dynamic_crds()
         .lock()
@@ -6026,6 +6130,37 @@ mod tests {
         assert_eq!(code, 200);
         let pod: Value = serde_json::from_slice(&pod).unwrap();
         assert_eq!(pod["metadata"]["deletionGracePeriodSeconds"], 1);
+    }
+
+    #[test]
+    fn scale_subresource_reads_and_sets_replicas() {
+        let store = Store::default();
+        let deploy = json!({"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "web"},
+            "spec": {"replicas": 2, "selector": {"matchLabels": {"app": "web"}},
+                     "template": {"metadata": {"labels": {"app": "web"}}, "spec": {"containers": []}}}});
+        let base = "/apis/apps/v1/namespaces/default/deployments";
+        assert_eq!(store.handle("POST", base, deploy.to_string().as_bytes()).0, 201);
+
+        let (code, body) = store.handle("GET", &format!("{base}/web/scale"), b"");
+        assert_eq!(code, 200);
+        let scale: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(scale["kind"], "Scale");
+        assert_eq!(scale["spec"]["replicas"], 2);
+        assert_eq!(scale["status"]["selector"], "app=web");
+
+        // What `kubectl scale --replicas=0` sends.
+        let (code, body) = store.handle("PATCH", &format!("{base}/web/scale"), br#"{"spec":{"replicas":0}}"#);
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let (_, body) = store.handle("GET", &format!("{base}/web"), b"");
+        let stored: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(stored["spec"]["replicas"], 0);
+        assert_eq!(stored["spec"]["selector"]["matchLabels"]["app"], "web", "rest of the spec kept");
+
+        assert_eq!(store.handle("PATCH", &format!("{base}/web/scale"), br#"{"spec":{"replicas":-1}}"#).0, 422);
+        assert_eq!(store.handle("GET", "/api/v1/namespaces/default/pods/web/scale", b"").0, 404, "pods do not scale");
+
+        let (_, body) = store.handle("GET", "/apis/apps/v1", b"");
+        assert!(String::from_utf8_lossy(&body).contains("deployments/scale"), "kubectl finds it via discovery");
     }
 
     #[test]

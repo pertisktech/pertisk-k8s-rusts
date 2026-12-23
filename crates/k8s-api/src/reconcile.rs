@@ -1790,7 +1790,7 @@ fn ensure_garbage_collection(
             deleted += 1;
         }
     }
-    for pod in pods {
+    for pod in &pods {
         let Some(owners) = pod["metadata"]["ownerReferences"].as_array() else {
             continue;
         };
@@ -1820,7 +1820,77 @@ fn ensure_garbage_collection(
             deleted += 1;
         }
     }
+    for (ns, pod_name) in surplus_pods(&pods, deployments, statefulsets) {
+        let path = format!("/api/v1/namespaces/{ns}/pods/{pod_name}");
+        if matches!(client.request("DELETE", &path, &[], std::time::Duration::from_secs(5)), Ok((code, _)) if code < 300) {
+            eprintln!("scale down: deleted {ns}/{pod_name}");
+            deleted += 1;
+        }
+    }
     Ok(deleted)
+}
+
+/// Pods at ordinals at or above their owner's `spec.replicas`. Deployments
+/// lose them all at once; a StatefulSet loses its highest ordinal only, and
+/// none while one is still terminating.
+fn surplus_pods(pods: &[Value], deployments: &[Value], statefulsets: &[Value]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut sts_surplus: HashMap<(String, String), Vec<(u64, String, bool)>> = HashMap::new();
+    for pod in pods {
+        let ns = pod["metadata"]["namespace"].as_str().unwrap_or("default");
+        let pod_name = pod["metadata"]["name"].as_str().unwrap_or("");
+        let Some(owner) = pod["metadata"]["ownerReferences"]
+            .as_array()
+            .and_then(|o| o.iter().find(|o| o["controller"].as_bool() != Some(false)))
+        else {
+            continue;
+        };
+        let (kind, oname) = (owner["kind"].as_str().unwrap_or(""), owner["name"].as_str().unwrap_or(""));
+        let list = match kind {
+            "Deployment" => deployments,
+            "StatefulSet" => statefulsets,
+            _ => continue,
+        };
+        let Some(obj) = list.iter().find(|obj| {
+            obj["metadata"]["namespace"].as_str().unwrap_or("default") == ns
+                && obj["metadata"]["name"].as_str() == Some(oname)
+        }) else {
+            continue;
+        };
+        let Some(ordinal) = pod_name
+            .strip_prefix(oname)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .and_then(|i| i.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        let replicas = number(&obj["spec"]["replicas"]).unwrap_or(1);
+        if ordinal < replicas {
+            continue;
+        }
+        let terminating = !pod["metadata"]["deletionTimestamp"].is_null();
+        if kind == "Deployment" {
+            if !terminating {
+                out.push((ns.to_string(), pod_name.to_string()));
+            }
+        } else {
+            sts_surplus
+                .entry((ns.to_string(), oname.to_string()))
+                .or_default()
+                .push((ordinal, pod_name.to_string(), terminating));
+        }
+    }
+    for ((ns, _), mut surplus) in sts_surplus {
+        if surplus.iter().any(|(_, _, terminating)| *terminating) {
+            continue;
+        }
+        surplus.sort();
+        if let Some((_, pod_name, _)) = surplus.pop() {
+            out.push((ns, pod_name));
+        }
+    }
+    out.sort();
+    out
 }
 
 fn ensure_hpas(client: &Client) -> Result<usize, ApiError> {
@@ -2473,6 +2543,46 @@ mod tests {
         orphaned_pods(&pods, &nodes, &mut seen, later);
         assert!(orphaned_pods(&pods, &back, &mut seen, later).is_empty());
         assert!(seen.is_empty(), "node came back: quarantine resets");
+    }
+
+    #[test]
+    fn scale_down_removes_pods_above_replicas() {
+        let owner = |kind: &str, name: &str, replicas: u64| {
+            json!({"kind": kind, "metadata": {"namespace": "ns", "name": name}, "spec": {"replicas": replicas}})
+        };
+        let pod = |name: &str, kind: &str, oname: &str, terminating: bool| {
+            let mut pod = json!({"metadata": {"namespace": "ns", "name": name,
+                "ownerReferences": [{"kind": kind, "name": oname, "controller": true}]}});
+            if terminating {
+                pod["metadata"]["deletionTimestamp"] = json!("2026-12-23T00:00:00Z");
+            }
+            pod
+        };
+        let deployments = vec![owner("Deployment", "web", 1), owner("Deployment", "dns", 0)];
+        let statefulsets = vec![owner("StatefulSet", "db", 1)];
+        let pods = vec![
+            pod("web-0", "Deployment", "web", false),
+            pod("web-1", "Deployment", "web", false),
+            pod("web-2", "Deployment", "web", true),
+            pod("dns-0", "Deployment", "dns", false),
+            pod("web-api-3", "Deployment", "web-api", false),
+            pod("db-0", "StatefulSet", "db", false),
+            pod("db-1", "StatefulSet", "db", false),
+            pod("db-2", "StatefulSet", "db", false),
+        ];
+        let ns = |n: &str| ("ns".to_string(), n.to_string());
+        assert_eq!(
+            surplus_pods(&pods, &deployments, &statefulsets),
+            vec![ns("db-2"), ns("dns-0"), ns("web-1")],
+            "deployments shed every surplus pod; statefulsets the highest ordinal first"
+        );
+        let mut draining = pods.clone();
+        draining[7] = pod("db-2", "StatefulSet", "db", true);
+        assert_eq!(
+            surplus_pods(&draining, &deployments, &statefulsets),
+            vec![ns("dns-0"), ns("web-1")],
+            "next ordinal waits for db-2 to finish terminating"
+        );
     }
 
     #[test]
