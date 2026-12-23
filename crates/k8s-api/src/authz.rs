@@ -733,6 +733,120 @@ fn verb(method: &str, collection: bool, query: &str) -> &'static str {
     }
 }
 
+/// RBAC decision for a (Self)SubjectAccessReview's `resourceAttributes`. Any
+/// verb works, including ones no request maps to (`impersonate`, `bind`, …).
+pub fn review_allows(store: &Store, username: &str, groups: &[String], attributes: &Value) -> bool {
+    let text = |key: &str| attributes[key].as_str().unwrap_or("").to_string();
+    let mut resource = text("resource");
+    let subresource = text("subresource");
+    if !subresource.is_empty() {
+        resource = format!("{resource}/{subresource}");
+    }
+    let attrs = Attrs {
+        verb: text("verb"),
+        group: text("group"),
+        resource,
+        namespace: text("namespace"),
+        name: text("name"),
+    };
+    cluster_admin(username, groups) || bindings_allow(store, username, groups, &attrs)
+}
+
+/// What an `Impersonate-*` request asks for. `extra` headers are not supported.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Impersonation {
+    pub user: Option<String>,
+    pub groups: Vec<String>,
+    pub uid: Option<String>,
+}
+
+impl Impersonation {
+    pub fn from_headers<'a>(headers: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
+        let mut out = Self::default();
+        for (key, value) in headers {
+            let value = value.trim();
+            if key.eq_ignore_ascii_case("impersonate-user") {
+                out.user = Some(value.to_string());
+            } else if key.eq_ignore_ascii_case("impersonate-group") {
+                out.groups.push(value.to_string());
+            } else if key.eq_ignore_ascii_case("impersonate-uid") {
+                out.uid = Some(value.to_string());
+            }
+        }
+        out
+    }
+
+    pub fn requested(&self) -> bool {
+        self.user.is_some() || !self.groups.is_empty() || self.uid.is_some()
+    }
+}
+
+/// Checks `impersonate` on every requested user, service account, group and
+/// uid, and returns the identity to act as. `Err` is (HTTP status, Status body).
+pub fn impersonate(
+    store: &Store,
+    username: &str,
+    groups: &[String],
+    request: &Impersonation,
+) -> Result<(String, Vec<String>), (u16, Vec<u8>)> {
+    let Some(target) = request.user.as_deref().filter(|user| !user.is_empty()) else {
+        let mut body = forbidden("impersonating groups or a uid requires impersonating a user".into());
+        if let Ok(mut status) = serde_json::from_slice::<Value>(&body) {
+            status["reason"] = json!("BadRequest");
+            status["code"] = json!(400);
+            body = serde_json::to_vec(&status).unwrap_or(body);
+        }
+        return Err((400, body));
+    };
+    let service_account = target
+        .strip_prefix("system:serviceaccount:")
+        .and_then(|rest| rest.split_once(':'));
+    let mut checks: Vec<(&str, &str, &str, &str)> = Vec::new();
+    match service_account {
+        Some((namespace, name)) => checks.push(("", "serviceaccounts", namespace, name)),
+        None => checks.push(("", "users", "", target)),
+    }
+    for group in &request.groups {
+        checks.push(("", "groups", "", group));
+    }
+    if let Some(uid) = &request.uid {
+        checks.push(("authentication.k8s.io", "uids", "", uid));
+    }
+    for (group, resource, namespace, name) in checks {
+        let attrs = Attrs {
+            verb: "impersonate".into(),
+            group: group.into(),
+            resource: resource.into(),
+            namespace: namespace.into(),
+            name: name.into(),
+        };
+        if !cluster_admin(username, groups) && !bindings_allow(store, username, groups, &attrs) {
+            let what = if namespace.is_empty() {
+                format!("{resource} \"{name}\"")
+            } else {
+                format!("{resource} \"{name}\" in namespace \"{namespace}\"")
+            };
+            return Err((403, forbidden(format!("forbidden: User \"{username}\" cannot impersonate {what}"))));
+        }
+    }
+    let mut as_groups = request.groups.clone();
+    if let Some((namespace, _)) = service_account {
+        if as_groups.is_empty() {
+            as_groups.push("system:serviceaccounts".into());
+            as_groups.push(format!("system:serviceaccounts:{namespace}"));
+        }
+    }
+    let implicit = if target == "system:anonymous" {
+        "system:unauthenticated"
+    } else {
+        "system:authenticated"
+    };
+    if !as_groups.iter().any(|group| group == implicit) {
+        as_groups.push(implicit.into());
+    }
+    Ok((target.to_string(), as_groups))
+}
+
 fn forbidden(message: String) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({
         "kind": "Status",
@@ -748,6 +862,91 @@ fn forbidden(message: String) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn message(status: &[u8]) -> String {
+        serde_json::from_slice::<Value>(status).unwrap()["message"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn impersonation_needs_the_impersonate_verb_on_each_target() {
+        let store = Store::default();
+        let headers = [("Impersonate-User", "alice"), ("impersonate-group", "dev")];
+        let request = Impersonation::from_headers(headers);
+        assert_eq!(request.user.as_deref(), Some("alice"));
+        assert_eq!(request.groups, ["dev"]);
+
+        let admin = vec!["system:masters".to_string()];
+        let (user, groups) = impersonate(&store, "kubernetes-admin", &admin, &request).unwrap();
+        assert_eq!(user, "alice");
+        assert_eq!(groups, ["dev", "system:authenticated"]);
+
+        let bob = vec!["system:authenticated".to_string()];
+        let (status, body) = impersonate(&store, "bob", &bob, &request).unwrap_err();
+        assert_eq!(status, 403);
+        assert_eq!(message(&body), "forbidden: User \"bob\" cannot impersonate users \"alice\"");
+
+        store.handle(
+            "PUT",
+            "/apis/rbac.authorization.k8s.io/v1/clusterroles/impersonate-alice",
+            br#"{"metadata":{"name":"impersonate-alice"},"rules":[{"apiGroups":[""],"resources":["users"],"resourceNames":["alice"],"verbs":["impersonate"]}]}"#,
+        );
+        store.handle(
+            "PUT",
+            "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/bob-impersonates-alice",
+            br#"{"metadata":{"name":"bob-impersonates-alice"},"subjects":[{"kind":"User","name":"bob"}],"roleRef":{"kind":"ClusterRole","name":"impersonate-alice"}}"#,
+        );
+        let only_alice = Impersonation { user: Some("alice".into()), ..Default::default() };
+        assert_eq!(
+            impersonate(&store, "bob", &bob, &only_alice).unwrap(),
+            ("alice".to_string(), vec!["system:authenticated".to_string()])
+        );
+        let (status, body) = impersonate(&store, "bob", &bob, &request).unwrap_err();
+        assert_eq!(status, 403);
+        assert_eq!(message(&body), "forbidden: User \"bob\" cannot impersonate groups \"dev\"");
+        let carol = Impersonation { user: Some("carol".into()), ..Default::default() };
+        assert_eq!(impersonate(&store, "bob", &bob, &carol).unwrap_err().0, 403);
+    }
+
+    #[test]
+    fn access_reviews_check_verb_name_and_subresource() {
+        let store = Store::default();
+        store.handle(
+            "PUT",
+            "/apis/rbac.authorization.k8s.io/v1/clusterroles/review-test",
+            br#"{"metadata":{"name":"review-test"},"rules":[{"apiGroups":[""],"resources":["pods"],"verbs":["list"]},{"apiGroups":[""],"resources":["pods/log"],"resourceNames":["web-0"],"verbs":["get"]},{"apiGroups":[""],"resources":["users"],"verbs":["impersonate"]}]}"#,
+        );
+        store.handle(
+            "PUT",
+            "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/review-test",
+            br#"{"metadata":{"name":"review-test"},"subjects":[{"kind":"User","name":"alice"}],"roleRef":{"kind":"ClusterRole","name":"review-test"}}"#,
+        );
+        let groups = vec!["system:authenticated".to_string()];
+        let check = |attrs: Value| review_allows(&store, "alice", &groups, &attrs);
+        assert!(check(json!({"verb": "list", "resource": "pods", "namespace": "default"})));
+        assert!(!check(json!({"verb": "delete", "resource": "pods", "namespace": "default"})));
+        assert!(!check(json!({"verb": "list", "resource": "secrets", "namespace": "default"})));
+        assert!(check(json!({"verb": "get", "resource": "pods", "subresource": "log", "name": "web-0", "namespace": "default"})));
+        assert!(!check(json!({"verb": "get", "resource": "pods", "subresource": "log", "name": "web-1", "namespace": "default"})));
+        assert!(check(json!({"verb": "impersonate", "resource": "users", "name": "bob"})));
+        assert!(review_allows(&store, "kubernetes-admin", &[], &json!({"verb": "delete", "resource": "nodes"})));
+    }
+
+    #[test]
+    fn impersonating_a_service_account_adds_its_groups() {
+        let store = Store::default();
+        let admin = vec!["system:masters".to_string()];
+        let request = Impersonation {
+            user: Some("system:serviceaccount:kube-system:coredns".into()),
+            ..Default::default()
+        };
+        let (_, groups) = impersonate(&store, "kubernetes-admin", &admin, &request).unwrap();
+        assert_eq!(
+            groups,
+            ["system:serviceaccounts", "system:serviceaccounts:kube-system", "system:authenticated"]
+        );
+        let groups_only = Impersonation { groups: vec!["dev".into()], ..Default::default() };
+        assert_eq!(impersonate(&store, "kubernetes-admin", &admin, &groups_only).unwrap_err().0, 400);
+    }
 
     #[test]
     fn cluster_scoped_status_subresource_is_recognized() {

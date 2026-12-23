@@ -4721,7 +4721,7 @@ fn decode_lease_spec(bytes: &[u8]) -> serde_json::Map<String, Value> {
     spec
 }
 
-fn decode_k8s_protobuf(body: &[u8]) -> Option<Value> {
+pub(crate) fn decode_k8s_protobuf(body: &[u8]) -> Option<Value> {
     let inner = body.strip_prefix(b"k8s\0")?;
     let mut api_version = String::from("v1");
     let mut kind = String::new();

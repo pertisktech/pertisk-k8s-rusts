@@ -482,6 +482,7 @@ where
         .get("content-type")
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
+    let impersonation = impersonation_headers(request.headers());
     match dispatch(
         &service,
         cert_user,
@@ -489,6 +490,7 @@ where
         &path,
         &query,
         authorization.as_deref(),
+        &impersonation,
         protocol.as_deref(),
         accept.as_deref(),
         request_content_type.as_deref(),
@@ -660,6 +662,7 @@ async fn dispatch(
     path: &str,
     query: &str,
     authorization: Option<&str>,
+    impersonation: &crate::authz::Impersonation,
     protocol: Option<&str>,
     accept: Option<&str>,
     content_type: Option<&str>,
@@ -705,6 +708,24 @@ async fn dispatch(
             body: b"client certificate required\n".to_vec(),
         };
     }
+    let user = match (user, impersonation.requested()) {
+        (Some(real), true) => {
+            match crate::authz::impersonate(&service.store, &real.username, &real.groups, impersonation) {
+                Ok((username, groups)) => Some(User { username, groups }),
+                Err((status, body)) => {
+                    return Dispatch::Bytes { status, content_type: "application/json", body };
+                }
+            }
+        }
+        (None, true) => {
+            return Dispatch::Bytes {
+                status: 401,
+                content_type: "text/plain",
+                body: b"impersonation requires an authenticated user\n".to_vec(),
+            };
+        }
+        (user, false) => user,
+    };
     if (method == "POST" || method == "GET")
         && path == "/apis/authentication.k8s.io/v1/selfsubjectreviews"
     {
@@ -727,8 +748,17 @@ async fn dispatch(
             || (path.starts_with("/apis/authorization.k8s.io/v1/namespaces/")
                 && path.ends_with("/localsubjectaccessreviews")))
     {
-        let mut req: serde_json::Value =
-            serde_json::from_slice(body).unwrap_or_else(|_| serde_json::json!({}));
+        // kubectl `auth can-i` posts protobuf.
+        let Some(mut req) = serde_json::from_slice::<serde_json::Value>(body)
+            .ok()
+            .or_else(|| crate::store::decode_k8s_protobuf(body))
+        else {
+            return Dispatch::Bytes {
+                status: 400,
+                content_type: "text/plain",
+                body: b"access review body is neither JSON nor Kubernetes protobuf\n".to_vec(),
+            };
+        };
         let check_user = req
             .pointer("/spec/user")
             .and_then(|v| v.as_str())
@@ -741,50 +771,13 @@ async fn dispatch(
             .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
             .or_else(|| user.as_ref().map(|u| u.groups.clone()))
             .unwrap_or_default();
-        let verb = req
-            .pointer("/spec/resourceAttributes/verb")
-            .and_then(|v| v.as_str())
-            .unwrap_or("get");
-        let group = req
-            .pointer("/spec/resourceAttributes/group")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let resource = req
-            .pointer("/spec/resourceAttributes/resource")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let ns = req
-            .pointer("/spec/resourceAttributes/namespace")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let test_method = match verb {
-            "create" => "POST",
-            "update" => "PUT",
-            "patch" => "PATCH",
-            "delete" => "DELETE",
-            _ => "GET",
-        };
-        let test_path = if group.is_empty() {
-            if ns.is_empty() {
-                format!("/api/v1/{resource}")
-            } else {
-                format!("/api/v1/namespaces/{ns}/{resource}")
-            }
-        } else if ns.is_empty() {
-            format!("/apis/{group}/v1/{resource}")
+        let allowed = if let Some(attributes) = req.pointer("/spec/resourceAttributes") {
+            crate::authz::review_allows(&service.store, &check_user, &check_groups, attributes)
+        } else if let Some(url) = req.pointer("/spec/nonResourceAttributes/path").and_then(|v| v.as_str()) {
+            crate::authz::authorize(&service.store, &check_user, &check_groups, "GET", url, "", &[]).is_ok()
         } else {
-            format!("/apis/{group}/v1/namespaces/{ns}/{resource}")
+            false
         };
-        let allowed = crate::authz::authorize(
-            &service.store,
-            &check_user,
-            &check_groups,
-            test_method,
-            &test_path,
-            "",
-            &[],
-        )
-        .is_ok();
         req["status"] = serde_json::json!({ "allowed": allowed });
         return Dispatch::Bytes {
             status: 201,
@@ -1019,6 +1012,7 @@ async fn serve_h2_connection(
                 .get("content-type")
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
+            let impersonation = impersonation_headers(request.headers());
             let target = if query.is_empty() { path.clone() } else { format!("{path}?{query}") };
             let mut body_stream = request.into_body();
             let mut body = Vec::new();
@@ -1039,6 +1033,7 @@ async fn serve_h2_connection(
                 &path,
                 &query,
                 authorization.as_deref(),
+                &impersonation,
                 protocol.as_deref(),
                 accept.as_deref(),
                 request_content_type.as_deref(),
@@ -1380,6 +1375,9 @@ async fn serve_h1_connection(
     }
     // Drop BufReader so we can write on `tls` and loop for the next request.
     drop(reader);
+    let impersonation = crate::authz::Impersonation::from_headers(
+        headers.iter().map(|(key, value)| (key.as_str(), value.as_str())),
+    );
     let who = request_user_label(cert_user.as_ref(), authorization.as_deref(), &service);
     // Match QUIC/H2: never log watch= lines (TLS-secret watch reconnect storms).
     if !query.contains("watch=") && should_log_access(&method) {
@@ -1392,6 +1390,7 @@ async fn serve_h1_connection(
         &path,
         &query,
         authorization.as_deref(),
+        &impersonation,
         protocol.as_deref(),
         accept.as_deref(),
         request_content_type.as_deref(),
@@ -1696,6 +1695,14 @@ fn public_request(method: &str, path: &str) -> bool {
         || (method == "GET" && path == "/api/v1/namespaces/kube-public/configmaps/cluster-info")
         || (method == "POST" && path == "/api/v1/bootstrap/kubelet")
         || (method == "GET" && path == "/api/v1/bootstrap/certs")
+}
+
+fn impersonation_headers(headers: &http::HeaderMap) -> crate::authz::Impersonation {
+    crate::authz::Impersonation::from_headers(
+        headers
+            .iter()
+            .filter_map(|(key, value)| Some((key.as_str(), value.to_str().ok()?))),
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -3607,6 +3614,46 @@ mod tests {
         assert!(kubelet.ca_key_pem.is_none());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A protobuf `SelfSubjectAccessReview` as `kubectl auth can-i` sends it.
+    fn protobuf_access_review(namespace: &str, verb: &str, resource: &str) -> Vec<u8> {
+        fn field(number: u8, bytes: &[u8]) -> Vec<u8> {
+            let mut out = vec![(number << 3) | 2, bytes.len() as u8];
+            out.extend_from_slice(bytes);
+            out
+        }
+        let attributes = [field(1, namespace.as_bytes()), field(2, verb.as_bytes()), field(5, resource.as_bytes())]
+            .concat();
+        let review = [field(1, b""), field(2, &field(1, &attributes))].concat();
+        let type_meta = [field(1, b"authorization.k8s.io/v1"), field(2, b"SelfSubjectAccessReview")].concat();
+        [b"k8s\0".to_vec(), field(1, &type_meta), field(2, &review)].concat()
+    }
+
+    #[tokio::test]
+    async fn can_i_answers_for_the_impersonated_user() {
+        let service = test_service(None);
+        let admin = User { username: "kubernetes-admin".into(), groups: vec!["system:masters".into()] };
+        let path = "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews";
+        let body = protobuf_access_review("default", "list", "secrets");
+        let review = |impersonation: crate::authz::Impersonation| {
+            let (service, admin, body) = (&service, admin.clone(), body.clone());
+            async move {
+                let reply = dispatch(
+                    service, Some(admin), "POST", path, "", None, &impersonation, None, None,
+                    Some("application/vnd.kubernetes.protobuf"), &body,
+                )
+                .await;
+                let Dispatch::Bytes { status, body, .. } = reply else { panic!("not a plain reply") };
+                assert_eq!(status, 201);
+                let review: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(review["spec"]["resourceAttributes"]["resource"], "secrets");
+                review["status"]["allowed"].as_bool().unwrap()
+            }
+        };
+        assert!(review(Default::default()).await);
+        let nobody = crate::authz::Impersonation { user: Some("nobody".into()), ..Default::default() };
+        assert!(!review(nobody).await);
     }
 
     fn test_service(pod_dir: Option<std::path::PathBuf>) -> Service {
