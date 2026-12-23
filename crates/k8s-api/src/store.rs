@@ -508,12 +508,9 @@ impl Store {
             Err(err) => return etcd_status(err),
         };
         let ts = now_rfc3339();
-        // One host sample for the whole list — per-pod host_usage + /proc walks
-        // previously pegged apiserver when UIs polled metrics.k8s.io/pods.
-        let (host_cpu_n, host_mem_ki, _) = host_usage();
-        // /proc is local to this apiserver node. Only attribute real process
-        // usage to pods scheduled here — otherwise every kube-apiserver-*
-        // PodMetrics clone shows the primary's CPU (kubectl top looks identical).
+        let usage_by_node = self.node_container_usage();
+        // Control-plane static pods run as host processes, not CRI containers;
+        // /proc only covers the ones on this apiserver's node.
         let local_node = local_node_name();
         let items: Vec<Value> = list["items"]
             .as_array()
@@ -524,43 +521,45 @@ impl Store {
                 name.map(|want| p["metadata"]["name"].as_str() == Some(want))
                     .unwrap_or(true)
             })
-            .map(|pod| {
+            .filter_map(|pod| {
                 let pod_name = pod["metadata"]["name"].as_str().unwrap_or("");
                 let pod_ns = pod["metadata"]["namespace"].as_str().unwrap_or("default");
-                let on_local = pod["spec"]["nodeName"]
-                    .as_str()
-                    .zip(local_node.as_deref())
-                    .is_some_and(|(n, local)| n == local);
+                let node = pod["spec"]["nodeName"].as_str().unwrap_or("");
+                let on_local = local_node.as_deref() == Some(node);
+                let usage = usage_by_node.get(node);
                 let containers: Vec<Value> = pod["spec"]["containers"]
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .map(|c| {
+                    .enumerate()
+                    .filter_map(|(index, c)| {
                         let cname = c["name"].as_str().unwrap_or("app");
-                        let (cpu, mem) = if on_local {
-                            container_usage(pod_name, cname, host_cpu_n, host_mem_ki)
-                        } else {
-                            // Stable stub for remote pods (not the primary's /proc).
-                            synthetic_container_usage(pod_name, cname, host_cpu_n, host_mem_ki)
-                        };
-                        json!({
-                            "name": cname,
-                            "usage": {
-                                "cpu": cpu,
-                                "memory": mem
+                        let runtime_name = crate::cri::app_container_name(pod_ns, pod_name, index, cname);
+                        let (cpu, mem) = match usage.and_then(|u| u.get(&runtime_name)) {
+                            Some(sample) => (
+                                format!("{}n", sample[0].as_u64()?),
+                                format!("{}Ki", sample[1].as_u64()? / 1024),
+                            ),
+                            None if on_local => {
+                                let (cpu_m, rss_ki) = lookup_process_usage(cname, pod_name)?;
+                                (format!("{cpu_m}m"), format!("{rss_ki}Ki"))
                             }
-                        })
+                            None => return None,
+                        };
+                        Some(json!({"name": cname, "usage": {"cpu": cpu, "memory": mem}}))
                     })
                     .collect();
-                json!({
-                    "metadata": {
-                        "name": pod_name,
-                        "namespace": pod_ns,
-                        "creationTimestamp": ts
-                    },
-                    "timestamp": ts,
-                    "window": "15s",
-                    "containers": containers
+                (!containers.is_empty()).then(|| {
+                    json!({
+                        "metadata": {
+                            "name": pod_name,
+                            "namespace": pod_ns,
+                            "creationTimestamp": ts
+                        },
+                        "timestamp": ts,
+                        "window": "15s",
+                        "containers": containers
+                    })
                 })
             })
             .collect();
@@ -588,6 +587,31 @@ impl Store {
         );
         metrics_cache_put(&cache_key, resp.1.clone());
         resp
+    }
+
+    /// Kubelet-published container usage per node, skipping samples older
+    /// than two minutes (a kubelet that stopped syncing).
+    fn node_container_usage(&self) -> std::collections::HashMap<String, serde_json::Map<String, Value>> {
+        let mut out = std::collections::HashMap::new();
+        let Ok(nodes) = self.etcd.range_prefix("/registry/nodes/") else {
+            return out;
+        };
+        let now = crate::kubelet_sync::unix_now();
+        for kv in nodes {
+            let Ok(node) = serde_json::from_slice::<Value>(&kv.value) else { continue };
+            let ann = &node["metadata"]["annotations"];
+            let fresh = ann[crate::kubelet_sync::CONTAINER_USAGE_AT]
+                .as_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                .is_some_and(|at| now.saturating_sub(at) <= 120);
+            let usage = ann[crate::kubelet_sync::CONTAINER_USAGE]
+                .as_str()
+                .and_then(|s| serde_json::from_str::<serde_json::Map<String, Value>>(s).ok());
+            if let (true, Some(usage), Some(name)) = (fresh, usage, node["metadata"]["name"].as_str()) {
+                out.insert(name.to_string(), usage);
+            }
+        }
+        out
     }
 
     fn node_stats_summary(&self, name: &str) -> (u16, Vec<u8>) {
@@ -2746,35 +2770,6 @@ fn local_node_name() -> Option<String> {
         }
     }
     None
-}
-
-fn container_usage(
-    pod_name: &str,
-    container_name: &str,
-    host_cpu_n: u64,
-    host_mem_ki: u64,
-) -> (String, String) {
-    if let Some((cpu_m, rss_ki)) = lookup_process_usage(container_name, pod_name) {
-        return (format!("{cpu_m}m"), format!("{rss_ki}Ki"));
-    }
-    synthetic_container_usage(pod_name, container_name, host_cpu_n, host_mem_ki)
-}
-
-fn synthetic_container_usage(
-    pod_name: &str,
-    container_name: &str,
-    host_cpu_n: u64,
-    host_mem_ki: u64,
-) -> (String, String) {
-    let mut hash = 1469598103934665603u64;
-    for b in pod_name.bytes().chain(container_name.bytes()) {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(1099511628211);
-    }
-    let host_m = (host_cpu_n / 1_000_000).max(20);
-    let cpu_m = ((hash % 17) + 2).min(host_m);
-    let mem_mi = ((hash >> 8) % 48 + 12).min((host_mem_ki / 1024).max(16));
-    (format!("{cpu_m}m"), format!("{mem_mi}Mi"))
 }
 
 fn lookup_process_usage(container_name: &str, pod_name: &str) -> Option<(u64, u64)> {

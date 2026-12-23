@@ -22,6 +22,19 @@ fn go_arch() -> &'static str {
 
 const DEFAULT_MAX_PODS: u32 = 110;
 
+/// Node annotation with this node's container usage, `{"<runtime name>":
+/// [cpu nanocores, working set bytes]}`, served as `metrics.k8s.io` PodMetrics.
+pub(crate) const CONTAINER_USAGE: &str = "metrics.pertisk.io/containers";
+/// Unix seconds of [`CONTAINER_USAGE`]; older samples are not served.
+pub(crate) const CONTAINER_USAGE_AT: &str = "metrics.pertisk.io/containers-at";
+
+pub(crate) fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 static MAX_PODS_FLAG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
 
 /// `kubelet --max-pods`; takes precedence over `maxPods` in `<root>/kubelet.yaml`.
@@ -114,6 +127,10 @@ fn upsert_node(client: &Client, name: &str, kubelet_port: Option<u16>, max_pods:
     annotations.insert("metrics.pertisk.io/fs-cap".into(), json!(fs_cap.to_string()));
     annotations.insert("metrics.pertisk.io/fs-used".into(), json!(fs_used.to_string()));
     annotations.insert("metrics.pertisk.io/fs-avail".into(), json!(fs_avail.to_string()));
+    if let Some(usage) = crate::cri::container_usage_by_name() {
+        annotations.insert(CONTAINER_USAGE.into(), json!(Value::Object(usage).to_string()));
+        annotations.insert(CONTAINER_USAGE_AT.into(), json!(unix_now().to_string()));
+    }
     node["metadata"]["annotations"] = serde_json::Value::Object(annotations);
     let mut status = json!({
         "conditions": [{

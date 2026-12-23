@@ -16,6 +16,7 @@ mod forward;
 mod gateway;
 mod gateway_ws;
 mod h3pool;
+mod hpa;
 mod images;
 pub mod ipam;
 mod k8s_proto;

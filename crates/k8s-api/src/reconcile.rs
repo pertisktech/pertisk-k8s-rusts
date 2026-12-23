@@ -83,7 +83,7 @@ pub fn sync_controllers(client: &Client) -> Result<String, ApiError> {
     let bound_pvcs = ensure_pvc_bindings(client).unwrap_or(0);
     let gc_pods = ensure_garbage_collection(client, &deployments, &daemonsets, &statefulsets, &jobs, &all_nodes)
         .unwrap_or(0);
-    let hpas = ensure_hpas(client).unwrap_or_else(|err| {
+    let hpas = crate::hpa::ensure_hpas(client).unwrap_or_else(|err| {
         eprintln!("hpa controller: {err}");
         0
     });
@@ -1896,70 +1896,6 @@ fn surplus_pods(pods: &[Value], deployments: &[Value], statefulsets: &[Value]) -
     out
 }
 
-fn ensure_hpas(client: &Client) -> Result<usize, ApiError> {
-    let hpas = list_items(client, "/apis/autoscaling/v2/horizontalpodautoscalers")?;
-    let mut updated = 0usize;
-    for mut hpa in hpas {
-        let ns = hpa["metadata"]["namespace"].as_str().unwrap_or("default").to_string();
-        let hpa_name = hpa["metadata"]["name"].as_str().unwrap_or("").to_string();
-        let target_kind = hpa["spec"]["scaleTargetRef"]["kind"].as_str().unwrap_or("");
-        let target_name = hpa["spec"]["scaleTargetRef"]["name"].as_str().unwrap_or("");
-        let target_path = match target_kind {
-            "Deployment" => format!("/apis/apps/v1/namespaces/{ns}/deployments/{target_name}"),
-            "StatefulSet" => format!("/apis/apps/v1/namespaces/{ns}/statefulsets/{target_name}"),
-            _ => continue,
-        };
-        let mut target = match client.get_json(&target_path) {
-            Ok(target) => target,
-            Err(err) => {
-                eprintln!("hpa {ns}/{hpa_name}: get {target_kind} {target_name}: {err}");
-                continue;
-            }
-        };
-        let current = number(&target["spec"]["replicas"]).unwrap_or(1);
-        let min_r = number(&hpa["spec"]["minReplicas"]).unwrap_or(1).max(1);
-        let max_r = number(&hpa["spec"]["maxReplicas"]).unwrap_or(10).max(min_r);
-        let desired = current.clamp(min_r, max_r);
-        if desired != current {
-            target["spec"]["replicas"] = json!(desired);
-            match client.put_json(&target_path, &target) {
-                Ok((code, body)) if code >= 300 => {
-                    eprintln!("hpa {ns}/{hpa_name}: scale {target_kind} {target_name} to {desired}: {code} {}", body["message"].as_str().unwrap_or(""));
-                    continue;
-                }
-                Err(err) => {
-                    eprintln!("hpa {ns}/{hpa_name}: scale {target_kind} {target_name} to {desired}: {err}");
-                    continue;
-                }
-                Ok(_) => {}
-            }
-            emit_event(
-                client,
-                &ns,
-                "HorizontalPodAutoscaler",
-                &hpa_name,
-                "SuccessfulRescale",
-                &format!("New size: {desired}; reason: HPA bounds [{min_r}, {max_r}]"),
-                "horizontal-pod-autoscaler",
-            );
-        }
-        if hpa["status"]["currentReplicas"] != json!(current)
-            || hpa["status"]["desiredReplicas"] != json!(desired)
-        {
-            hpa["status"] = json!({
-                "currentReplicas": current,
-                "desiredReplicas": desired
-            });
-            let hpa_path = format!(
-                "/apis/autoscaling/v2/namespaces/{ns}/horizontalpodautoscalers/{hpa_name}"
-            );
-            let _ = client.put_json(&hpa_path, &hpa);
-            updated += 1;
-        }
-    }
-    Ok(updated)
-}
-
 /// `Some(true)` for a succeeded Job, `Some(false)` for a failed one.
 fn job_finished(job: &Value) -> Option<bool> {
     let condition = |kind: &str| {
@@ -2230,7 +2166,7 @@ pub fn leader_identity() -> String {
     format!("{host}_{}", std::process::id())
 }
 
-fn emit_event(
+pub(crate) fn emit_event(
     client: &Client,
     namespace: &str,
     kind: &str,
@@ -2241,7 +2177,7 @@ fn emit_event(
 ) {
     let event_name = format!("{name}.{}", reason.to_lowercase());
     let now = crate::store::now_rfc3339();
-    let event_type = if matches!(reason, "Failed" | "Unhealthy" | "FailedScheduling") {
+    let event_type = if reason.starts_with("Failed") || reason == "Unhealthy" {
         "Warning"
     } else {
         "Normal"
@@ -2271,7 +2207,7 @@ fn emit_event(
     );
 }
 
-fn list_items(client: &Client, path: &str) -> Result<Vec<Value>, ApiError> {
+pub(crate) fn list_items(client: &Client, path: &str) -> Result<Vec<Value>, ApiError> {
     let list = client.get_json(path)?;
     Ok(list["items"].as_array().cloned().unwrap_or_default())
 }
@@ -2310,7 +2246,7 @@ fn pod_spec_from_template(template_spec: &Value, node_name: Option<&str>) -> Val
 
 /// Ready for workload status: Ready condition True, else all containers ready
 /// while phase is Running. Phase alone is not enough (probes can fail).
-fn pod_is_ready(pod: &Value) -> bool {
+pub(crate) fn pod_is_ready(pod: &Value) -> bool {
     if let Some(conditions) = pod["status"]["conditions"].as_array() {
         if let Some(ready) = conditions.iter().find(|c| c["type"] == "Ready") {
             return ready["status"] == "True";
@@ -2417,7 +2353,7 @@ fn endpoint_targets(endpoints: &Value, protocol: &str, service_port: u64) -> Str
         .join(",")
 }
 
-fn number(value: &Value) -> Option<u64> {
+pub(crate) fn number(value: &Value) -> Option<u64> {
     value
         .as_u64()
         .or_else(|| value.as_f64().map(|number| number as u64))

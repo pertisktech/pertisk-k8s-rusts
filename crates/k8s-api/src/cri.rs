@@ -2804,6 +2804,34 @@ fn host_pid(pod: &Value) -> bool {
     pod["spec"]["hostPID"].as_bool().unwrap_or(false)
 }
 
+/// `crictl stats` of the running containers: runtime name →
+/// `[cpu nanocores, memory working set bytes]`.
+pub(crate) fn container_usage_by_name() -> Option<serde_json::Map<String, Value>> {
+    let out = Command::new("crictl").args(["stats", "-o", "json"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_container_stats(&serde_json::from_slice(&out.stdout).ok()?)
+}
+
+fn parse_container_stats(stats: &Value) -> Option<serde_json::Map<String, Value>> {
+    let value = |v: &Value| v["value"].as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| v["value"].as_u64());
+    let mut out = serde_json::Map::new();
+    for entry in stats["stats"].as_array()? {
+        let Some(name) = entry["attributes"]["metadata"]["name"].as_str() else {
+            continue;
+        };
+        let (Some(cpu), Some(mem)) = (
+            value(&entry["cpu"]["usageNanoCores"]),
+            value(&entry["memory"]["workingSetBytes"]),
+        ) else {
+            continue;
+        };
+        out.insert(name.to_string(), json!([cpu, mem]));
+    }
+    Some(out)
+}
+
 pub(crate) fn parse_cpu_milli(raw: &str) -> Option<u64> {
     let s = raw.trim();
     if let Some(m) = s.strip_suffix('m') {
@@ -3191,6 +3219,19 @@ mod tests {
         assert_eq!(cfg["command"], json!(["/bin/sh", "-c"]));
         assert_eq!(cfg["args"], json!(["sleep 1"]));
         assert_eq!(cfg["log_path"], "app/0.log");
+    }
+
+    #[test]
+    fn container_stats_keep_usage_by_runtime_name() {
+        let stats = json!({"stats": [
+            {"attributes": {"metadata": {"name": "k8s-web-a"}},
+             "cpu": {"usageNanoCores": {"value": "1100593"}},
+             "memory": {"workingSetBytes": {"value": "75173888"}}},
+            {"attributes": {"metadata": {"name": "k8s-web-starting"}}, "cpu": {}, "memory": {}}
+        ]});
+        let usage = parse_container_stats(&stats).unwrap();
+        assert_eq!(usage.len(), 1);
+        assert_eq!(usage["k8s-web-a"], json!([1100593, 75173888]));
     }
 
     #[test]
