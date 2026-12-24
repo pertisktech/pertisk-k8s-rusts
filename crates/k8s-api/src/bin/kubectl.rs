@@ -171,6 +171,20 @@ enum Command {
         namespace: String,
         #[arg(long)]
         port: Option<u16>,
+        /// Pod restart policy: Always, OnFailure or Never.
+        #[arg(long)]
+        restart: Option<String>,
+        /// Environment variable KEY=VALUE (repeatable).
+        #[arg(long)]
+        env: Vec<String>,
+        /// Pod labels k=v,k2=v2 (default run=<name>).
+        #[arg(short = 'l', long)]
+        labels: Option<String>,
+        /// Use the arguments after -- as the container command, not its args.
+        #[arg(long)]
+        command: bool,
+        #[arg(last = true)]
+        args: Vec<String>,
     },
     /// Expose a resource as a new Kubernetes Service.
     Expose {
@@ -663,7 +677,25 @@ fn main() {
             image,
             namespace,
             port,
-        } => k8s_api::run_pod(&kubeconfig, &namespace, &name, &image, port),
+            restart,
+            env,
+            labels,
+            command,
+            args,
+        } => k8s_api::run_pod(
+            &kubeconfig,
+            &namespace,
+            &name,
+            &image,
+            &k8s_api::RunOptions {
+                port,
+                restart,
+                env,
+                labels,
+                command,
+                args,
+            },
+        ),
         Command::Expose {
             resource,
             name,

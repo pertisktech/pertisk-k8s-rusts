@@ -476,33 +476,88 @@ fn wait_pod_running(
     }
 }
 
+/// `kubectl run` flags beyond name and image.
+#[derive(Debug, Default)]
+pub struct RunOptions {
+    pub port: Option<u16>,
+    /// `Always`, `OnFailure` or `Never`.
+    pub restart: Option<String>,
+    /// `KEY=VALUE` pairs.
+    pub env: Vec<String>,
+    /// `k=v,k2=v2`; replaces the default `run=<name>` label.
+    pub labels: Option<String>,
+    /// Trailing arguments become the container command instead of its args.
+    pub command: bool,
+    pub args: Vec<String>,
+}
+
+pub fn run_pod_manifest(
+    namespace: &str,
+    name: &str,
+    image: &str,
+    opts: &RunOptions,
+) -> Result<Value, ApiError> {
+    let bad = ApiError::Message;
+    let mut container = json!({ "name": name, "image": image });
+    if let Some(p) = opts.port {
+        container["ports"] = json!([{"containerPort": p}]);
+    }
+    if !opts.env.is_empty() {
+        let env = opts
+            .env
+            .iter()
+            .map(|kv| match kv.split_once('=') {
+                Some((k, v)) if !k.is_empty() => Ok(json!({ "name": k, "value": v })),
+                _ => Err(bad(format!("invalid env: {kv:?} (want KEY=VALUE)"))),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        container["env"] = json!(env);
+    }
+    if !opts.args.is_empty() {
+        container[if opts.command { "command" } else { "args" }] = json!(opts.args);
+    } else if opts.command {
+        return Err(bad("--command needs a command after --".into()));
+    }
+    let labels = match &opts.labels {
+        Some(l) => {
+            let mut m = serde_json::Map::new();
+            for kv in l.split(',').filter(|s| !s.is_empty()) {
+                let (k, v) = kv
+                    .split_once('=')
+                    .ok_or_else(|| bad(format!("invalid label: {kv:?} (want k=v)")))?;
+                m.insert(k.to_string(), json!(v));
+            }
+            Value::Object(m)
+        }
+        None => json!({ "run": name }),
+    };
+    let mut spec = json!({ "containers": [container] });
+    if let Some(r) = &opts.restart {
+        let policy = match r.to_ascii_lowercase().as_str() {
+            "always" => "Always",
+            "onfailure" => "OnFailure",
+            "never" => "Never",
+            _ => return Err(bad(format!("invalid --restart {r:?} (Always, OnFailure or Never)"))),
+        };
+        spec["restartPolicy"] = json!(policy);
+    }
+    Ok(json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": { "name": name, "namespace": namespace, "labels": labels },
+        "spec": spec
+    }))
+}
+
 pub fn run_pod(
     kubeconfig: &Path,
     namespace: &str,
     name: &str,
     image: &str,
-    port: Option<u16>,
+    opts: &RunOptions,
 ) -> Result<String, ApiError> {
+    let pod = run_pod_manifest(namespace, name, image, opts)?;
     let client = Client::from_kubeconfig_file(kubeconfig)?;
-    let mut container = json!({
-        "name": name,
-        "image": image
-    });
-    if let Some(p) = port {
-        container["ports"] = json!([{"containerPort": p}]);
-    }
-    let pod = json!({
-        "apiVersion": "v1",
-        "kind": "Pod",
-        "metadata": {
-            "name": name,
-            "namespace": namespace,
-            "labels": { "run": name }
-        },
-        "spec": {
-            "containers": [container]
-        }
-    });
     let path = format!("/api/v1/namespaces/{namespace}/pods/{name}");
     client.put_json(&path, &pod)?;
     Ok(format!("pod/{name} created"))
@@ -1877,6 +1932,40 @@ fn node_roles(node: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_builds_restart_policy_env_labels_and_command() {
+        let plain = run_pod_manifest("default", "t", "busybox", &RunOptions::default()).unwrap();
+        assert_eq!(plain["metadata"]["labels"], json!({ "run": "t" }));
+        assert!(plain["spec"].get("restartPolicy").is_none());
+
+        let opts = RunOptions {
+            restart: Some("never".into()),
+            env: vec!["A=1".into(), "B=x=y".into()],
+            labels: Some("app=t,tier=x".into()),
+            args: vec!["sleep".into(), "3600".into()],
+            ..Default::default()
+        };
+        let pod = run_pod_manifest("ns", "t", "busybox", &opts).unwrap();
+        let c = &pod["spec"]["containers"][0];
+        assert_eq!(pod["spec"]["restartPolicy"], "Never");
+        assert_eq!(c["args"], json!(["sleep", "3600"]));
+        assert!(c.get("command").is_none());
+        assert_eq!(c["env"][1], json!({ "name": "B", "value": "x=y" }));
+        assert_eq!(pod["metadata"]["labels"], json!({ "app": "t", "tier": "x" }));
+
+        let cmd = RunOptions { command: true, args: vec!["sh".into()], ..Default::default() };
+        let pod = run_pod_manifest("ns", "t", "busybox", &cmd).unwrap();
+        assert_eq!(pod["spec"]["containers"][0]["command"], json!(["sh"]));
+
+        for bad in [
+            RunOptions { restart: Some("sometimes".into()), ..Default::default() },
+            RunOptions { env: vec!["NOEQ".into()], ..Default::default() },
+            RunOptions { command: true, ..Default::default() },
+        ] {
+            assert!(run_pod_manifest("ns", "t", "busybox", &bad).is_err());
+        }
+    }
 
     #[test]
     fn top_percent_of_allocatable() {

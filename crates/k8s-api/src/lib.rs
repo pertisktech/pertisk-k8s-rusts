@@ -55,7 +55,7 @@ pub use kubectl::{
     api_resources, api_versions, apply_file, auth_whoami, cluster_info, config_cmd, cordon_node,
     create_configmap, create_namespace, create_secret, debug_node_pod, delete, delete_file, describe,
     expose_resource, get, get_with_output, health, label_or_annotate, patch_resource,
-    rollout_restart, rollout_status, run_pod, scale, top, watch_get,
+    rollout_restart, rollout_status, run_pod, run_pod_manifest, scale, top, watch_get, RunOptions,
 };
 pub use gateway::{run as run_gateway, GatewayConfig};
 pub use server::{
