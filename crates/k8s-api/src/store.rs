@@ -787,6 +787,58 @@ impl Store {
         }
     }
 
+    /// Name of a PodDisruptionBudget that evicting the healthy `pod` would break.
+    /// No disruption controller maintains `status.disruptionsAllowed`, so the budget
+    /// is computed from the live pods. Terminating pods count as expected but not
+    /// healthy, so a second eviction waits for the first pod's replacement to be Ready.
+    fn eviction_budget_violation(&self, namespace: &str, pod: &Value) -> Result<Option<String>, String> {
+        if !pod_counts_for_budget(pod) || !pod_is_ready(pod) {
+            return Ok(None);
+        }
+        let Some(pdbs) = find("poddisruptionbudgets", "policy/v1") else {
+            return Ok(None);
+        };
+        let pdbs = self.list(pdbs, namespace)?;
+        let labels = &pod["metadata"]["labels"];
+        let mut pods: Option<Vec<Value>> = None;
+        for pdb in pdbs["items"].as_array().into_iter().flatten() {
+            let selector = &pdb["spec"]["selector"];
+            if !budget_selector_matches(selector, labels) {
+                continue;
+            }
+            if pods.is_none() {
+                let all = find("pods", "v1")
+                    .map(|r| self.list(r, namespace))
+                    .transpose()?
+                    .unwrap_or_default();
+                pods = Some(all["items"].as_array().cloned().unwrap_or_default());
+            }
+            let covered: Vec<&Value> = pods
+                .iter()
+                .flatten()
+                .filter(|p| pod_counts_for_budget(p))
+                .filter(|p| budget_selector_matches(selector, &p["metadata"]["labels"]))
+                .collect();
+            let expected = covered.len() as i64;
+            let healthy = covered
+                .iter()
+                .filter(|p| p["metadata"]["deletionTimestamp"].is_null() && pod_is_ready(p))
+                .count() as i64;
+            let spec = &pdb["spec"];
+            let allowed = if let Some(min) = budget_count(&spec["minAvailable"], expected) {
+                healthy - min
+            } else if let Some(max) = budget_count(&spec["maxUnavailable"], expected) {
+                max - (expected - healthy)
+            } else {
+                continue;
+            };
+            if allowed < 1 {
+                return Ok(Some(pdb["metadata"]["name"].as_str().unwrap_or("").to_string()));
+            }
+        }
+        Ok(None)
+    }
+
     /// POST `/api/v1/namespaces/{ns}/pods/{name}/eviction` — mark for deletion.
     fn pod_eviction(
         &self,
@@ -822,6 +874,20 @@ impl Store {
             Ok(None) => return status(404, format!("Pod {name} not found")),
             Err(err) => return etcd_status(err),
         };
+        if pod["metadata"]["deletionTimestamp"].as_str().is_none() {
+            match self.eviction_budget_violation(namespace, &pod) {
+                Ok(Some(pdb)) => {
+                    return status(
+                        429,
+                        format!(
+                            "Cannot evict pod as it would violate the pod's disruption budget. The disruption budget {pdb} needs more healthy pods"
+                        ),
+                    )
+                }
+                Ok(None) => {}
+                Err(err) => return etcd_status(err),
+            }
+        }
         let now = now_rfc3339();
         // Shorter grace on re-delete: adopt the smaller remaining window.
         if pod["metadata"]["deletionTimestamp"].as_str().is_some() {
@@ -4048,6 +4114,56 @@ fn matches_label_selector(item: &Value, selector: &str) -> bool {
     true
 }
 
+/// A policy/v1 PodDisruptionBudget selector: `matchLabels` plus `matchExpressions`;
+/// an empty selector covers every pod in the namespace.
+fn budget_selector_matches(selector: &Value, labels: &Value) -> bool {
+    let label = |key: &str| labels.get(key).and_then(Value::as_str);
+    let labels_ok = selector["matchLabels"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .all(|(k, v)| label(k) == v.as_str());
+    let expressions_ok = selector["matchExpressions"].as_array().into_iter().flatten().all(|e| {
+        let key = e["key"].as_str().unwrap_or("");
+        let values: Vec<&str> = e["values"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        match e["operator"].as_str().unwrap_or("") {
+            "In" => label(key).is_some_and(|v| values.contains(&v)),
+            "NotIn" => label(key).is_none_or(|v| !values.contains(&v)),
+            "Exists" => label(key).is_some(),
+            "DoesNotExist" => label(key).is_none(),
+            _ => false,
+        }
+    });
+    labels_ok && expressions_ok
+}
+
+/// Pods that finished do not count toward a disruption budget.
+fn pod_counts_for_budget(pod: &Value) -> bool {
+    !matches!(pod["status"]["phase"].as_str(), Some("Succeeded" | "Failed"))
+}
+
+fn pod_is_ready(pod: &Value) -> bool {
+    pod["status"]["conditions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|c| c["type"] == "Ready" && c["status"] == "True")
+}
+
+/// `minAvailable` / `maxUnavailable` as a pod count: an integer, or a percentage of
+/// `expected` rounded up (as upstream).
+fn budget_count(value: &Value, expected: i64) -> Option<i64> {
+    if let Some(n) = value.as_i64() {
+        return Some(n);
+    }
+    let s = value.as_str()?.trim();
+    if let Some(pct) = s.strip_suffix('%') {
+        let pct: i64 = pct.trim().parse().ok()?;
+        return Some((expected * pct + 99) / 100);
+    }
+    s.parse().ok()
+}
+
 fn matches_field_selector(item: &Value, selector: &str) -> bool {
     for part in selector.split(',') {
         let part = part.trim();
@@ -6177,6 +6293,73 @@ mod tests {
         let status: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(status["kind"], "Status");
         assert_eq!(status["code"], 404);
+    }
+
+    #[test]
+    fn eviction_respects_pod_disruption_budgets() {
+        let store = Store::default();
+        let pod = |name: &str, ready: &str| {
+            let body = json!({
+                "metadata": {"name": name, "namespace": "web", "labels": {"app": "ing"}},
+                "spec": {"containers": [{"name": "c", "image": "busybox"}]},
+            });
+            let (code, _) = store.handle("POST", "/api/v1/namespaces/web/pods", body.to_string().as_bytes());
+            assert_eq!(code, 201);
+            let status = json!({
+                "metadata": {"name": name, "namespace": "web"},
+                "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": ready}]},
+            });
+            let (code, _) = store.handle(
+                "PATCH",
+                &format!("/api/v1/namespaces/web/pods/{name}/status"),
+                status.to_string().as_bytes(),
+            );
+            assert_eq!(code, 200);
+        };
+        let evict = |name: &str| {
+            store
+                .handle("POST", &format!("/api/v1/namespaces/web/pods/{name}/eviction"), b"{}")
+                .0
+        };
+        for name in ["a", "b", "c"] {
+            pod(name, "True");
+        }
+        let (code, _) = store.handle(
+            "POST",
+            "/apis/policy/v1/namespaces/web/poddisruptionbudgets",
+            br#"{"metadata":{"name":"ing","namespace":"web"},"spec":{"minAvailable":2,"selector":{"matchLabels":{"app":"ing"}}}}"#,
+        );
+        assert_eq!(code, 201);
+
+        assert_eq!(evict("a"), 201);
+        // b and c are the last 2 healthy pods; the replacement is not Ready yet.
+        pod("d", "False");
+        let (code, body) = store.handle("POST", "/api/v1/namespaces/web/pods/b/eviction", b"{}");
+        assert_eq!(code, 429, "{}", String::from_utf8_lossy(&body));
+        let status: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status["reason"], "TooManyRequests");
+        // An unready pod is not protected.
+        assert_eq!(evict("d"), 201);
+
+        pod("e", "True");
+        assert_eq!(evict("b"), 201);
+
+        // maxUnavailable counts terminating pods as unavailable.
+        let (code, _) = store.handle(
+            "PUT",
+            "/apis/policy/v1/namespaces/web/poddisruptionbudgets/ing",
+            br#"{"metadata":{"name":"ing","namespace":"web"},"spec":{"maxUnavailable":"34%","selector":{"matchLabels":{"app":"ing"}}}}"#,
+        );
+        assert_eq!(code, 200);
+        assert_eq!(evict("c"), 429);
+    }
+
+    #[test]
+    fn budget_counts_round_percentages_up() {
+        assert_eq!(budget_count(&json!(2), 5), Some(2));
+        assert_eq!(budget_count(&json!("50%"), 3), Some(2));
+        assert_eq!(budget_count(&json!("34%"), 3), Some(2));
+        assert_eq!(budget_count(&json!(null), 3), None);
     }
 
     #[test]
