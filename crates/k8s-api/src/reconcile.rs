@@ -447,7 +447,8 @@ fn sidecar_decision(
         return SidecarDecision::Create;
     };
     if state.running {
-        return SidecarDecision::Running { started_at: state.started_at.clone() };
+        let started_at = cri_time(&state.started_at).unwrap_or_else(|| state.started_at.clone());
+        return SidecarDecision::Running { started_at };
     }
     let failed = state.exit_code != Some(0);
     if !(restart_policy == "Always" || (restart_policy == "OnFailure" && failed)) {
@@ -461,6 +462,11 @@ fn sidecar_decision(
     } else {
         SidecarDecision::BackOff { remaining_secs: delay - elapsed }
     }
+}
+
+/// A CRI timestamp (`2026-12-24T03:34:52.123456789Z`) at the API's second precision.
+fn cri_time(t: &str) -> Option<String> {
+    crate::kubectl::parse_rfc3339_secs(t).map(|s| crate::store::unix_secs_rfc3339(s as i64))
 }
 
 /// Status of app container `idx` (> 0) from its own CRI container, restarting
@@ -701,6 +707,17 @@ pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiE
                 .unwrap_or(true)
         };
 
+        // The container's own start, not the pod's: it moves on every restart.
+        let container_started_at = if host_managed {
+            started_at.clone()
+        } else if already {
+            runtime_state
+                .as_ref()
+                .and_then(|s| cri_time(&s.started_at))
+                .unwrap_or_else(|| started_at.clone())
+        } else {
+            crate::store::now_rfc3339()
+        };
         let previous_statuses = pod["status"]["containerStatuses"].clone();
         let now_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -766,7 +783,7 @@ pub fn mark_pods_running(client: &Client, node_name: &str) -> Result<usize, ApiE
                         "lastState": last_state,
                         "state": {
                             "running": {
-                                "startedAt": started_at
+                                "startedAt": container_started_at
                             }
                         }
                     })
@@ -2698,6 +2715,13 @@ mod tests {
         assert!(expired_orphans(vec!["logs y".into()], &mut seen, later).contains(&"logs y".to_string()));
         assert!(!seen.contains_key("sandbox x"), "claimed again: forgotten");
         assert!(expired_orphans(both(), &mut seen, later).len() == 1, "sandbox x restarts its grace");
+    }
+
+    #[test]
+    fn cri_times_drop_sub_second_precision() {
+        assert_eq!(cri_time("2026-12-24T03:34:52.123456789Z").as_deref(), Some("2026-12-24T03:34:52Z"));
+        assert_eq!(cri_time("2026-12-24T03:34:52Z").as_deref(), Some("2026-12-24T03:34:52Z"));
+        assert_eq!(cri_time(""), None);
     }
 
     #[test]
