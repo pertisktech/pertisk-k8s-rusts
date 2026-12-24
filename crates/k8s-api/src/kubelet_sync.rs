@@ -78,7 +78,8 @@ fn sync_inner(root: &Path, kubelet_port: Option<u16>) -> Result<String, ApiError
     let node_name = config
         .node_name()
         .ok_or_else(|| ApiError::message("kubelet.conf user is not system:node:<name>"))?;
-    let (node, ips) = upsert_node(&client, &node_name, kubelet_port, max_pods(root))?;
+    let host_usage = host_component_usage(root, &node_name);
+    let (node, ips) = upsert_node(&client, &node_name, kubelet_port, max_pods(root), host_usage)?;
     if kubelet_port.is_some() {
         crate::kubelet_node::ensure_serving_cert(root, &client, &node_name, &ips);
     }
@@ -98,6 +99,7 @@ fn upsert_node(
     name: &str,
     kubelet_port: Option<u16>,
     max_pods: u32,
+    host_usage: serde_json::Map<String, Value>,
 ) -> Result<(String, Vec<std::net::IpAddr>), ApiError> {
     let path = format!("/api/v1/nodes/{name}");
     let mut node = match client.get_json(&path) {
@@ -136,7 +138,10 @@ fn upsert_node(
     annotations.insert("metrics.pertisk.io/fs-cap".into(), json!(fs_cap.to_string()));
     annotations.insert("metrics.pertisk.io/fs-used".into(), json!(fs_used.to_string()));
     annotations.insert("metrics.pertisk.io/fs-avail".into(), json!(fs_avail.to_string()));
-    if let Some(usage) = crate::cri::container_usage_by_name() {
+    let cri_usage = crate::cri::container_usage_by_name();
+    if cri_usage.is_some() || !host_usage.is_empty() {
+        let mut usage = cri_usage.unwrap_or_default();
+        usage.extend(host_usage);
         annotations.insert(CONTAINER_USAGE.into(), json!(Value::Object(usage).to_string()));
         annotations.insert(CONTAINER_USAGE_AT.into(), json!(unix_now().to_string()));
     }
@@ -374,6 +379,31 @@ fn load_static_pods(root: &Path, node_name: &str) -> Result<Vec<Value>, ApiError
         pods.push(object);
     }
     Ok(pods)
+}
+
+/// [`CONTAINER_USAGE`] entries for the control-plane static pods the node
+/// supervisor runs as host processes. Without them only the apiserver behind
+/// the VIP could report its own node's components (from its local `/proc`).
+fn host_component_usage(root: &Path, node_name: &str) -> serde_json::Map<String, Value> {
+    let mut usage = serde_json::Map::new();
+    for pod in load_static_pods(root, node_name).unwrap_or_default() {
+        if !crate::runtime::host_process_managed(&pod) {
+            continue;
+        }
+        let ns = pod["metadata"]["namespace"].as_str().unwrap_or("kube-system");
+        let name = pod["metadata"]["name"].as_str().unwrap_or("");
+        for (index, container) in pod["spec"]["containers"].as_array().into_iter().flatten().enumerate() {
+            let cname = container["name"].as_str().unwrap_or("");
+            let Some((cpu_m, rss_ki)) = crate::store::host_component_usage(cname) else {
+                continue;
+            };
+            usage.insert(
+                crate::cri::app_container_name(ns, name, index, cname),
+                json!([cpu_m * 1_000_000, rss_ki * 1024]),
+            );
+        }
+    }
+    usage
 }
 
 /// Run container static pods (kube-vip) straight from the manifests, without

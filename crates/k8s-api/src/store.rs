@@ -2927,6 +2927,16 @@ fn local_node_name() -> Option<String> {
 }
 
 fn lookup_process_usage(container_name: &str, pod_name: &str) -> Option<(u64, u64)> {
+    process_usage(container_name, pod_name, 100)
+}
+
+/// `(cpu millicores, RSS KiB)` of a host-process control-plane component on
+/// this node, matched by process name only.
+pub(crate) fn host_component_usage(component: &str) -> Option<(u64, u64)> {
+    process_usage(component, "", 200)
+}
+
+fn process_usage(container_name: &str, pod_name: &str, min_score: u64) -> Option<(u64, u64)> {
     use std::collections::HashMap;
     use std::time::{Duration, Instant};
     struct ProcRow {
@@ -3031,6 +3041,9 @@ fn lookup_process_usage(container_name: &str, pod_name: &str) -> Option<(u64, u6
         } else {
             continue;
         };
+        if score < min_score {
+            continue;
+        }
         let cand = (score, *cpu_m, *rss_ki);
         if best.map(|b| cand > b).unwrap_or(true) {
             best = Some(cand);
