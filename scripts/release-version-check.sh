@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Fail if a release tag does not match Cargo.toml.
+# Set the workspace version from a release tag so the tag is the only place a
+# release number has to be written. Cargo.toml and Cargo.lock are rewritten in
+# place (CI checkout); binaries then report the tag through CARGO_PKG_VERSION.
 # Usage: release-version-check.sh <tag>
 set -euo pipefail
 
@@ -7,7 +9,10 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CARGO_TOML="$ROOT/Cargo.toml"
 
 cargo_version() {
-  awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' "$CARGO_TOML"
+  awk -F'"' '
+    /^\[/ { section = $0 }
+    section == "[workspace.package]" && /^version[[:space:]]*=/ { print $2; exit }
+  ' "$CARGO_TOML"
 }
 
 # 0.1.0 and v0.1.0 are the same release. Cargo.toml stores the number without v.
@@ -26,11 +31,20 @@ TAG="${1:-${K8S_RELEASE_TAG:-}}"
 
 PKG_VER="$(release_number "$TAG")"
 CARGO_VER="$(cargo_version)"
-[[ -n "$CARGO_VER" ]] || { echo "could not read version from Cargo.toml" >&2; exit 1; }
+[[ -n "$CARGO_VER" ]] || { echo "could not read [workspace.package] version from Cargo.toml" >&2; exit 1; }
 
 if [[ "$PKG_VER" != "$CARGO_VER" ]]; then
-  echo "Cargo.toml version $CARGO_VER does not match tag $TAG (expected $PKG_VER)" >&2
-  exit 1
+  tmp="$(mktemp)"
+  awk -v ver="$PKG_VER" '
+    /^\[/ { section = $0 }
+    section == "[workspace.package]" && !done && /^version[[:space:]]*=/ {
+      print "version = \"" ver "\""; done = 1; next
+    }
+    { print }
+  ' "$CARGO_TOML" >"$tmp"
+  mv "$tmp" "$CARGO_TOML"
+  (cd "$ROOT" && cargo update --workspace --offline 2>/dev/null || cargo update --workspace)
+  [[ "$(cargo_version)" == "$PKG_VER" ]] || { echo "failed to set Cargo.toml version to $PKG_VER" >&2; exit 1; }
 fi
 
-echo "release-version-check ok: tag=$TAG cargo=$CARGO_VER"
+echo "release-version-check ok: tag=$TAG cargo=$PKG_VER (was $CARGO_VER)"

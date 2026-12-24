@@ -33,7 +33,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu
-      - name: Verify tag matches Cargo.toml
+      - name: Set Cargo.toml version from tag
         run: ./scripts/release-version-check.sh "${GITHUB_REF_NAME}"
       - name: Build
         env:
