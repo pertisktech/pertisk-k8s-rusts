@@ -266,7 +266,7 @@ fn start_cri(namespace: &str, pod_name: &str, pod: &Value, image: &str, cname: &
     if let Err(err) = fs::create_dir_all(&dir) {
         return StartOutcome::CreateError(format!("create pod dir: {err}"));
     }
-    let uid = pod["metadata"]["uid"].as_str().unwrap_or(pod_name);
+    let uid = pod_uid(pod, pod_name);
     let host_network = pod["spec"]["hostNetwork"].as_bool().unwrap_or(false);
     if !host_network && !has_cni_config() {
         // Upstream NetworkPluginNotReady: wait for the CNI (e.g. kcni's DaemonSet)
@@ -280,7 +280,7 @@ fn start_cri(namespace: &str, pod_name: &str, pod: &Value, image: &str, cname: &
     // Write CRI logs into the kubelet layout so hostPath mounts of
     // `/var/log/pods` (promtail, etc.) see real files — not dangling
     // symlinks into /tmp/pertisk-cri outside that bind mount.
-    let log_dir = PathBuf::from("/var/log/pods").join(format!("{namespace}_{pod_name}_{uid}"));
+    let log_dir = pod_log_dir(namespace, pod_name, uid);
     if let Err(err) = fs::create_dir_all(&log_dir) {
         return StartOutcome::CreateError(format!("create log dir: {err}"));
     }
@@ -2083,6 +2083,19 @@ fn inspect_sandbox_json(pod_id: &str) -> Option<Value> {
     serde_json::from_slice(&out.stdout).ok()
 }
 
+/// Static pods from manifests have no uid; their name stands in for it.
+fn pod_uid<'a>(pod: &'a Value, pod_name: &'a str) -> &'a str {
+    pod["metadata"]["uid"]
+        .as_str()
+        .filter(|uid| !uid.is_empty())
+        .unwrap_or(pod_name)
+}
+
+/// `PodSandboxConfig.log_directory`: `/var/log/pods/<ns>_<pod>_<uid>`.
+fn pod_log_dir(namespace: &str, pod_name: &str, uid: &str) -> PathBuf {
+    PathBuf::from("/var/log/pods").join(format!("{namespace}_{pod_name}_{uid}"))
+}
+
 /// CRI `NamespaceMode::POD` and `NamespaceMode::NODE`.
 const NAMESPACE_MODE_POD: u32 = 0;
 const NAMESPACE_MODE_NODE: u32 = 2;
@@ -2159,17 +2172,17 @@ fn container_config_for(
             .unwrap_or_default()
     };
     let linux = build_linux_container(container, pod);
-    // Relative to PodSandboxConfig.log_directory (`/var/log/pods/<ns>_<pod>_<uid>`).
+    // Relative to PodSandboxConfig.log_directory. CRI-O's conmon does not create
+    // the container dir (containerd does), so it must match the sandbox's exactly.
     let k8s_container = container["name"].as_str().unwrap_or(cname);
+    let pod_name = pod["metadata"]["name"].as_str().unwrap_or("");
     let _ = fs::create_dir_all(
-        PathBuf::from("/var/log/pods")
-            .join(format!(
-                "{}_{}_{}",
-                pod["metadata"]["namespace"].as_str().unwrap_or(""),
-                pod["metadata"]["name"].as_str().unwrap_or(""),
-                pod["metadata"]["uid"].as_str().unwrap_or("")
-            ))
-            .join(k8s_container),
+        pod_log_dir(
+            pod["metadata"]["namespace"].as_str().unwrap_or(""),
+            pod_name,
+            pod_uid(pod, pod_name),
+        )
+        .join(k8s_container),
     );
     json!({
         "metadata": {"name": cname, "attempt": 1},
@@ -3366,6 +3379,21 @@ mod tests {
         assert_eq!(cfg["command"], json!(["/bin/sh", "-c"]));
         assert_eq!(cfg["args"], json!(["sleep 1"]));
         assert_eq!(cfg["log_path"], "app/0.log");
+    }
+
+    #[test]
+    fn static_pod_log_dir_uses_name_as_uid() {
+        let static_pod = json!({"metadata": {"name": "kube-vip-cp-1", "namespace": "kube-system"}});
+        let uid = pod_uid(&static_pod, "kube-vip-cp-1");
+        assert_eq!(uid, "kube-vip-cp-1");
+        assert_eq!(
+            pod_log_dir("kube-system", "kube-vip-cp-1", uid),
+            PathBuf::from("/var/log/pods/kube-system_kube-vip-cp-1_kube-vip-cp-1")
+        );
+        let empty_uid = json!({"metadata": {"name": "p", "uid": ""}});
+        assert_eq!(pod_uid(&empty_uid, "p"), "p");
+        let api_pod = json!({"metadata": {"name": "web", "uid": "abc"}});
+        assert_eq!(pod_uid(&api_pod, "web"), "abc");
     }
 
     #[test]
