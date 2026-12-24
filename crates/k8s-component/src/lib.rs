@@ -54,7 +54,7 @@ impl Component {
 }
 
 pub fn effective_release() -> EffectiveVersion {
-    EffectiveVersion::from_strings("v1.38.0", "v1.37.0", "v1.36.0")
+    EffectiveVersion::from_strings(k8s_release::DEFAULT_GIT_VERSION, "v1.37.0", "v1.36.0")
         .expect("built-in release parses")
 }
 

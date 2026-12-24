@@ -1,15 +1,15 @@
 //! Binary release metadata.
 //!
-//! The Go sources stamp this with `-ldflags -X`. Here the fallback is the
-//! Kubernetes minor this workspace targets. `set_dynamic_version` may replace
-//! the git version only when major, minor, and patch stay the same.
+//! The Go sources stamp this with `-ldflags -X`. Here the git version is the
+//! workspace version, which release CI sets from the tag. `set_dynamic_version`
+//! may replace it only when major, minor, and patch stay the same.
 
 use std::sync::RwLock;
 
 use crate::version::{self, Version};
 
 pub const DEFAULT_KUBE_BINARY_VERSION: &str = "1.38";
-pub const DEFAULT_GIT_VERSION: &str = "v1.38.0";
+pub const DEFAULT_GIT_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 
 static GIT_VERSION: RwLock<String> = RwLock::new(String::new());
 static GIT_VERSION_INIT: std::sync::Once = std::sync::Once::new();
@@ -112,7 +112,11 @@ mod tests {
     fn dynamic_version_must_keep_the_release_triple() {
         assert!(validate_dynamic_version("", DEFAULT_GIT_VERSION).is_err());
         assert!(validate_dynamic_version(DEFAULT_GIT_VERSION, DEFAULT_GIT_VERSION).is_ok());
-        assert!(validate_dynamic_version("v1.38.0-alpha.1", DEFAULT_GIT_VERSION).is_ok());
+        assert!(validate_dynamic_version(
+            &format!("{DEFAULT_GIT_VERSION}-alpha.1"),
+            DEFAULT_GIT_VERSION
+        )
+        .is_ok());
         assert!(validate_dynamic_version("v1.39.0", DEFAULT_GIT_VERSION).is_err());
         assert!(validate_dynamic_version(
             "v0.0.0-master+abc",
@@ -122,7 +126,10 @@ mod tests {
 
         let info = Info::get();
         assert_eq!(info.to_string(), DEFAULT_GIT_VERSION);
-        assert_eq!(default_build_binary_version().to_string(), "1.38.0");
+        assert_eq!(
+            default_build_binary_version().to_string(),
+            env!("CARGO_PKG_VERSION")
+        );
         set_dynamic_version(DEFAULT_GIT_VERSION).unwrap();
     }
 

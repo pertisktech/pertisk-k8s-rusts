@@ -20,7 +20,7 @@ use k8s_release::{highest_supported_version, parse, Version};
 
 pub use layout::{EtcdBackend, RunOptions, DEFAULT_ADVERTISE_ADDRESS, SLATEDB_ETCD_IMAGE};
 
-pub const DEFAULT_KUBERNETES_VERSION: &str = "v1.38.0";
+pub const DEFAULT_KUBERNETES_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Workflow {
@@ -598,7 +598,7 @@ mod tests {
         assert!(admin.contains("kubernetes-admin"));
         assert!(admin.contains("certificate-authority-data"));
         let manifest = std::fs::read_to_string(root.join("manifests/kube-apiserver.yaml")).unwrap();
-        assert!(manifest.contains("kube-apiserver:v1.38.0"));
+        assert!(manifest.contains(&format!("kube-apiserver:{DEFAULT_KUBERNETES_VERSION}")));
         let join = std::fs::read_to_string(root.join("join")).unwrap();
         assert!(join.contains("kubeadm join 127.0.0.1:6443"));
         assert!(join.contains("--discovery-token-ca-cert-hash sha256:"));
@@ -1052,7 +1052,7 @@ mod tests {
         .unwrap();
         assert!(std::fs::read_to_string(root.join("upgrade"))
             .unwrap()
-            .contains("upgraded to v1.38.0"));
+            .contains(&format!("upgraded to {DEFAULT_KUBERNETES_VERSION}")));
 
         options.root = std::path::PathBuf::from("/");
         let err = actions::run(&plan(Workflow::Init, options), "preflight").unwrap_err();
