@@ -360,6 +360,7 @@ impl Store {
 
 enum Target {
     Health,
+    Ready,
     Version,
     ApiVersions,
     ApiGroupList,
@@ -403,6 +404,7 @@ impl Store {
         };
         match target {
             Target::Health => (200, b"ok\n".to_vec()),
+            Target::Ready => self.readyz(),
             Target::Version => json_response(200, &version_body()),
             Target::ApiVersions => json_response(200, &api_versions_body()),
             Target::ApiGroupList => json_response(200, &api_group_list_body()),
@@ -429,6 +431,27 @@ impl Store {
             Target::Scale(resource, namespace, name) => {
                 self.scale_subresource(method, resource, &namespace, &name, body)
             }
+        }
+    }
+
+    /// `/readyz`: ready only while a linearizable read through the local etcd
+    /// member succeeds, i.e. the member has quorum and has caught up. Probes share
+    /// one read per second so they never pile up in the etcd client's queue.
+    /// `/livez` and `/healthz` stay unconditional so an etcd outage does not get
+    /// the apiserver restarted.
+    fn readyz(&self) -> (u16, Vec<u8>) {
+        use std::time::{Duration, Instant};
+        static LAST: Mutex<Option<(Instant, Result<(), String>)>> = Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let fresh = last
+            .as_ref()
+            .is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(1));
+        if !fresh {
+            *last = Some((Instant::now(), self.etcd.quorum_read(Duration::from_secs(3))));
+        }
+        match last.as_ref().map(|(_, r)| r) {
+            Some(Err(err)) => (500, format!("[-]etcd failed: {err}\nreadyz check failed\n").into_bytes()),
+            _ => (200, b"ok\n".to_vec()),
         }
     }
 
@@ -2110,7 +2133,8 @@ fn fan_out(watchers: &Mutex<Vec<Watcher>>, action: &'static str, object: &Value)
 fn route(path: &str) -> Option<Target> {
     let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
     match parts.as_slice() {
-        ["healthz" | "readyz" | "livez"] => Some(Target::Health),
+        ["healthz" | "livez"] => Some(Target::Health),
+        ["readyz"] | ["readyz", "etcd"] => Some(Target::Ready),
         ["version"] => Some(Target::Version),
         ["api"] => Some(Target::ApiVersions),
         ["api", "v1"] => Some(Target::ApiResourceList("v1".to_string())),
@@ -6352,6 +6376,15 @@ mod tests {
         );
         assert_eq!(code, 200);
         assert_eq!(evict("c"), 429);
+    }
+
+    #[test]
+    fn health_endpoints_answer_ok_with_a_reachable_store() {
+        let store = Store::default();
+        for path in ["/healthz", "/livez", "/readyz", "/readyz/etcd"] {
+            let (code, body) = store.handle("GET", path, b"");
+            assert_eq!((code, body.as_slice()), (200, &b"ok\n"[..]), "{path}");
+        }
     }
 
     #[test]

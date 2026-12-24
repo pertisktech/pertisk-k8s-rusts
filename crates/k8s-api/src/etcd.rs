@@ -547,7 +547,22 @@ impl Client {
         Ok(found)
     }
 
+    /// A linearizable read through this client's member: fails without quorum and
+    /// waits until the member has applied everything committed before it.
+    pub(crate) fn quorum_read(&self, timeout: Duration) -> Result<(), String> {
+        match &self.inner {
+            ClientInner::Local { .. } => Ok(()),
+            ClientInner::Remote { .. } => self
+                .call_within("/etcdserverpb.KV/Range", encode_range("\0", "", false), timeout)
+                .map(|_| ()),
+        }
+    }
+
     fn call(&self, path: &str, message: Vec<u8>) -> Result<Vec<u8>, String> {
+        self.call_within(path, message, CALL_TIMEOUT)
+    }
+
+    fn call_within(&self, path: &str, message: Vec<u8>, timeout: Duration) -> Result<Vec<u8>, String> {
         let ClientInner::Remote { jobs, .. } = &self.inner else {
             return Err("etcd local client cannot use gRPC call".into());
         };
@@ -560,7 +575,7 @@ impl Client {
             })
             .map_err(|_| "etcd client stopped".to_string())?;
         reply_rx
-            .recv_timeout(CALL_TIMEOUT)
+            .recv_timeout(timeout)
             .map_err(|_| "etcd call timed out".to_string())?
     }
 }
