@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::{Mutex, RwLock};
 
 use serde_json::{json, Value};
-use tokio::sync::mpsc::{Receiver, Sender, channel};
+use tokio::sync::mpsc::{channel, Receiver, Sender};
 
 use crate::etcd::{self, Client as EtcdClient, Server as EtcdServer};
 
@@ -15,60 +15,330 @@ struct Resource {
 }
 
 const RESOURCES: &[Resource] = &[
-    Resource { plural: "nodes", kind: "Node", api_version: "v1", namespaced: false },
-    Resource { plural: "namespaces", kind: "Namespace", api_version: "v1", namespaced: false },
-    Resource { plural: "configmaps", kind: "ConfigMap", api_version: "v1", namespaced: true },
-    Resource { plural: "secrets", kind: "Secret", api_version: "v1", namespaced: true },
-    Resource { plural: "pods", kind: "Pod", api_version: "v1", namespaced: true },
-    Resource { plural: "services", kind: "Service", api_version: "v1", namespaced: true },
-    Resource { plural: "endpoints", kind: "Endpoints", api_version: "v1", namespaced: true },
-    Resource { plural: "events", kind: "Event", api_version: "v1", namespaced: true },
-    Resource { plural: "serviceaccounts", kind: "ServiceAccount", api_version: "v1", namespaced: true },
-    Resource { plural: "persistentvolumes", kind: "PersistentVolume", api_version: "v1", namespaced: false },
-    Resource { plural: "persistentvolumeclaims", kind: "PersistentVolumeClaim", api_version: "v1", namespaced: true },
-    Resource { plural: "limitranges", kind: "LimitRange", api_version: "v1", namespaced: true },
-    Resource { plural: "resourcequotas", kind: "ResourceQuota", api_version: "v1", namespaced: true },
-    Resource { plural: "replicationcontrollers", kind: "ReplicationController", api_version: "v1", namespaced: true },
-    Resource { plural: "podtemplates", kind: "PodTemplate", api_version: "v1", namespaced: true },
-    Resource { plural: "componentstatuses", kind: "ComponentStatus", api_version: "v1", namespaced: false },
-    Resource { plural: "deployments", kind: "Deployment", api_version: "apps/v1", namespaced: true },
-    Resource { plural: "daemonsets", kind: "DaemonSet", api_version: "apps/v1", namespaced: true },
-    Resource { plural: "replicasets", kind: "ReplicaSet", api_version: "apps/v1", namespaced: true },
-    Resource { plural: "statefulsets", kind: "StatefulSet", api_version: "apps/v1", namespaced: true },
-    Resource { plural: "jobs", kind: "Job", api_version: "batch/v1", namespaced: true },
-    Resource { plural: "cronjobs", kind: "CronJob", api_version: "batch/v1", namespaced: true },
-    Resource { plural: "ingresses", kind: "Ingress", api_version: "networking.k8s.io/v1", namespaced: true },
-    Resource { plural: "ingressclasses", kind: "IngressClass", api_version: "networking.k8s.io/v1", namespaced: false },
-    Resource { plural: "networkpolicies", kind: "NetworkPolicy", api_version: "networking.k8s.io/v1", namespaced: true },
-    Resource { plural: "endpointslices", kind: "EndpointSlice", api_version: "discovery.k8s.io/v1", namespaced: true },
-    Resource { plural: "events", kind: "Event", api_version: "events.k8s.io/v1", namespaced: true },
-    Resource { plural: "storageclasses", kind: "StorageClass", api_version: "storage.k8s.io/v1", namespaced: false },
-    Resource { plural: "csidrivers", kind: "CSIDriver", api_version: "storage.k8s.io/v1", namespaced: false },
-    Resource { plural: "csinodes", kind: "CSINode", api_version: "storage.k8s.io/v1", namespaced: false },
-    Resource { plural: "csistoragecapacities", kind: "CSIStorageCapacity", api_version: "storage.k8s.io/v1", namespaced: true },
-    Resource { plural: "volumeattachments", kind: "VolumeAttachment", api_version: "storage.k8s.io/v1", namespaced: false },
-    Resource { plural: "priorityclasses", kind: "PriorityClass", api_version: "scheduling.k8s.io/v1", namespaced: false },
-    Resource { plural: "runtimeclasses", kind: "RuntimeClass", api_version: "node.k8s.io/v1", namespaced: false },
-    Resource { plural: "horizontalpodautoscalers", kind: "HorizontalPodAutoscaler", api_version: "autoscaling/v2", namespaced: true },
-    Resource { plural: "horizontalpodautoscalers", kind: "HorizontalPodAutoscaler", api_version: "autoscaling/v1", namespaced: true },
-    Resource { plural: "poddisruptionbudgets", kind: "PodDisruptionBudget", api_version: "policy/v1", namespaced: true },
-    Resource { plural: "leases", kind: "Lease", api_version: "coordination.k8s.io/v1", namespaced: true },
-    Resource { plural: "certificatesigningrequests", kind: "CertificateSigningRequest", api_version: "certificates.k8s.io/v1", namespaced: false },
-    Resource { plural: "mutatingwebhookconfigurations", kind: "MutatingWebhookConfiguration", api_version: "admissionregistration.k8s.io/v1", namespaced: false },
-    Resource { plural: "validatingwebhookconfigurations", kind: "ValidatingWebhookConfiguration", api_version: "admissionregistration.k8s.io/v1", namespaced: false },
-    Resource { plural: "validatingadmissionpolicies", kind: "ValidatingAdmissionPolicy", api_version: "admissionregistration.k8s.io/v1", namespaced: false },
-    Resource { plural: "validatingadmissionpolicybindings", kind: "ValidatingAdmissionPolicyBinding", api_version: "admissionregistration.k8s.io/v1", namespaced: false },
-    Resource { plural: "flowschemas", kind: "FlowSchema", api_version: "flowcontrol.apiserver.k8s.io/v1", namespaced: false },
-    Resource { plural: "prioritylevelconfigurations", kind: "PriorityLevelConfiguration", api_version: "flowcontrol.apiserver.k8s.io/v1", namespaced: false },
-    Resource { plural: "deviceclasses", kind: "DeviceClass", api_version: "resource.k8s.io/v1", namespaced: false },
-    Resource { plural: "resourceclaims", kind: "ResourceClaim", api_version: "resource.k8s.io/v1", namespaced: true },
-    Resource { plural: "resourceclaimtemplates", kind: "ResourceClaimTemplate", api_version: "resource.k8s.io/v1", namespaced: true },
-    Resource { plural: "resourceslices", kind: "ResourceSlice", api_version: "resource.k8s.io/v1", namespaced: false },
-    Resource { plural: "devicetaintrules", kind: "DeviceTaintRule", api_version: "resource.k8s.io/v1", namespaced: false },
-    Resource { plural: "workloads", kind: "Workload", api_version: "scheduling.k8s.io/v1", namespaced: true },
-    Resource { plural: "podgroups", kind: "PodGroup", api_version: "scheduling.k8s.io/v1", namespaced: true },
-    Resource { plural: "compositepodgroups", kind: "CompositePodGroup", api_version: "scheduling.k8s.io/v1beta1", namespaced: true },
-    Resource { plural: "storagemigrations", kind: "StorageVersionMigration", api_version: "storagemigration.k8s.io/v1", namespaced: false },
+    Resource {
+        plural: "nodes",
+        kind: "Node",
+        api_version: "v1",
+        namespaced: false,
+    },
+    Resource {
+        plural: "namespaces",
+        kind: "Namespace",
+        api_version: "v1",
+        namespaced: false,
+    },
+    Resource {
+        plural: "configmaps",
+        kind: "ConfigMap",
+        api_version: "v1",
+        namespaced: true,
+    },
+    Resource {
+        plural: "secrets",
+        kind: "Secret",
+        api_version: "v1",
+        namespaced: true,
+    },
+    Resource {
+        plural: "pods",
+        kind: "Pod",
+        api_version: "v1",
+        namespaced: true,
+    },
+    Resource {
+        plural: "services",
+        kind: "Service",
+        api_version: "v1",
+        namespaced: true,
+    },
+    Resource {
+        plural: "endpoints",
+        kind: "Endpoints",
+        api_version: "v1",
+        namespaced: true,
+    },
+    Resource {
+        plural: "events",
+        kind: "Event",
+        api_version: "v1",
+        namespaced: true,
+    },
+    Resource {
+        plural: "serviceaccounts",
+        kind: "ServiceAccount",
+        api_version: "v1",
+        namespaced: true,
+    },
+    Resource {
+        plural: "persistentvolumes",
+        kind: "PersistentVolume",
+        api_version: "v1",
+        namespaced: false,
+    },
+    Resource {
+        plural: "persistentvolumeclaims",
+        kind: "PersistentVolumeClaim",
+        api_version: "v1",
+        namespaced: true,
+    },
+    Resource {
+        plural: "limitranges",
+        kind: "LimitRange",
+        api_version: "v1",
+        namespaced: true,
+    },
+    Resource {
+        plural: "resourcequotas",
+        kind: "ResourceQuota",
+        api_version: "v1",
+        namespaced: true,
+    },
+    Resource {
+        plural: "replicationcontrollers",
+        kind: "ReplicationController",
+        api_version: "v1",
+        namespaced: true,
+    },
+    Resource {
+        plural: "podtemplates",
+        kind: "PodTemplate",
+        api_version: "v1",
+        namespaced: true,
+    },
+    Resource {
+        plural: "componentstatuses",
+        kind: "ComponentStatus",
+        api_version: "v1",
+        namespaced: false,
+    },
+    Resource {
+        plural: "deployments",
+        kind: "Deployment",
+        api_version: "apps/v1",
+        namespaced: true,
+    },
+    Resource {
+        plural: "daemonsets",
+        kind: "DaemonSet",
+        api_version: "apps/v1",
+        namespaced: true,
+    },
+    Resource {
+        plural: "replicasets",
+        kind: "ReplicaSet",
+        api_version: "apps/v1",
+        namespaced: true,
+    },
+    Resource {
+        plural: "statefulsets",
+        kind: "StatefulSet",
+        api_version: "apps/v1",
+        namespaced: true,
+    },
+    Resource {
+        plural: "jobs",
+        kind: "Job",
+        api_version: "batch/v1",
+        namespaced: true,
+    },
+    Resource {
+        plural: "cronjobs",
+        kind: "CronJob",
+        api_version: "batch/v1",
+        namespaced: true,
+    },
+    Resource {
+        plural: "ingresses",
+        kind: "Ingress",
+        api_version: "networking.k8s.io/v1",
+        namespaced: true,
+    },
+    Resource {
+        plural: "ingressclasses",
+        kind: "IngressClass",
+        api_version: "networking.k8s.io/v1",
+        namespaced: false,
+    },
+    Resource {
+        plural: "networkpolicies",
+        kind: "NetworkPolicy",
+        api_version: "networking.k8s.io/v1",
+        namespaced: true,
+    },
+    Resource {
+        plural: "endpointslices",
+        kind: "EndpointSlice",
+        api_version: "discovery.k8s.io/v1",
+        namespaced: true,
+    },
+    Resource {
+        plural: "events",
+        kind: "Event",
+        api_version: "events.k8s.io/v1",
+        namespaced: true,
+    },
+    Resource {
+        plural: "storageclasses",
+        kind: "StorageClass",
+        api_version: "storage.k8s.io/v1",
+        namespaced: false,
+    },
+    Resource {
+        plural: "csidrivers",
+        kind: "CSIDriver",
+        api_version: "storage.k8s.io/v1",
+        namespaced: false,
+    },
+    Resource {
+        plural: "csinodes",
+        kind: "CSINode",
+        api_version: "storage.k8s.io/v1",
+        namespaced: false,
+    },
+    Resource {
+        plural: "csistoragecapacities",
+        kind: "CSIStorageCapacity",
+        api_version: "storage.k8s.io/v1",
+        namespaced: true,
+    },
+    Resource {
+        plural: "volumeattachments",
+        kind: "VolumeAttachment",
+        api_version: "storage.k8s.io/v1",
+        namespaced: false,
+    },
+    Resource {
+        plural: "priorityclasses",
+        kind: "PriorityClass",
+        api_version: "scheduling.k8s.io/v1",
+        namespaced: false,
+    },
+    Resource {
+        plural: "runtimeclasses",
+        kind: "RuntimeClass",
+        api_version: "node.k8s.io/v1",
+        namespaced: false,
+    },
+    Resource {
+        plural: "horizontalpodautoscalers",
+        kind: "HorizontalPodAutoscaler",
+        api_version: "autoscaling/v2",
+        namespaced: true,
+    },
+    Resource {
+        plural: "horizontalpodautoscalers",
+        kind: "HorizontalPodAutoscaler",
+        api_version: "autoscaling/v1",
+        namespaced: true,
+    },
+    Resource {
+        plural: "poddisruptionbudgets",
+        kind: "PodDisruptionBudget",
+        api_version: "policy/v1",
+        namespaced: true,
+    },
+    Resource {
+        plural: "leases",
+        kind: "Lease",
+        api_version: "coordination.k8s.io/v1",
+        namespaced: true,
+    },
+    Resource {
+        plural: "certificatesigningrequests",
+        kind: "CertificateSigningRequest",
+        api_version: "certificates.k8s.io/v1",
+        namespaced: false,
+    },
+    Resource {
+        plural: "mutatingwebhookconfigurations",
+        kind: "MutatingWebhookConfiguration",
+        api_version: "admissionregistration.k8s.io/v1",
+        namespaced: false,
+    },
+    Resource {
+        plural: "validatingwebhookconfigurations",
+        kind: "ValidatingWebhookConfiguration",
+        api_version: "admissionregistration.k8s.io/v1",
+        namespaced: false,
+    },
+    Resource {
+        plural: "validatingadmissionpolicies",
+        kind: "ValidatingAdmissionPolicy",
+        api_version: "admissionregistration.k8s.io/v1",
+        namespaced: false,
+    },
+    Resource {
+        plural: "validatingadmissionpolicybindings",
+        kind: "ValidatingAdmissionPolicyBinding",
+        api_version: "admissionregistration.k8s.io/v1",
+        namespaced: false,
+    },
+    Resource {
+        plural: "flowschemas",
+        kind: "FlowSchema",
+        api_version: "flowcontrol.apiserver.k8s.io/v1",
+        namespaced: false,
+    },
+    Resource {
+        plural: "prioritylevelconfigurations",
+        kind: "PriorityLevelConfiguration",
+        api_version: "flowcontrol.apiserver.k8s.io/v1",
+        namespaced: false,
+    },
+    Resource {
+        plural: "deviceclasses",
+        kind: "DeviceClass",
+        api_version: "resource.k8s.io/v1",
+        namespaced: false,
+    },
+    Resource {
+        plural: "resourceclaims",
+        kind: "ResourceClaim",
+        api_version: "resource.k8s.io/v1",
+        namespaced: true,
+    },
+    Resource {
+        plural: "resourceclaimtemplates",
+        kind: "ResourceClaimTemplate",
+        api_version: "resource.k8s.io/v1",
+        namespaced: true,
+    },
+    Resource {
+        plural: "resourceslices",
+        kind: "ResourceSlice",
+        api_version: "resource.k8s.io/v1",
+        namespaced: false,
+    },
+    Resource {
+        plural: "devicetaintrules",
+        kind: "DeviceTaintRule",
+        api_version: "resource.k8s.io/v1",
+        namespaced: false,
+    },
+    Resource {
+        plural: "workloads",
+        kind: "Workload",
+        api_version: "scheduling.k8s.io/v1",
+        namespaced: true,
+    },
+    Resource {
+        plural: "podgroups",
+        kind: "PodGroup",
+        api_version: "scheduling.k8s.io/v1",
+        namespaced: true,
+    },
+    Resource {
+        plural: "compositepodgroups",
+        kind: "CompositePodGroup",
+        api_version: "scheduling.k8s.io/v1beta1",
+        namespaced: true,
+    },
+    Resource {
+        plural: "storagemigrations",
+        kind: "StorageVersionMigration",
+        api_version: "storagemigration.k8s.io/v1",
+        namespaced: false,
+    },
     Resource {
         plural: "customresourcedefinitions",
         kind: "CustomResourceDefinition",
@@ -81,10 +351,30 @@ const RESOURCES: &[Resource] = &[
         api_version: "apiregistration.k8s.io/v1",
         namespaced: false,
     },
-    Resource { plural: "clusterroles", kind: "ClusterRole", api_version: "rbac.authorization.k8s.io/v1", namespaced: false },
-    Resource { plural: "clusterrolebindings", kind: "ClusterRoleBinding", api_version: "rbac.authorization.k8s.io/v1", namespaced: false },
-    Resource { plural: "roles", kind: "Role", api_version: "rbac.authorization.k8s.io/v1", namespaced: true },
-    Resource { plural: "rolebindings", kind: "RoleBinding", api_version: "rbac.authorization.k8s.io/v1", namespaced: true },
+    Resource {
+        plural: "clusterroles",
+        kind: "ClusterRole",
+        api_version: "rbac.authorization.k8s.io/v1",
+        namespaced: false,
+    },
+    Resource {
+        plural: "clusterrolebindings",
+        kind: "ClusterRoleBinding",
+        api_version: "rbac.authorization.k8s.io/v1",
+        namespaced: false,
+    },
+    Resource {
+        plural: "roles",
+        kind: "Role",
+        api_version: "rbac.authorization.k8s.io/v1",
+        namespaced: true,
+    },
+    Resource {
+        plural: "rolebindings",
+        kind: "RoleBinding",
+        api_version: "rbac.authorization.k8s.io/v1",
+        namespaced: true,
+    },
 ];
 
 #[derive(Clone)]
@@ -161,7 +451,10 @@ const MAX_WATCHES_PER_CONN: usize = 16;
 /// Top holders of `kind` watches in `namespace`, e.g. `system:node:a×40 admin@10.0.0.9:5000×24`.
 fn watch_holders(watchers: &[Watcher], kind: &str, namespace: &str) -> String {
     let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for w in watchers.iter().filter(|w| w.kind == kind && w.namespace == namespace) {
+    for w in watchers
+        .iter()
+        .filter(|w| w.kind == kind && w.namespace == namespace)
+    {
         let holder = if w.conn.is_empty() {
             w.owner.clone()
         } else {
@@ -212,7 +505,10 @@ impl Store {
     /// Helm release Secrets are left intact so `helm` history/rollback still works;
     /// Secret *lists* avoid loading them via keys-only ranges.
     fn compact_heavy_etcd_values(&self) {
-        let Ok(found) = self.etcd.range_prefix("/registry/customresourcedefinitions/") else {
+        let Ok(found) = self
+            .etcd
+            .range_prefix("/registry/customresourcedefinitions/")
+        else {
             return;
         };
         let mut rewritten = 0usize;
@@ -247,7 +543,10 @@ impl Store {
 
     /// Re-register CRD API routes after process restart (dynamic_crds is in-memory).
     fn reload_crds_from_store(&self) {
-        let Ok(found) = self.etcd.range_prefix("/registry/customresourcedefinitions/") else {
+        let Ok(found) = self
+            .etcd
+            .range_prefix("/registry/customresourcedefinitions/")
+        else {
             return;
         };
         for item in found {
@@ -283,7 +582,6 @@ impl Store {
             }
         }
     }
-
 
     pub(crate) fn connect(addr: std::net::SocketAddr) -> Result<Self, crate::ApiError> {
         Self::connect_target(crate::etcd::Target::plain(addr), addr)
@@ -321,7 +619,10 @@ impl Store {
                 crate::etcd::FeedItem::Gap => {
                     // Closing every watch makes clients re-list and re-watch.
                     let mut watchers = watchers.lock().expect("watchers");
-                    eprintln!("[watch] etcd watch gap; closing {} watchers", watchers.len());
+                    eprintln!(
+                        "[watch] etcd watch gap; closing {} watchers",
+                        watchers.len()
+                    );
                     watchers.clear();
                 }
             },
@@ -346,7 +647,10 @@ impl Store {
     }
 
     pub fn etcd_addr(&self) -> std::net::SocketAddr {
-        self.server.as_ref().map(EtcdServer::addr).unwrap_or(self.endpoint)
+        self.server
+            .as_ref()
+            .map(EtcdServer::addr)
+            .unwrap_or(self.endpoint)
     }
 
     fn read_lock(&self) -> std::sync::RwLockReadGuard<'_, ()> {
@@ -422,9 +726,7 @@ impl Store {
             Target::Status(resource, namespace, name) => {
                 self.status_subresource(method, resource, &namespace, &name, body)
             }
-            Target::Binding(namespace, name) => {
-                self.pod_binding(method, &namespace, &name, body)
-            }
+            Target::Binding(namespace, name) => self.pod_binding(method, &namespace, &name, body),
             Target::Eviction(namespace, name) => {
                 self.pod_eviction(method, &namespace, &name, query, body)
             }
@@ -447,10 +749,16 @@ impl Store {
             .as_ref()
             .is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(1));
         if !fresh {
-            *last = Some((Instant::now(), self.etcd.quorum_read(Duration::from_secs(3))));
+            *last = Some((
+                Instant::now(),
+                self.etcd.quorum_read(Duration::from_secs(3)),
+            ));
         }
         match last.as_ref().map(|(_, r)| r) {
-            Some(Err(err)) => (500, format!("[-]etcd failed: {err}\nreadyz check failed\n").into_bytes()),
+            Some(Err(err)) => (
+                500,
+                format!("[-]etcd failed: {err}\nreadyz check failed\n").into_bytes(),
+            ),
             _ => (200, b"ok\n".to_vec()),
         }
     }
@@ -568,7 +876,8 @@ impl Store {
                     .enumerate()
                     .filter_map(|(index, c)| {
                         let cname = c["name"].as_str().unwrap_or("app");
-                        let runtime_name = crate::cri::app_container_name(pod_ns, pod_name, index, cname);
+                        let runtime_name =
+                            crate::cri::app_container_name(pod_ns, pod_name, index, cname);
                         let (cpu, mem) = match usage.and_then(|u| u.get(&runtime_name)) {
                             Some(sample) => (
                                 format!("{}n", sample[0].as_u64()?),
@@ -625,14 +934,18 @@ impl Store {
 
     /// Kubelet-published container usage per node, skipping samples older
     /// than two minutes (a kubelet that stopped syncing).
-    fn node_container_usage(&self) -> std::collections::HashMap<String, serde_json::Map<String, Value>> {
+    fn node_container_usage(
+        &self,
+    ) -> std::collections::HashMap<String, serde_json::Map<String, Value>> {
         let mut out = std::collections::HashMap::new();
         let Ok(nodes) = self.etcd.range_prefix("/registry/nodes/") else {
             return out;
         };
         let now = crate::kubelet_sync::unix_now();
         for kv in nodes {
-            let Ok(node) = serde_json::from_slice::<Value>(&kv.value) else { continue };
+            let Ok(node) = serde_json::from_slice::<Value>(&kv.value) else {
+                continue;
+            };
             let ann = &node["metadata"]["annotations"];
             let fresh = ann[crate::kubelet_sync::CONTAINER_USAGE_AT]
                 .as_str()
@@ -641,7 +954,9 @@ impl Store {
             let usage = ann[crate::kubelet_sync::CONTAINER_USAGE]
                 .as_str()
                 .and_then(|s| serde_json::from_str::<serde_json::Map<String, Value>>(s).ok());
-            if let (true, Some(usage), Some(name)) = (fresh, usage, node["metadata"]["name"].as_str()) {
+            if let (true, Some(usage), Some(name)) =
+                (fresh, usage, node["metadata"]["name"].as_str())
+            {
                 out.insert(name.to_string(), usage);
             }
         }
@@ -660,22 +975,40 @@ impl Store {
         if let Some(res) = find("nodes", "v1") {
             if let Ok(Some(node)) = self.get(res, "", name) {
                 let ann = &node["metadata"]["annotations"];
-                if let Some(v) = ann["metrics.pertisk.io/cpu-nano"].as_str().and_then(|s| s.parse().ok()) {
+                if let Some(v) = ann["metrics.pertisk.io/cpu-nano"]
+                    .as_str()
+                    .and_then(|s| s.parse().ok())
+                {
                     cpu_nano = v;
                 }
-                if let Some(v) = ann["metrics.pertisk.io/mem-used-ki"].as_str().and_then(|s| s.parse().ok()) {
+                if let Some(v) = ann["metrics.pertisk.io/mem-used-ki"]
+                    .as_str()
+                    .and_then(|s| s.parse().ok())
+                {
                     mem_ki = v;
                 }
-                if let Some(v) = ann["metrics.pertisk.io/mem-avail-ki"].as_str().and_then(|s| s.parse().ok()) {
+                if let Some(v) = ann["metrics.pertisk.io/mem-avail-ki"]
+                    .as_str()
+                    .and_then(|s| s.parse().ok())
+                {
                     mem_avail_ki = v;
                 }
-                if let Some(v) = ann["metrics.pertisk.io/fs-cap"].as_str().and_then(|s| s.parse().ok()) {
+                if let Some(v) = ann["metrics.pertisk.io/fs-cap"]
+                    .as_str()
+                    .and_then(|s| s.parse().ok())
+                {
                     fs_cap = v;
                 }
-                if let Some(v) = ann["metrics.pertisk.io/fs-used"].as_str().and_then(|s| s.parse().ok()) {
+                if let Some(v) = ann["metrics.pertisk.io/fs-used"]
+                    .as_str()
+                    .and_then(|s| s.parse().ok())
+                {
                     fs_used = v;
                 }
-                if let Some(v) = ann["metrics.pertisk.io/fs-avail"].as_str().and_then(|s| s.parse().ok()) {
+                if let Some(v) = ann["metrics.pertisk.io/fs-avail"]
+                    .as_str()
+                    .and_then(|s| s.parse().ok())
+                {
                     fs_avail = v;
                 }
             }
@@ -775,11 +1108,11 @@ impl Store {
         let Some(pods) = find("pods", "v1") else {
             return status(500, "pods resource missing".into());
         };
-        let binding: Value = match serde_json::from_slice(body).or_else(|_| serde_yaml::from_slice(body))
-        {
-            Ok(v) => v,
-            Err(err) => return status(400, format!("invalid binding body: {err}")),
-        };
+        let binding: Value =
+            match serde_json::from_slice(body).or_else(|_| serde_yaml::from_slice(body)) {
+                Ok(v) => v,
+                Err(err) => return status(400, format!("invalid binding body: {err}")),
+            };
         let node = binding
             .pointer("/target/name")
             .and_then(|v| v.as_str())
@@ -814,7 +1147,11 @@ impl Store {
     /// No disruption controller maintains `status.disruptionsAllowed`, so the budget
     /// is computed from the live pods. Terminating pods count as expected but not
     /// healthy, so a second eviction waits for the first pod's replacement to be Ready.
-    fn eviction_budget_violation(&self, namespace: &str, pod: &Value) -> Result<Option<String>, String> {
+    fn eviction_budget_violation(
+        &self,
+        namespace: &str,
+        pod: &Value,
+    ) -> Result<Option<String>, String> {
         if !pod_counts_for_budget(pod) || !pod_is_ready(pod) {
             return Ok(None);
         }
@@ -856,7 +1193,9 @@ impl Store {
                 continue;
             };
             if allowed < 1 {
-                return Ok(Some(pdb["metadata"]["name"].as_str().unwrap_or("").to_string()));
+                return Ok(Some(
+                    pdb["metadata"]["name"].as_str().unwrap_or("").to_string(),
+                ));
             }
         }
         Ok(None)
@@ -877,8 +1216,7 @@ impl Store {
         let Some(pods) = find("pods", "v1") else {
             return status(500, "pods resource missing".into());
         };
-        let eviction: Value =
-            serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
+        let eviction: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
         let mut grace = eviction
             .pointer("/deleteOptions/gracePeriodSeconds")
             .and_then(|v| v.as_i64())
@@ -974,12 +1312,11 @@ impl Store {
         match method {
             "GET" => self.object("GET", resource, namespace, name, "", body),
             "PUT" | "POST" | "PATCH" => {
-                let incoming: Value = match serde_json::from_slice(body)
-                    .or_else(|_| serde_yaml::from_slice(body))
-                {
-                    Ok(value) => value,
-                    Err(err) => return status(400, format!("invalid status body: {err}")),
-                };
+                let incoming: Value =
+                    match serde_json::from_slice(body).or_else(|_| serde_yaml::from_slice(body)) {
+                        Ok(value) => value,
+                        Err(err) => return status(400, format!("invalid status body: {err}")),
+                    };
                 let mut current = match self.get(resource, namespace, name) {
                     Ok(Some(obj)) => obj,
                     Ok(None) => {
@@ -1032,14 +1369,16 @@ impl Store {
         match method {
             "GET" => json_response(200, &scale_view(&current)),
             "PUT" | "PATCH" => {
-                let incoming: Value = match serde_json::from_slice(body)
-                    .or_else(|_| serde_yaml::from_slice(body))
-                {
-                    Ok(value) => value,
-                    Err(err) => return status(400, format!("invalid scale body: {err}")),
-                };
+                let incoming: Value =
+                    match serde_json::from_slice(body).or_else(|_| serde_yaml::from_slice(body)) {
+                        Ok(value) => value,
+                        Err(err) => return status(400, format!("invalid scale body: {err}")),
+                    };
                 let Some(replicas) = incoming["spec"]["replicas"].as_u64() else {
-                    return status(422, "scale: spec.replicas must be a non-negative integer".into());
+                    return status(
+                        422,
+                        "scale: spec.replicas must be a non-negative integer".into(),
+                    );
                 };
                 if let Some(rv) = incoming["metadata"]["resourceVersion"].as_str() {
                     current["metadata"]["resourceVersion"] = json!(rv);
@@ -1069,12 +1408,11 @@ impl Store {
         name: &str,
         body: &[u8],
     ) -> (u16, Vec<u8>) {
-        let patch: Value = match serde_json::from_slice(body)
-            .or_else(|_| serde_yaml::from_slice(body))
-        {
-            Ok(value) => value,
-            Err(err) => return status(400, format!("invalid patch: {err}")),
-        };
+        let patch: Value =
+            match serde_json::from_slice(body).or_else(|_| serde_yaml::from_slice(body)) {
+                Ok(value) => value,
+                Err(err) => return status(400, format!("invalid patch: {err}")),
+            };
         let mut current = match self.get(resource, namespace, name) {
             Ok(Some(obj)) => obj,
             Ok(None) => {
@@ -1122,8 +1460,7 @@ impl Store {
                 let ns = if resource.namespaced { namespace } else { "" };
                 // Scope by etcd endpoint so ephemeral stores in one process
                 // (unit tests) do not share coalesce hits.
-                let coalesce_key =
-                    format!("{}@{}", self.endpoint, storage_key(resource, ns, name));
+                let coalesce_key = format!("{}@{}", self.endpoint, storage_key(resource, ns, name));
                 if let Some(resp) = write_coalesce_cached_response(&coalesce_key, body_hash) {
                     return resp;
                 }
@@ -1134,13 +1471,11 @@ impl Store {
                 Some(value) => value,
                 // 415 so clients that negotiate content-type can fall back to JSON
                 // (e.g. Cilium CRD installer). Incomplete protobuf must never be stored.
-                None => {
-                    return status(
-                        415,
-                        "protobuf encoding is not supported for this resource; use application/json"
-                            .into(),
-                    )
-                }
+                None => return status(
+                    415,
+                    "protobuf encoding is not supported for this resource; use application/json"
+                        .into(),
+                ),
             }
         } else {
             match serde_json::from_slice(body) {
@@ -1196,8 +1531,13 @@ impl Store {
             && resource.kind != "MutatingWebhookConfiguration"
         {
             let op = if create_only { "CREATE" } else { "UPDATE" };
-            if let Err(reason) = self.run_admission_webhooks(resource, &namespace, &name, op, &mut object) {
-                return status(403, format!("admission webhook denied the request: {reason}"));
+            if let Err(reason) =
+                self.run_admission_webhooks(resource, &namespace, &name, op, &mut object)
+            {
+                return status(
+                    403,
+                    format!("admission webhook denied the request: {reason}"),
+                );
             }
             if !object.is_object() {
                 return status(500, "admission webhook patch replaced the object".into());
@@ -1291,7 +1631,9 @@ impl Store {
             }
         }
         if resource.kind == "Node" {
-            if let Err(err) = self.ensure_node_pod_cidrs(&mut object, stored_existing.as_ref(), &name) {
+            if let Err(err) =
+                self.ensure_node_pod_cidrs(&mut object, stored_existing.as_ref(), &name)
+            {
                 return etcd_status(err);
             }
         }
@@ -1300,7 +1642,12 @@ impl Store {
             if without_version(stored) == persisted {
                 let resp = json_response(200, &stamp(stored.clone(), existing.mod_revision));
                 if let Some(body_hash) = body_hash {
-                    write_coalesce_mark(&coalesce_key, body_hash, resp.1.clone(), write_coalesce_ms(resource));
+                    write_coalesce_mark(
+                        &coalesce_key,
+                        body_hash,
+                        resp.1.clone(),
+                        write_coalesce_ms(resource),
+                    );
                 }
                 return resp;
             }
@@ -1330,7 +1677,11 @@ impl Store {
             Ok(None) => return conflict(resource, &name),
             Err(err) => return etcd_status(err),
         };
-        let action = if existing.is_some() { "MODIFIED" } else { "ADDED" };
+        let action = if existing.is_some() {
+            "MODIFIED"
+        } else {
+            "ADDED"
+        };
         let object = stamp(persisted, revision);
         if let Some(namespace) = created_namespace {
             self.publish("ADDED", &namespace);
@@ -1339,7 +1690,12 @@ impl Store {
         let response = project_event_for_api(object.clone(), resource.api_version);
         let out = json_response(if existing.is_some() { 200 } else { 201 }, &response);
         if let Some(body_hash) = body_hash {
-            write_coalesce_mark(&coalesce_key, body_hash, out.1.clone(), write_coalesce_ms(resource));
+            write_coalesce_mark(
+                &coalesce_key,
+                body_hash,
+                out.1.clone(),
+                write_coalesce_ms(resource),
+            );
         }
         out
     }
@@ -1363,7 +1719,13 @@ impl Store {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let mut resources: Vec<Resource> = RESOURCES.to_vec();
-        resources.extend(dynamic_crds().lock().unwrap_or_else(|e| e.into_inner()).iter().copied());
+        resources.extend(
+            dynamic_crds()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .copied(),
+        );
         let mut seen = std::collections::HashSet::new();
         let mut remaining = 0usize;
         for resource in resources.into_iter().filter(|r| r.namespaced) {
@@ -1381,8 +1743,14 @@ impl Store {
                 let Some(name) = object["metadata"]["name"].as_str().map(str::to_string) else {
                     continue;
                 };
-                if resource.kind == "Pod" && object["spec"]["nodeName"].as_str().is_some_and(|n| !n.is_empty()) {
-                    let grace = object["metadata"]["deletionGracePeriodSeconds"].as_u64().unwrap_or(30);
+                if resource.kind == "Pod"
+                    && object["spec"]["nodeName"]
+                        .as_str()
+                        .is_some_and(|n| !n.is_empty())
+                {
+                    let grace = object["metadata"]["deletionGracePeriodSeconds"]
+                        .as_u64()
+                        .unwrap_or(30);
                     match object["metadata"]["deletionTimestamp"]
                         .as_str()
                         .and_then(crate::kubectl::parse_rfc3339_secs)
@@ -1401,7 +1769,11 @@ impl Store {
                         Some(_) => {}
                     }
                 }
-                if self.etcd.delete(&storage_key(resource, namespace, &name)).unwrap_or(false) {
+                if self
+                    .etcd
+                    .delete(&storage_key(resource, namespace, &name))
+                    .unwrap_or(false)
+                {
                     self.publish("DELETED", &stamp(object, item.mod_revision));
                 }
             }
@@ -1423,7 +1795,11 @@ impl Store {
                 continue;
             };
             if ns["metadata"]["deletionTimestamp"].is_string() && self.purge_namespace(name) == 0 {
-                if self.etcd.delete(&format!("/registry/namespaces/{name}")).unwrap_or(false) {
+                if self
+                    .etcd
+                    .delete(&format!("/registry/namespaces/{name}"))
+                    .unwrap_or(false)
+                {
                     self.publish("DELETED", &stamp(ns.clone(), item.mod_revision));
                 }
             }
@@ -1446,7 +1822,12 @@ impl Store {
         Ok(Some(stamp(object, revision)))
     }
 
-    fn get(&self, resource: Resource, namespace: &str, name: &str) -> Result<Option<Value>, String> {
+    fn get(
+        &self,
+        resource: Resource,
+        namespace: &str,
+        name: &str,
+    ) -> Result<Option<Value>, String> {
         let namespace = if resource.namespaced { namespace } else { "" };
         let key = storage_key(resource, namespace, name);
         let Some(found) = self.etcd.range_exact(&key)? else {
@@ -1493,7 +1874,11 @@ impl Store {
         } else {
             None
         };
-        let operation = if operation == "UPDATE" && old.is_none() { "CREATE" } else { operation };
+        let operation = if operation == "UPDATE" && old.is_none() {
+            "CREATE"
+        } else {
+            operation
+        };
         for (kind, cfgs) in &configs {
             let kind = *kind;
             for cfg in cfgs {
@@ -1501,7 +1886,14 @@ impl Store {
                     if !webhook_matches(wh, operation, resource) {
                         continue;
                     }
-                    let review = admission_review(resource, namespace, name, operation, object, old.as_ref());
+                    let review = admission_review(
+                        resource,
+                        namespace,
+                        name,
+                        operation,
+                        object,
+                        old.as_ref(),
+                    );
                     let wh_name = wh["name"].as_str().unwrap_or("unknown");
                     match self.call_webhook(wh, &review) {
                         Ok(response) => {
@@ -1512,14 +1904,19 @@ impl Store {
                                 return Err(msg.to_string());
                             }
                             if kind == WebhookKind::Mutating {
-                                apply_webhook_patch(object, &response)
-                                    .map_err(|err| format!("webhook {wh_name} returned a bad patch: {err}"))?;
+                                apply_webhook_patch(object, &response).map_err(|err| {
+                                    format!("webhook {wh_name} returned a bad patch: {err}")
+                                })?;
                             }
                         }
                         Err(err) if wh["failurePolicy"].as_str().unwrap_or("Fail") == "Fail" => {
-                            return Err(format!("webhook {wh_name} failed and failurePolicy is Fail: {err}"));
+                            return Err(format!(
+                                "webhook {wh_name} failed and failurePolicy is Fail: {err}"
+                            ));
                         }
-                        Err(err) => eprintln!("webhook {wh_name} failed (failurePolicy Ignore): {err}"),
+                        Err(err) => {
+                            eprintln!("webhook {wh_name} failed (failurePolicy Ignore): {err}")
+                        }
                     }
                 }
             }
@@ -1530,10 +1927,18 @@ impl Store {
     /// The `response` of the webhook's AdmissionReview.
     fn call_webhook(&self, wh: &Value, review: &Value) -> Result<Value, String> {
         let payload = serde_json::to_vec(review).unwrap_or_default();
-        let timeout = std::time::Duration::from_secs(wh["timeoutSeconds"].as_u64().unwrap_or(10).clamp(1, 30));
+        let timeout = std::time::Duration::from_secs(
+            wh["timeoutSeconds"].as_u64().unwrap_or(10).clamp(1, 30),
+        );
         let target = self.webhook_target(&wh["clientConfig"])?;
-        let body = crate::webhook::post(&target, wh["clientConfig"]["caBundle"].as_str(), timeout, &payload)?;
-        let reply: Value = serde_json::from_slice(&body).map_err(|err| format!("bad AdmissionReview reply: {err}"))?;
+        let body = crate::webhook::post(
+            &target,
+            wh["clientConfig"]["caBundle"].as_str(),
+            timeout,
+            &payload,
+        )?;
+        let reply: Value = serde_json::from_slice(&body)
+            .map_err(|err| format!("bad AdmissionReview reply: {err}"))?;
         if !reply["response"].is_object() {
             return Err("AdmissionReview reply has no response".into());
         }
@@ -1545,10 +1950,16 @@ impl Store {
             return crate::webhook::target_from_url(url);
         }
         let svc_ref = &client_config["service"];
-        let (Some(ns), Some(svc)) = (svc_ref["namespace"].as_str(), svc_ref["name"].as_str()) else {
+        let (Some(ns), Some(svc)) = (svc_ref["namespace"].as_str(), svc_ref["name"].as_str())
+        else {
             return Err("clientConfig has neither url nor service".into());
         };
-        let core = |kind: &str| *RESOURCES.iter().find(|r| r.kind == kind && r.api_version == "v1").expect("core kind");
+        let core = |kind: &str| {
+            *RESOURCES
+                .iter()
+                .find(|r| r.kind == kind && r.api_version == "v1")
+                .expect("core kind")
+        };
         let service = self
             .get(core("Service"), ns, svc)?
             .ok_or_else(|| format!("service {ns}/{svc} not found"))?;
@@ -1657,7 +2068,10 @@ impl Store {
                     .to_string();
                 let mut response = project_event_for_api(object, resource.api_version);
                 // Ensure clients see resourceVersion on the delete payload.
-                if response["metadata"]["resourceVersion"].as_str().unwrap_or("").is_empty()
+                if response["metadata"]["resourceVersion"]
+                    .as_str()
+                    .unwrap_or("")
+                    .is_empty()
                     && !rv.is_empty()
                 {
                     response["metadata"]["resourceVersion"] = json!(rv);
@@ -1684,8 +2098,7 @@ impl Store {
         // Secrets/CRDs: keys-only range. Full helm release blobs (~600KB×N) and
         // CRD OpenAPI schemas (~3–4MB total) previously dominated loopback etcd
         // (hundreds of MB/s) whenever anything listed secrets or CRDs.
-        let heavy_list = resource.kind == "Secret"
-            || resource.kind == "CustomResourceDefinition";
+        let heavy_list = resource.kind == "Secret" || resource.kind == "CustomResourceDefinition";
         let mut items: Vec<Value> = if heavy_list {
             let keys = self.etcd.range_prefix_keys(&prefix)?;
             let mut out = Vec::with_capacity(keys.len());
@@ -1787,8 +2200,16 @@ impl Store {
     pub(crate) fn open_watch(
         &self,
         path: &str,
-    ) -> Result<(Vec<Value>, u64, &'static str, &'static str, Receiver<Change>), (u16, Vec<u8>)>
-    {
+    ) -> Result<
+        (
+            Vec<Value>,
+            u64,
+            &'static str,
+            &'static str,
+            Receiver<Change>,
+        ),
+        (u16, Vec<u8>),
+    > {
         self.open_watch_with_items(path, true, "", "")
     }
 
@@ -1798,8 +2219,16 @@ impl Store {
         include_items: bool,
         owner: &str,
         conn: &str,
-    ) -> Result<(Vec<Value>, u64, &'static str, &'static str, Receiver<Change>), (u16, Vec<u8>)>
-    {
+    ) -> Result<
+        (
+            Vec<Value>,
+            u64,
+            &'static str,
+            &'static str,
+            Receiver<Change>,
+        ),
+        (u16, Vec<u8>),
+    > {
         let (resource, namespace) = match route(path) {
             Some(Target::List(resource, namespace)) => (resource, namespace),
             Some(_) => return Err(status(400, "watch requires a collection".into())),
@@ -1818,13 +2247,7 @@ impl Store {
             ));
         }
         let (items, list_rv) = self.snapshot_collection(resource, &namespace)?;
-        Ok((
-            items,
-            list_rv,
-            resource.kind,
-            resource.api_version,
-            events,
-        ))
+        Ok((items, list_rv, resource.kind, resource.api_version, events))
     }
 
     /// Materialize a collection snapshot without creating another watch subscription.
@@ -1986,13 +2409,19 @@ impl Store {
         watchers.push(Watcher {
             kind: kind.to_string(),
             namespace: namespace.to_string(),
-            owner: if owner.is_empty() { "-".to_string() } else { owner.to_string() },
+            owner: if owner.is_empty() {
+                "-".to_string()
+            } else {
+                owner.to_string()
+            },
             conn: conn.to_string(),
             tx,
         });
         let n = watchers.len();
         if reaped > 0 && (reaped >= 10 || n % 50 == 0) {
-            eprintln!("[watch] watchers={n} (reaped {reaped} closed; subscribed {kind} ns={namespace})");
+            eprintln!(
+                "[watch] watchers={n} (reaped {reaped} closed; subscribed {kind} ns={namespace})"
+            );
         } else if n == 1 || n % 50 == 0 || n > 900 {
             eprintln!("[watch] watchers={n} (subscribed {kind} ns={namespace})");
         }
@@ -2114,9 +2543,7 @@ fn fan_out(watchers: &Mutex<Vec<Watcher>>, action: &'static str, object: &Value)
                 {
                     eprintln!(
                         "[watch] dropping slow watcher kind={} ns={} user={} action={action}",
-                        w.kind,
-                        w.namespace,
-                        w.owner
+                        w.kind, w.namespace, w.owner
                     );
                 }
                 false
@@ -2140,9 +2567,9 @@ fn route(path: &str) -> Option<Target> {
         ["api", "v1"] => Some(Target::ApiResourceList("v1".to_string())),
         ["apis"] => Some(Target::ApiGroupList),
         ["apis", group] => Some(Target::ApiGroup((*group).to_string())),
-        ["apis", "metrics.k8s.io", "v1beta1"] => {
-            Some(Target::ApiResourceList("metrics.k8s.io/v1beta1".to_string()))
-        }
+        ["apis", "metrics.k8s.io", "v1beta1"] => Some(Target::ApiResourceList(
+            "metrics.k8s.io/v1beta1".to_string(),
+        )),
         ["apis", "metrics.k8s.io", "v1beta1", "nodes"] => Some(Target::MetricsNodes(None)),
         ["apis", "metrics.k8s.io", "v1beta1", "nodes", name] => {
             Some(Target::MetricsNodes(Some((*name).to_string())))
@@ -2153,9 +2580,9 @@ fn route(path: &str) -> Option<Target> {
         ["apis", "metrics.k8s.io", "v1beta1", "namespaces", ns, "pods"] => {
             Some(Target::MetricsPods((*ns).to_string(), None))
         }
-        ["apis", "metrics.k8s.io", "v1beta1", "namespaces", ns, "pods", name] => {
-            Some(Target::MetricsPods((*ns).to_string(), Some((*name).to_string())))
-        }
+        ["apis", "metrics.k8s.io", "v1beta1", "namespaces", ns, "pods", name] => Some(
+            Target::MetricsPods((*ns).to_string(), Some((*name).to_string())),
+        ),
         ["api", "v1", "nodes", name, "proxy", "stats", "summary"] => {
             Some(Target::NodeStatsSummary((*name).to_string()))
         }
@@ -2189,11 +2616,7 @@ fn route(path: &str) -> Option<Target> {
             if resource.namespaced {
                 return None;
             }
-            Some(Target::Status(
-                resource,
-                String::new(),
-                (*name).to_string(),
-            ))
+            Some(Target::Status(resource, String::new(), (*name).to_string()))
         }
         ["api", "v1", "namespaces", namespace, plural] => {
             let resource = find(plural, "v1")?;
@@ -2232,9 +2655,7 @@ fn route(path: &str) -> Option<Target> {
             (*namespace).to_string(),
             (*name).to_string(),
         )),
-        ["apis", group, version, rest @ ..] => {
-            route_resource(&format!("{group}/{version}"), rest)
-        }
+        ["apis", group, version, rest @ ..] => route_resource(&format!("{group}/{version}"), rest),
         _ => None,
     }
 }
@@ -2259,11 +2680,7 @@ fn route_resource(api_version: &str, rest: &[&str]) -> Option<Target> {
             if resource.namespaced {
                 return None;
             }
-            Some(Target::Status(
-                resource,
-                String::new(),
-                (*name).to_string(),
-            ))
+            Some(Target::Status(resource, String::new(), (*name).to_string()))
         }
         ["namespaces", namespace, plural] => {
             let resource = find(plural, api_version)?;
@@ -2414,12 +2831,18 @@ fn dynamic_crds() -> &'static Mutex<Vec<Resource>> {
 }
 
 fn ensure_crd_status(crd: &mut Value) {
-    let plural = crd["spec"]["names"]["plural"].as_str().unwrap_or("").to_string();
+    let plural = crd["spec"]["names"]["plural"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
     let singular = crd["spec"]["names"]["singular"]
         .as_str()
         .unwrap_or(plural.trim_end_matches('s'))
         .to_string();
-    let kind = crd["spec"]["names"]["kind"].as_str().unwrap_or("").to_string();
+    let kind = crd["spec"]["names"]["kind"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
     let list_kind = crd["spec"]["names"]["listKind"]
         .as_str()
         .map(str::to_string)
@@ -2442,7 +2865,9 @@ fn ensure_crd_status(crd: &mut Value) {
         .as_array()
         .map(|arr| {
             arr.iter()
-                .filter(|v| v["storage"].as_bool().unwrap_or(false) || v["served"].as_bool().unwrap_or(true))
+                .filter(|v| {
+                    v["storage"].as_bool().unwrap_or(false) || v["served"].as_bool().unwrap_or(true)
+                })
                 .filter_map(|v| v["name"].as_str().map(|s| json!(s)))
                 .collect()
         })
@@ -2486,9 +2911,15 @@ fn ensure_crd_status(crd: &mut Value) {
 }
 
 fn register_crd(crd: &Value) {
-    let Some(group) = crd["spec"]["group"].as_str() else { return };
-    let Some(plural) = crd["spec"]["names"]["plural"].as_str() else { return };
-    let Some(kind) = crd["spec"]["names"]["kind"].as_str() else { return };
+    let Some(group) = crd["spec"]["group"].as_str() else {
+        return;
+    };
+    let Some(plural) = crd["spec"]["names"]["plural"].as_str() else {
+        return;
+    };
+    let Some(kind) = crd["spec"]["names"]["kind"].as_str() else {
+        return;
+    };
     let namespaced = crd["spec"]["scope"].as_str().unwrap_or("Namespaced") == "Namespaced";
     let versions: Vec<&str> = crd["spec"]["versions"]
         .as_array()
@@ -2502,9 +2933,14 @@ fn register_crd(crd: &Value) {
     {
         let mut defaults = crd_defaults().write().unwrap_or_else(|e| e.into_inner());
         for ver in crd["spec"]["versions"].as_array().into_iter().flatten() {
-            let Some(name) = ver["name"].as_str() else { continue };
+            let Some(name) = ver["name"].as_str() else {
+                continue;
+            };
             let kinds = defaults.entry(format!("{group}/{name}")).or_default();
-            match ver.pointer("/schema/openAPIV3Schema").and_then(defaults_skeleton) {
+            match ver
+                .pointer("/schema/openAPIV3Schema")
+                .and_then(defaults_skeleton)
+            {
                 Some(skeleton) => {
                     kinds.insert(kind.to_string(), std::sync::Arc::new(skeleton));
                 }
@@ -2518,7 +2954,10 @@ fn register_crd(crd: &Value) {
     let mut reg = dynamic_crds().lock().unwrap_or_else(|e| e.into_inner());
     for ver in versions {
         let gv = format!("{group}/{ver}");
-        if reg.iter().any(|r| r.plural == plural && r.api_version == gv) {
+        if reg
+            .iter()
+            .any(|r| r.plural == plural && r.api_version == gv)
+        {
             continue;
         }
         reg.push(Resource {
@@ -2583,7 +3022,11 @@ fn group_versions(group: &str) -> Vec<&'static str> {
             }
         }
     }
-    for resource in dynamic_crds().lock().unwrap_or_else(|e| e.into_inner()).iter() {
+    for resource in dynamic_crds()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+    {
         if let Some((g, ver)) = resource.api_version.split_once('/') {
             if g == group && !versions.contains(&ver) {
                 versions.push(ver);
@@ -2628,7 +3071,11 @@ fn api_group_list_body() -> Value {
             }
         }
     }
-    for resource in dynamic_crds().lock().unwrap_or_else(|e| e.into_inner()).iter() {
+    for resource in dynamic_crds()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+    {
         if let Some((group, _)) = resource.api_version.split_once('/') {
             if !groups_seen.contains(&group) {
                 groups_seen.push(group);
@@ -2784,7 +3231,10 @@ fn api_resource_list_body(group_version: &str) -> Value {
 }
 
 /// Short-TTL response cache for metrics/stats endpoints (UI polls hard).
-fn metrics_response_cache() -> &'static Mutex<(std::time::Instant, std::collections::HashMap<String, Vec<u8>>)> {
+fn metrics_response_cache() -> &'static Mutex<(
+    std::time::Instant,
+    std::collections::HashMap<String, Vec<u8>>,
+)> {
     use std::collections::HashMap;
     use std::time::Instant;
     static CACHE: std::sync::OnceLock<Mutex<(Instant, HashMap<String, Vec<u8>>)>> =
@@ -2891,7 +3341,11 @@ fn host_cpu_nano(nproc: f64) -> u64 {
 fn loadavg_cpu_nano(nproc: f64) -> u64 {
     std::fs::read_to_string("/proc/loadavg")
         .ok()
-        .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
+        .and_then(|s| {
+            s.split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<f64>().ok())
+        })
         .map(|load| ((load.min(nproc) / nproc) * nproc * 1_000_000_000.0).max(10_000_000.0) as u64)
         .unwrap_or(50_000_000)
 }
@@ -3001,7 +3455,10 @@ fn process_usage(container_name: &str, pod_name: &str, min_score: u64) -> Option
                     })
                     .unwrap_or(0);
                 // Keep the fattest RSS if duplicate comm names.
-                let ent = current.entry(comm_l).or_insert(ProcRow { ticks: 0, rss_ki: 0 });
+                let ent = current.entry(comm_l).or_insert(ProcRow {
+                    ticks: 0,
+                    rss_ki: 0,
+                });
                 if rss_ki >= ent.rss_ki {
                     ent.ticks = ticks;
                     ent.rss_ki = rss_ki;
@@ -3073,7 +3530,11 @@ fn unique_uid(seed: &str) -> String {
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut random = std::collections::hash_map::RandomState::new().build_hasher();
     random.write_u64(seq);
-    deterministic_uid(&format!("{seed}/{nanos}/{}/{seq}/{}", std::process::id(), random.finish()))
+    deterministic_uid(&format!(
+        "{seed}/{nanos}/{}/{seq}/{}",
+        std::process::id(),
+        random.finish()
+    ))
 }
 
 fn deterministic_uid(key: &str) -> String {
@@ -3148,10 +3609,7 @@ fn storage_key(resource: Resource, namespace: &str, name: &str) -> String {
 fn normalize_secret_for_storage(object: &mut Value) {
     use base64::Engine as _;
     default_secret_type(object);
-    let Some(string_data) = object
-        .as_object_mut()
-        .and_then(|o| o.remove("stringData"))
-    else {
+    let Some(string_data) = object.as_object_mut().and_then(|o| o.remove("stringData")) else {
         return;
     };
     let Some(map) = string_data.as_object() else {
@@ -3323,10 +3781,7 @@ pub(crate) fn project_event_for_api(mut object: Value, api_version: &str) -> Val
         .and_then(Value::as_str)
         .unwrap_or("Normal")
         .to_string();
-    let reason = object
-        .get("reason")
-        .cloned()
-        .unwrap_or(json!(""));
+    let reason = object.get("reason").cloned().unwrap_or(json!(""));
     let count = object.get("count").cloned().unwrap_or(json!(1));
     let first = object.get("firstTimestamp").cloned();
     let last = object.get("lastTimestamp").cloned();
@@ -3362,8 +3817,17 @@ impl Store {
     /// Node IPAM: keep a node's pod CIDRs once assigned, otherwise give it the
     /// lowest node range of the cluster pod network no other node holds. Runs
     /// under this apiserver's write gate.
-    fn ensure_node_pod_cidrs(&self, node: &mut Value, stored: Option<&Value>, name: &str) -> Result<(), String> {
-        let has = |v: &Value| v["spec"]["podCIDRs"].as_array().is_some_and(|a| !a.is_empty());
+    fn ensure_node_pod_cidrs(
+        &self,
+        node: &mut Value,
+        stored: Option<&Value>,
+        name: &str,
+    ) -> Result<(), String> {
+        let has = |v: &Value| {
+            v["spec"]["podCIDRs"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+        };
         if !node["spec"].is_object() {
             node["spec"] = json!({});
         }
@@ -3375,7 +3839,9 @@ impl Store {
         let net = &self.pod_network;
         let mut used = std::collections::HashSet::new();
         for kv in self.etcd.range_prefix("/registry/nodes/")? {
-            let Ok(other) = serde_json::from_slice::<Value>(&kv.value) else { continue };
+            let Ok(other) = serde_json::from_slice::<Value>(&kv.value) else {
+                continue;
+            };
             if other["metadata"]["name"].as_str() == Some(name) {
                 continue;
             }
@@ -3415,11 +3881,16 @@ fn ensure_service_dual_stack(object: &mut Value) {
     if !object["spec"].is_object() {
         object["spec"] = json!({});
     }
-    let existing_ip = object["spec"]["clusterIP"].as_str().unwrap_or("").to_string();
+    let existing_ip = object["spec"]["clusterIP"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
     if existing_ip == "None" {
         return;
     }
-    let ns = object["metadata"]["namespace"].as_str().unwrap_or("default");
+    let ns = object["metadata"]["namespace"]
+        .as_str()
+        .unwrap_or("default");
     let name = object["metadata"]["name"].as_str().unwrap_or("service");
     let mut hash = 0u32;
     for byte in format!("{ns}/{name}").bytes() {
@@ -3446,17 +3917,35 @@ fn ensure_service_dual_stack(object: &mut Value) {
     object["spec"]["clusterIP"] = json!(v4);
     object["spec"]["ipFamilyPolicy"] = json!(policy);
     if policy == "SingleStack" {
-        if object["spec"]["clusterIPs"].as_array().map(|a| a.is_empty()).unwrap_or(true) {
+        if object["spec"]["clusterIPs"]
+            .as_array()
+            .map(|a| a.is_empty())
+            .unwrap_or(true)
+        {
             object["spec"]["clusterIPs"] = json!([v4]);
         }
-        if object["spec"]["ipFamilies"].as_array().map(|a| a.is_empty()).unwrap_or(true) {
+        if object["spec"]["ipFamilies"]
+            .as_array()
+            .map(|a| a.is_empty())
+            .unwrap_or(true)
+        {
             object["spec"]["ipFamilies"] = json!(["IPv4"]);
         }
     } else {
-        if object["spec"]["clusterIPs"].as_array().map(|a| a.len()).unwrap_or(0) < 2 {
+        if object["spec"]["clusterIPs"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0)
+            < 2
+        {
             object["spec"]["clusterIPs"] = json!([v4, v6]);
         }
-        if object["spec"]["ipFamilies"].as_array().map(|a| a.len()).unwrap_or(0) < 2 {
+        if object["spec"]["ipFamilies"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0)
+            < 2
+        {
             object["spec"]["ipFamilies"] = json!(["IPv4", "IPv6"]);
         }
     }
@@ -3487,7 +3976,10 @@ fn requested_grace(query: &str, body: &[u8]) -> Option<i64> {
 /// otherwise the requested grace, else `terminationGracePeriodSeconds` (30).
 fn pod_delete_grace(pod: &Value, requested: Option<i64>) -> i64 {
     let unbound = pod["spec"]["nodeName"].as_str().unwrap_or("").is_empty();
-    let finished = matches!(pod["status"]["phase"].as_str(), Some("Succeeded" | "Failed"));
+    let finished = matches!(
+        pod["status"]["phase"].as_str(),
+        Some("Succeeded" | "Failed")
+    );
     if unbound || finished {
         return 0;
     }
@@ -3499,7 +3991,10 @@ fn pod_delete_grace(pod: &Value, requested: Option<i64>) -> i64 {
 
 fn without_version(value: &Value) -> Value {
     let mut copy = value.clone();
-    if let Some(meta) = copy.get_mut("metadata").and_then(|meta| meta.as_object_mut()) {
+    if let Some(meta) = copy
+        .get_mut("metadata")
+        .and_then(|meta| meta.as_object_mut())
+    {
         meta.remove("resourceVersion");
         // Agents/controllers rewrite these every PUT even when the object is
         // otherwise identical; leaving them in forces etcd+watch fan-out.
@@ -3598,7 +4093,11 @@ fn defaults_skeleton(schema: &Value) -> Option<Value> {
         }
     }
     for key in ["items", "additionalProperties"] {
-        if let Some(nested) = schema.get(key).filter(|v| v.is_object()).and_then(defaults_skeleton) {
+        if let Some(nested) = schema
+            .get(key)
+            .filter(|v| v.is_object())
+            .and_then(defaults_skeleton)
+        {
             out.insert(key.into(), nested);
         }
     }
@@ -3608,7 +4107,9 @@ fn defaults_skeleton(schema: &Value) -> Option<Value> {
 /// Structural-schema defaulting: absent (or non-nullable null) fields take
 /// their `default`, then defaulting recurses into the value.
 fn apply_schema_defaults(value: &mut Value, schema: &Value) {
-    if let (Some(object), Some(properties)) = (value.as_object_mut(), schema["properties"].as_object()) {
+    if let (Some(object), Some(properties)) =
+        (value.as_object_mut(), schema["properties"].as_object())
+    {
         for (key, prop) in properties {
             if let Some(default) = prop.get("default") {
                 let nullable = prop["nullable"].as_bool() == Some(true);
@@ -3632,7 +4133,9 @@ fn apply_schema_defaults(value: &mut Value, schema: &Value) {
             apply_schema_defaults(item, items);
         }
     }
-    if let (Some(values), Some(object)) = (schema.get("additionalProperties"), value.as_object_mut()) {
+    if let (Some(values), Some(object)) =
+        (schema.get("additionalProperties"), value.as_object_mut())
+    {
         for item in object.values_mut() {
             apply_schema_defaults(item, values);
         }
@@ -3650,14 +4153,19 @@ fn crd_defaults() -> &'static RwLock<CrdDefaults> {
 
 fn apply_crd_defaults(object: &mut Value) {
     let schema = {
-        let (Some(api_version), Some(kind)) = (object["apiVersion"].as_str(), object["kind"].as_str()) else {
+        let (Some(api_version), Some(kind)) =
+            (object["apiVersion"].as_str(), object["kind"].as_str())
+        else {
             return;
         };
         let defaults = crd_defaults().read().unwrap_or_else(|e| e.into_inner());
         if defaults.is_empty() {
             return;
         }
-        defaults.get(api_version).and_then(|kinds| kinds.get(kind)).cloned()
+        defaults
+            .get(api_version)
+            .and_then(|kinds| kinds.get(kind))
+            .cloned()
     };
     if let Some(schema) = schema {
         apply_schema_defaults(object, &schema);
@@ -3686,8 +4194,7 @@ fn write_coalesce_ms(resource: Resource) -> u128 {
 /// would tell a second contender it won a write that was dropped.
 fn should_coalesce_writes(resource: Resource) -> bool {
     resource.api_version.starts_with("cilium.io/")
-        || (resource.api_version == "v1"
-            && matches!(resource.kind, "Endpoints" | "Event" | "Pod"))
+        || (resource.api_version == "v1" && matches!(resource.kind, "Endpoints" | "Event" | "Pod"))
         || (resource.api_version == "apps/v1" && resource.kind == "ReplicaSet")
 }
 
@@ -3772,8 +4279,11 @@ pub(crate) fn with_request_context<R>(
     content_type: Option<&str>,
     f: impl FnOnce() -> R,
 ) -> R {
-    REQUEST_USER.with(|cell| *cell.borrow_mut() = user.map(|(name, groups)| (name.to_string(), groups.to_vec())));
-    REQUEST_CONTENT_TYPE.with(|cell| *cell.borrow_mut() = content_type.map(str::to_ascii_lowercase));
+    REQUEST_USER.with(|cell| {
+        *cell.borrow_mut() = user.map(|(name, groups)| (name.to_string(), groups.to_vec()))
+    });
+    REQUEST_CONTENT_TYPE
+        .with(|cell| *cell.borrow_mut() = content_type.map(str::to_ascii_lowercase));
     let out = f();
     REQUEST_USER.with(|cell| *cell.borrow_mut() = None);
     REQUEST_CONTENT_TYPE.with(|cell| *cell.borrow_mut() = None);
@@ -3789,7 +4299,9 @@ enum PatchKind {
 }
 
 fn request_patch_kind(patch: &Value) -> PatchKind {
-    let content_type = REQUEST_CONTENT_TYPE.with(|cell| cell.borrow().clone()).unwrap_or_default();
+    let content_type = REQUEST_CONTENT_TYPE
+        .with(|cell| cell.borrow().clone())
+        .unwrap_or_default();
     if content_type.contains("json-patch") || patch.is_array() {
         PatchKind::Json
     } else if content_type.contains("strategic-merge-patch") {
@@ -3803,25 +4315,25 @@ fn request_patch_kind(patch: &Value) -> PatchKind {
 
 /// Key that strategic merge patch and server-side apply use to merge the
 /// elements of a well-known list field; other lists are replaced atomically.
-fn list_merge_key(field: &str, patch_items: &[Value]) -> Option<&'static str> {
+fn list_merge_key(field: &str, _patch_items: &[Value]) -> Option<&'static str> {
     Some(match field {
-        "containers" | "initContainers" | "ephemeralContainers" | "volumes" | "env"
-        | "imagePullSecrets" | "webhooks" | "resourceClaims" => "name",
+        "containers"
+        | "initContainers"
+        | "ephemeralContainers"
+        | "volumes"
+        | "env"
+        | "imagePullSecrets"
+        | "webhooks"
+        | "resourceClaims" => "name",
         "volumeMounts" => "mountPath",
         "volumeDevices" => "devicePath",
         "conditions" => "type",
         "ownerReferences" => "uid",
         "hostAliases" => "ip",
         "topologySpreadConstraints" => "topologyKey",
-        "ports" => {
-            if patch_items.iter().all(|item| item.get("containerPort").is_some()) {
-                "containerPort"
-            } else if patch_items.iter().all(|item| item.get("port").is_some()) {
-                "port"
-            } else {
-                return None;
-            }
-        }
+        // TCP and UDP may share a port number (ingress HTTPS and HTTP/3 both
+        // use 443). Kubernetes treats protocol as part of the port identity.
+        "ports" => "port",
         _ => return None,
     })
 }
@@ -3862,16 +4374,51 @@ fn strategic_merge(target: &mut Value, patch: &Value) {
             continue;
         }
         match (t.get_mut(k), v) {
-            (Some(Value::Array(existing)), Value::Array(items)) => {
-                match list_merge_key(k, items) {
-                    Some(key) => merge_keyed_list(existing, items, key),
-                    None => *existing = items.iter().map(strip_patch_directives).collect(),
-                }
-            }
+            (Some(Value::Array(existing)), Value::Array(items)) => match list_merge_key(k, items) {
+                Some(_) if k == "ports" => merge_port_list(existing, items),
+                Some(key) => merge_keyed_list(existing, items, key),
+                None => *existing = items.iter().map(strip_patch_directives).collect(),
+            },
             (Some(existing @ Value::Object(_)), Value::Object(_)) => strategic_merge(existing, v),
             _ => {
                 t.insert(k.clone(), strip_patch_directives(v));
             }
+        }
+    }
+}
+
+fn port_merge_id(item: &Value) -> Option<String> {
+    let protocol = item
+        .get("protocol")
+        .and_then(Value::as_str)
+        .unwrap_or("TCP");
+    if let Some(port) = item.get("containerPort") {
+        return Some(format!("container:{port}:{protocol}"));
+    }
+    if let Some(port) = item.get("port") {
+        return Some(format!("service:{port}:{protocol}"));
+    }
+    None
+}
+
+fn merge_port_list(existing: &mut Vec<Value>, items: &[Value]) {
+    for item in items {
+        let Some(id) = port_merge_id(item) else {
+            existing.push(strip_patch_directives(item));
+            continue;
+        };
+        let pos = existing
+            .iter()
+            .position(|entry| port_merge_id(entry).as_deref() == Some(id.as_str()));
+        if item.get("$patch").and_then(Value::as_str) == Some("delete") {
+            if let Some(pos) = pos {
+                existing.remove(pos);
+            }
+            continue;
+        }
+        match pos {
+            Some(pos) => strategic_merge(&mut existing[pos], item),
+            None => existing.push(strip_patch_directives(item)),
         }
     }
 }
@@ -3920,7 +4467,8 @@ impl WebhookKind {
 
 /// Bumped whenever a webhook configuration changes on any apiserver (local
 /// writes and the etcd feed both fan out), so the cache below is dropped at once.
-static WEBHOOK_CONFIG_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WEBHOOK_CONFIG_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 fn note_webhook_config_change(object: &Value) {
     if matches!(
@@ -3939,7 +4487,9 @@ fn webhook_configs(store: &Store, kind: WebhookKind) -> Vec<Value> {
         generation: u64,
         items: Vec<Value>,
     }
-    static CACHE: std::sync::OnceLock<Mutex<std::collections::HashMap<(usize, &'static str), Cache>>> = std::sync::OnceLock::new();
+    static CACHE: std::sync::OnceLock<
+        Mutex<std::collections::HashMap<(usize, &'static str), Cache>>,
+    > = std::sync::OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
     let generation = WEBHOOK_CONFIG_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
     let key = (store as *const Store as usize, kind.plural());
@@ -3952,10 +4502,18 @@ fn webhook_configs(store: &Store, kind: WebhookKind) -> Vec<Value> {
         .and_then(|res| store.list(res, "").ok())
         .and_then(|list| list["items"].as_array().cloned())
         .unwrap_or_default();
-    items.sort_by(|a, b| a["metadata"]["name"].as_str().cmp(&b["metadata"]["name"].as_str()));
+    items.sort_by(|a, b| {
+        a["metadata"]["name"]
+            .as_str()
+            .cmp(&b["metadata"]["name"].as_str())
+    });
     cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
         key,
-        Cache { at: Instant::now(), generation, items: items.clone() },
+        Cache {
+            at: Instant::now(),
+            generation,
+            items: items.clone(),
+        },
     );
     items
 }
@@ -3970,9 +4528,10 @@ fn webhook_matches(wh: &Value, operation: &str, resource: Resource) -> bool {
         rules.iter().any(|rule| {
             any(&rule["operations"], operation)
                 && any(&rule["apiGroups"], group)
-                && rule["resources"]
-                    .as_array()
-                    .is_some_and(|a| a.iter().any(|v| v == "*" || v == "*/*" || v == resource.plural))
+                && rule["resources"].as_array().is_some_and(|a| {
+                    a.iter()
+                        .any(|v| v == "*" || v == "*/*" || v == resource.plural)
+                })
         })
     })
 }
@@ -4026,7 +4585,8 @@ fn apply_webhook_patch(object: &mut Value, response: &Value) -> Result<(), Strin
     let raw = base64::engine::general_purpose::STANDARD
         .decode(patch)
         .map_err(|err| format!("patch is not base64: {err}"))?;
-    let ops: Value = serde_json::from_slice(&raw).map_err(|err| format!("patch is not JSON: {err}"))?;
+    let ops: Value =
+        serde_json::from_slice(&raw).map_err(|err| format!("patch is not JSON: {err}"))?;
     crate::kubectl::apply_json_patch(object, &ops).map_err(|err| err.to_string())
 }
 
@@ -4041,7 +4601,9 @@ impl Selectors {
     pub(crate) fn from_query(query: &str) -> Self {
         let mut out = Self::default();
         for pair in query.split('&') {
-            let Some((k, v)) = pair.split_once('=') else { continue };
+            let Some((k, v)) = pair.split_once('=') else {
+                continue;
+            };
             let val = percent_decode(v);
             match k {
                 "labelSelector" if !val.is_empty() => out.label = Some(val),
@@ -4057,8 +4619,13 @@ impl Selectors {
     }
 
     pub(crate) fn matches(&self, item: &Value) -> bool {
-        self.label.as_deref().is_none_or(|s| matches_label_selector(item, s))
-            && self.field.as_deref().is_none_or(|s| matches_field_selector(item, s))
+        self.label
+            .as_deref()
+            .is_none_or(|s| matches_label_selector(item, s))
+            && self
+                .field
+                .as_deref()
+                .is_none_or(|s| matches_field_selector(item, s))
     }
 }
 
@@ -4070,7 +4637,9 @@ fn apply_list_query(list: &mut Value, query: &str) {
     let mut limit: Option<usize> = None;
     let mut cont: usize = 0;
     for pair in query.split('&') {
-        let Some((k, v)) = pair.split_once('=') else { continue };
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
         let val = percent_decode(v);
         match k {
             "limit" => limit = val.parse::<usize>().ok(),
@@ -4133,11 +4702,19 @@ fn matches_label_selector(item: &Value, selector: &str) -> bool {
             continue;
         }
         if let Some((k, v)) = part.split_once("!=") {
-            if labels.and_then(|l| l.get(k.trim())).and_then(|x| x.as_str()) == Some(v.trim()) {
+            if labels
+                .and_then(|l| l.get(k.trim()))
+                .and_then(|x| x.as_str())
+                == Some(v.trim())
+            {
                 return false;
             }
         } else if let Some((k, v)) = part.split_once("==").or_else(|| part.split_once('=')) {
-            if labels.and_then(|l| l.get(k.trim())).and_then(|x| x.as_str()) != Some(v.trim()) {
+            if labels
+                .and_then(|l| l.get(k.trim()))
+                .and_then(|x| x.as_str())
+                != Some(v.trim())
+            {
                 return false;
             }
         } else if let Some(k) = part.strip_prefix('!') {
@@ -4160,23 +4737,35 @@ fn budget_selector_matches(selector: &Value, labels: &Value) -> bool {
         .into_iter()
         .flatten()
         .all(|(k, v)| label(k) == v.as_str());
-    let expressions_ok = selector["matchExpressions"].as_array().into_iter().flatten().all(|e| {
-        let key = e["key"].as_str().unwrap_or("");
-        let values: Vec<&str> = e["values"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-        match e["operator"].as_str().unwrap_or("") {
-            "In" => label(key).is_some_and(|v| values.contains(&v)),
-            "NotIn" => label(key).is_none_or(|v| !values.contains(&v)),
-            "Exists" => label(key).is_some(),
-            "DoesNotExist" => label(key).is_none(),
-            _ => false,
-        }
-    });
+    let expressions_ok = selector["matchExpressions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .all(|e| {
+            let key = e["key"].as_str().unwrap_or("");
+            let values: Vec<&str> = e["values"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            match e["operator"].as_str().unwrap_or("") {
+                "In" => label(key).is_some_and(|v| values.contains(&v)),
+                "NotIn" => label(key).is_none_or(|v| !values.contains(&v)),
+                "Exists" => label(key).is_some(),
+                "DoesNotExist" => label(key).is_none(),
+                _ => false,
+            }
+        });
     labels_ok && expressions_ok
 }
 
 /// Pods that finished do not count toward a disruption budget.
 fn pod_counts_for_budget(pod: &Value) -> bool {
-    !matches!(pod["status"]["phase"].as_str(), Some("Succeeded" | "Failed"))
+    !matches!(
+        pod["status"]["phase"].as_str(),
+        Some("Succeeded" | "Failed")
+    )
 }
 
 fn pod_is_ready(pod: &Value) -> bool {
@@ -4238,7 +4827,11 @@ pub(crate) fn openapi_v3_index() -> Value {
         .filter(|r| r.api_version.contains('/'))
         .map(|r| r.api_version.to_string())
         .collect();
-    for r in dynamic_crds().lock().unwrap_or_else(|e| e.into_inner()).iter() {
+    for r in dynamic_crds()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+    {
         gvs.push(r.api_version.to_string());
     }
     gvs.sort();
@@ -4353,7 +4946,10 @@ fn normalize_quantities(value: &mut Value) {
 }
 
 fn json_response(code: u16, value: &Value) -> (u16, Vec<u8>) {
-    (code, serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec()))
+    (
+        code,
+        serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec()),
+    )
 }
 
 /// Basic 1.38 validation for DRA / DeviceTaintRule create-or-update.
@@ -4462,7 +5058,11 @@ fn status(code: u16, message: String) -> (u16, Vec<u8>) {
 
 /// The 409 client-go and kube-rs leader election recognise as a lost race.
 fn conflict(resource: Resource, name: &str) -> (u16, Vec<u8>) {
-    let group = resource.api_version.split_once('/').map(|(g, _)| g).unwrap_or("");
+    let group = resource
+        .api_version
+        .split_once('/')
+        .map(|(g, _)| g)
+        .unwrap_or("");
     let qualified = if group.is_empty() {
         resource.plural.to_string()
     } else {
@@ -4585,7 +5185,11 @@ pub(crate) fn openapi_v2_protobuf() -> Vec<u8> {
 
         let mut info = Vec::new();
         put_bytes(&mut info, 1, b"Kubernetes");
-        put_bytes(&mut info, 2, k8s_release::Info::get().git_version.as_bytes());
+        put_bytes(
+            &mut info,
+            2,
+            k8s_release::Info::get().git_version.as_bytes(),
+        );
 
         let mut doc = Vec::new();
         put_bytes(&mut doc, 1, b"2.0");
@@ -4603,7 +5207,9 @@ pub fn object_path(object: &Value) -> Result<String, String> {
         .as_str()
         .filter(|name| !name.is_empty())
         .ok_or_else(|| "metadata.name is required".to_string())?;
-    let namespace = object["metadata"]["namespace"].as_str().unwrap_or("default");
+    let namespace = object["metadata"]["namespace"]
+        .as_str()
+        .unwrap_or("default");
     let resource = RESOURCES
         .iter()
         .copied()
@@ -4899,7 +5505,11 @@ fn decode_lease_spec(bytes: &[u8]) -> serde_json::Map<String, Value> {
             (3, 2) | (4, 2) => {
                 let len = pb_varint(bytes, &mut pos).unwrap_or(0) as usize;
                 let end = (pos + len).min(bytes.len());
-                let key = if field == 3 { "acquireTime" } else { "renewTime" };
+                let key = if field == 3 {
+                    "acquireTime"
+                } else {
+                    "renewTime"
+                };
                 if let Some(ts) = pb_time_rfc3339(&bytes[pos..end]) {
                     spec.insert(key.into(), json!(ts));
                 }
@@ -5013,7 +5623,10 @@ mod tests {
         let (code, body) = status(404, "leases \"x\" not found".into());
         let body: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!((code, body["reason"].as_str()), (404, Some("NotFound")));
-        assert_eq!(status_reason(409, "Lease x already exists"), "AlreadyExists");
+        assert_eq!(
+            status_reason(409, "Lease x already exists"),
+            "AlreadyExists"
+        );
         assert_eq!(status_reason(409, "modified"), "Conflict");
         let (_, ok) = status(200, "ok".into());
         let ok: Value = serde_json::from_slice(&ok).unwrap();
@@ -5058,19 +5671,30 @@ mod tests {
                     })
                     .collect(),
             ),
-            Value::Array(items) => Value::Array(items.into_iter().map(without_zero_values).collect()),
+            Value::Array(items) => {
+                Value::Array(items.into_iter().map(without_zero_values).collect())
+            }
             other => other,
         }
     }
 
     #[test]
     fn upstream_protobuf_bodies_decode_like_upstream_json() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/k8s-protobuf");
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/k8s-protobuf");
         let mut decoded = std::collections::HashMap::new();
-        for name in ["cronjob", "deployment", "service", "secret", "configmap", "lease"] {
+        for name in [
+            "cronjob",
+            "deployment",
+            "service",
+            "secret",
+            "configmap",
+            "lease",
+        ] {
             let pb = std::fs::read(dir.join(format!("{name}.pb"))).unwrap();
             let want: Value =
-                serde_json::from_slice(&std::fs::read(dir.join(format!("{name}.json"))).unwrap()).unwrap();
+                serde_json::from_slice(&std::fs::read(dir.join(format!("{name}.json"))).unwrap())
+                    .unwrap();
             let got = decode_k8s_protobuf(&pb).unwrap_or_else(|| panic!("{name} did not decode"));
             assert_eq!(
                 without_zero_values(got.clone()),
@@ -5081,30 +5705,53 @@ mod tests {
         }
         let deployment = &decoded["deployment"];
         assert_eq!(deployment["spec"]["replicas"], 0);
-        assert_eq!(deployment["spec"]["strategy"]["rollingUpdate"]["maxSurge"], "25%");
-        assert_eq!(deployment["spec"]["strategy"]["rollingUpdate"]["maxUnavailable"], 1);
-        assert_eq!(deployment["metadata"]["creationTimestamp"], "2026-12-21T03:35:00Z");
+        assert_eq!(
+            deployment["spec"]["strategy"]["rollingUpdate"]["maxSurge"],
+            "25%"
+        );
+        assert_eq!(
+            deployment["spec"]["strategy"]["rollingUpdate"]["maxUnavailable"],
+            1
+        );
+        assert_eq!(
+            deployment["metadata"]["creationTimestamp"],
+            "2026-12-21T03:35:00Z"
+        );
         let cronjob = &decoded["cronjob"];
         assert_eq!(cronjob["spec"]["schedule"], "41 * * * *");
         assert!(cronjob["metadata"].get("creationTimestamp").is_none());
         assert_eq!(cronjob["spec"]["jobTemplate"]["spec"]["backoffLimit"], 0);
-        let container = &cronjob["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0];
+        let container =
+            &cronjob["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0];
         assert_eq!(container["resources"]["limits"]["memory"], "200Mi");
         assert_eq!(container["readinessProbe"]["httpGet"]["port"], "http");
-        assert_eq!(container["securityContext"]["allowPrivilegeEscalation"], false);
+        assert_eq!(
+            container["securityContext"]["allowPrivilegeEscalation"],
+            false
+        );
         assert_eq!(decoded["service"]["spec"]["ports"][0]["targetPort"], 8080);
         assert_eq!(decoded["secret"]["data"]["token"], "czNjcgB0");
         assert_eq!(decoded["secret"]["data"]["empty"], "");
         assert_eq!(decoded["configmap"]["data"]["blank"], "");
         assert_eq!(decoded["configmap"]["metadata"]["annotations"]["a"], "");
-        assert_eq!(decoded["lease"]["spec"]["renewTime"], "2026-12-21T03:35:01.123456Z");
+        assert_eq!(
+            decoded["lease"]["spec"]["renewTime"],
+            "2026-12-21T03:35:01.123456Z"
+        );
 
         let store = Store::default();
         let pb = std::fs::read(dir.join("cronjob.pb")).unwrap();
-        let (status, body) = store.handle("POST", "/apis/batch/v1/namespaces/mondoo-operator/cronjobs", &pb);
+        let (status, body) = store.handle(
+            "POST",
+            "/apis/batch/v1/namespaces/mondoo-operator/cronjobs",
+            &pb,
+        );
         assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
-        let (status, body) =
-            store.handle("GET", "/apis/batch/v1/namespaces/mondoo-operator/cronjobs/mondoo-k8s-scan", b"");
+        let (status, body) = store.handle(
+            "GET",
+            "/apis/batch/v1/namespaces/mondoo-operator/cronjobs/mondoo-k8s-scan",
+            b"",
+        );
         assert_eq!(status, 200);
         let stored: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(stored["spec"]["schedule"], "41 * * * *");
@@ -5122,7 +5769,10 @@ mod tests {
         );
         assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
         let created: Value = serde_json::from_slice(&body).unwrap();
-        let rv = created["metadata"]["resourceVersion"].as_str().unwrap().to_string();
+        let rv = created["metadata"]["resourceVersion"]
+            .as_str()
+            .unwrap()
+            .to_string();
 
         let renew = |holder: &str, rv: &str, at: &str| {
             store.handle(
@@ -5136,7 +5786,10 @@ mod tests {
         let (code, body) = renew("a", &rv, "2026-12-19T00:00:01.000000Z");
         assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
         let renewed: Value = serde_json::from_slice(&body).unwrap();
-        let rv2 = renewed["metadata"]["resourceVersion"].as_str().unwrap().to_string();
+        let rv2 = renewed["metadata"]["resourceVersion"]
+            .as_str()
+            .unwrap()
+            .to_string();
         assert_ne!(rv2, rv);
 
         let (code, body) = renew("b", &rv, "2026-12-19T00:00:02.000000Z");
@@ -5148,7 +5801,10 @@ mod tests {
         let (code, body) = renew("a", &rv2, "2026-12-19T00:00:03.000000Z");
         assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
         let renewed: Value = serde_json::from_slice(&body).unwrap();
-        let rv3 = renewed["metadata"]["resourceVersion"].as_str().unwrap().to_string();
+        let rv3 = renewed["metadata"]["resourceVersion"]
+            .as_str()
+            .unwrap()
+            .to_string();
         let (_, body) = store.handle("GET", path, b"");
         let stored: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(stored["spec"]["renewTime"], "2026-12-19T00:00:03.000000Z");
@@ -5219,10 +5875,13 @@ mod tests {
     #[test]
     fn mutating_then_validating_webhooks() {
         use base64::Engine;
-        static SAW_OLD_OBJECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        static SAW_OLD_OBJECT: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
         static SAW_USER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        static SAW_PUT_CREATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        static UPDATE_WITHOUT_OLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        static SAW_PUT_CREATE: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        static UPDATE_WITHOUT_OLD: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
         let (mutate_url, mutate_ca) = crate::webhook::test_webhook(|req| {
             if req["operation"] == "CREATE" && req["userInfo"]["username"] == "jane" {
                 SAW_USER.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -5236,7 +5895,8 @@ mod tests {
             if req["operation"] == "CREATE" && req["name"] == "c3" {
                 SAW_PUT_CREATE.store(true, std::sync::atomic::Ordering::SeqCst);
             }
-            let patch = json!([{"op": "add", "path": "/metadata/labels", "value": {"mutated": "yes"}}]);
+            let patch =
+                json!([{"op": "add", "path": "/metadata/labels", "value": {"mutated": "yes"}}]);
             json!({
                 "allowed": true,
                 "patchType": "JSONPatch",
@@ -5263,41 +5923,88 @@ mod tests {
         };
         let store = Store::default();
         let base = "/apis/admissionregistration.k8s.io/v1";
-        let body = config("ValidatingWebhookConfiguration", "check", &validate_url, &validate_ca);
-        let (code, _) = store.handle("POST", &format!("{base}/validatingwebhookconfigurations"), body.as_bytes());
+        let body = config(
+            "ValidatingWebhookConfiguration",
+            "check",
+            &validate_url,
+            &validate_ca,
+        );
+        let (code, _) = store.handle(
+            "POST",
+            &format!("{base}/validatingwebhookconfigurations"),
+            body.as_bytes(),
+        );
         assert_eq!(code, 201);
-        let body = config("MutatingWebhookConfiguration", "label", &mutate_url, &mutate_ca);
-        let (code, _) = store.handle("POST", &format!("{base}/mutatingwebhookconfigurations"), body.as_bytes());
+        let body = config(
+            "MutatingWebhookConfiguration",
+            "label",
+            &mutate_url,
+            &mutate_ca,
+        );
+        let (code, _) = store.handle(
+            "POST",
+            &format!("{base}/mutatingwebhookconfigurations"),
+            body.as_bytes(),
+        );
         assert_eq!(code, 201);
 
         let cms = "/api/v1/namespaces/default/configmaps";
         let groups = vec!["system:authenticated".to_string()];
         let (code, body) = with_request_user(Some(("jane", groups.as_slice())), || {
-            store.handle("POST", cms, br#"{"metadata":{"name":"c1"},"data":{"a":"1"}}"#)
+            store.handle(
+                "POST",
+                cms,
+                br#"{"metadata":{"name":"c1"},"data":{"a":"1"}}"#,
+            )
         });
         assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
-        assert!(SAW_USER.load(std::sync::atomic::Ordering::SeqCst), "review carries userInfo");
+        assert!(
+            SAW_USER.load(std::sync::atomic::Ordering::SeqCst),
+            "review carries userInfo"
+        );
         let (_, body) = store.handle("GET", &format!("{cms}/c1"), b"");
         let c1: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(c1["metadata"]["labels"]["mutated"], "yes");
 
-        let (code, _) = store.handle("PUT", &format!("{cms}/c1"), br#"{"metadata":{"name":"c1"},"data":{"a":"2"}}"#);
+        let (code, _) = store.handle(
+            "PUT",
+            &format!("{cms}/c1"),
+            br#"{"metadata":{"name":"c1"},"data":{"a":"2"}}"#,
+        );
         assert_eq!(code, 200);
-        assert!(SAW_OLD_OBJECT.load(std::sync::atomic::Ordering::SeqCst), "UPDATE carries oldObject");
+        assert!(
+            SAW_OLD_OBJECT.load(std::sync::atomic::Ordering::SeqCst),
+            "UPDATE carries oldObject"
+        );
 
         // kubectl apply creates with PUT: webhooks must see CREATE, not an UPDATE without oldObject.
-        let (code, _) = store.handle("PUT", &format!("{cms}/c3"), br#"{"metadata":{"name":"c3"}}"#);
+        let (code, _) = store.handle(
+            "PUT",
+            &format!("{cms}/c3"),
+            br#"{"metadata":{"name":"c3"}}"#,
+        );
         assert_eq!(code, 201);
-        assert!(SAW_PUT_CREATE.load(std::sync::atomic::Ordering::SeqCst), "PUT-create is a CREATE");
+        assert!(
+            SAW_PUT_CREATE.load(std::sync::atomic::Ordering::SeqCst),
+            "PUT-create is a CREATE"
+        );
         assert!(!UPDATE_WITHOUT_OLD.load(std::sync::atomic::Ordering::SeqCst));
 
         // Removing the mutating webhook applies to the next write, not after the cache TTL.
-        let (code, _) = store.handle("DELETE", &format!("{base}/mutatingwebhookconfigurations/label"), b"");
+        let (code, _) = store.handle(
+            "DELETE",
+            &format!("{base}/mutatingwebhookconfigurations/label"),
+            b"",
+        );
         assert_eq!(code, 200);
         let (code, body) = store.handle("POST", cms, br#"{"metadata":{"name":"c2"}}"#);
         assert_eq!(code, 403);
         assert!(String::from_utf8_lossy(&body).contains("not mutated"));
-        let (code, _) = store.handle("DELETE", &format!("{base}/validatingwebhookconfigurations/check"), b"");
+        let (code, _) = store.handle(
+            "DELETE",
+            &format!("{base}/validatingwebhookconfigurations/check"),
+            b"",
+        );
         assert_eq!(code, 200);
     }
 
@@ -5307,10 +6014,18 @@ mod tests {
         let mut object = json!({"metadata": {"name": "x"}, "spec": {"replicas": 1}});
         let patch = base64::engine::general_purpose::STANDARD
             .encode(r#"[{"op":"replace","path":"/spec/replicas","value":3}]"#);
-        apply_webhook_patch(&mut object, &json!({"patchType": "JSONPatch", "patch": patch})).unwrap();
+        apply_webhook_patch(
+            &mut object,
+            &json!({"patchType": "JSONPatch", "patch": patch}),
+        )
+        .unwrap();
         assert_eq!(object["spec"]["replicas"], 3);
         assert!(apply_webhook_patch(&mut object, &json!({"allowed": true})).is_ok());
-        assert!(apply_webhook_patch(&mut object, &json!({"patchType": "MergePatch", "patch": "e30="})).is_err());
+        assert!(apply_webhook_patch(
+            &mut object,
+            &json!({"patchType": "MergePatch", "patch": "e30="})
+        )
+        .is_err());
 
         let deploy = find("deployments", "apps/v1").unwrap();
         let wh = json!({"rules": [{"apiGroups": ["apps"], "operations": ["CREATE"], "resources": ["deployments"]}]});
@@ -5349,7 +6064,11 @@ mod tests {
         assert_eq!(cidrs("b"), json!(["10.244.2.0/24", "fd00:10:244:2::/64"]));
         assert_eq!(cidrs("c")[0], "10.244.3.0/24");
         // A kubelet status PUT without spec keeps the assignment.
-        let (code, _) = store.handle("PUT", "/api/v1/nodes/b", br#"{"metadata":{"name":"b"},"status":{}}"#);
+        let (code, _) = store.handle(
+            "PUT",
+            "/api/v1/nodes/b",
+            br#"{"metadata":{"name":"b"},"status":{}}"#,
+        );
         assert_eq!(code, 200);
         assert_eq!(cidrs("b")[0], "10.244.2.0/24");
         // A freed /24 is reused by the next new node.
@@ -5380,28 +6099,42 @@ mod tests {
     fn nodes_get_pod_cidrs_from_the_configured_cluster_cidr() {
         let mut store = Store::default();
         store.pod_network = crate::ipam::PodNetwork::parse("10.42.0.0/16,fd00:42::/56").unwrap();
-        let put = |name: &str, body: &str| store.handle("PUT", &format!("/api/v1/nodes/{name}"), body.as_bytes()).0;
+        let put = |name: &str, body: &str| {
+            store
+                .handle("PUT", &format!("/api/v1/nodes/{name}"), body.as_bytes())
+                .0
+        };
         let cidrs = |name: &str| {
             let (_, body) = store.handle("GET", &format!("/api/v1/nodes/{name}"), b"");
             serde_json::from_slice::<Value>(&body).unwrap()["spec"].clone()
         };
         assert_eq!(put("a", r#"{"metadata":{"name":"a"}}"#), 201);
         assert_eq!(cidrs("a")["podCIDR"], "10.42.1.0/24");
-        assert_eq!(cidrs("a")["podCIDRs"], json!(["10.42.1.0/24", "fd00:42:0:1::/64"]));
+        assert_eq!(
+            cidrs("a")["podCIDRs"],
+            json!(["10.42.1.0/24", "fd00:42:0:1::/64"])
+        );
         // A range from another network (an old kubelet's name hash) is replaced.
         let foreign = r#"{"metadata":{"name":"b"},"spec":{"podCIDRs":["10.244.7.0/24","fd00:10:244:7::/64"]}}"#;
         assert_eq!(put("b", foreign), 201);
-        assert_eq!(cidrs("b")["podCIDRs"], json!(["10.42.2.0/24", "fd00:42:0:2::/64"]));
+        assert_eq!(
+            cidrs("b")["podCIDRs"],
+            json!(["10.42.2.0/24", "fd00:42:0:2::/64"])
+        );
         // A request inside the network keeps its index, with both ranges derived from it.
         let inside = r#"{"metadata":{"name":"c"},"spec":{"podCIDRs":["10.42.9.0/24"]}}"#;
         assert_eq!(put("c", inside), 201);
-        assert_eq!(cidrs("c")["podCIDRs"], json!(["10.42.9.0/24", "fd00:42:0:9::/64"]));
+        assert_eq!(
+            cidrs("c")["podCIDRs"],
+            json!(["10.42.9.0/24", "fd00:42:0:9::/64"])
+        );
     }
 
     #[test]
     fn namespaced_configmap_creates_namespace() {
         let store = Store::default();
-        let body = br#"{"metadata":{"name":"kubeadm-config"},"data":{"ClusterConfiguration":"v1"}}"#;
+        let body =
+            br#"{"metadata":{"name":"kubeadm-config"},"data":{"ClusterConfiguration":"v1"}}"#;
         let (code, _) = store.handle(
             "PUT",
             "/api/v1/namespaces/kube-system/configmaps/kubeadm-config",
@@ -5436,7 +6169,11 @@ mod tests {
             let (code, _) = store.handle("GET", list, b"");
             assert_eq!(code, 200, "{list}");
         }
-        let (code, crds) = store.handle("GET", "/apis/apiextensions.k8s.io/v1/customresourcedefinitions", b"");
+        let (code, crds) = store.handle(
+            "GET",
+            "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+            b"",
+        );
         assert_eq!(code, 200);
         let crds: Value = serde_json::from_slice(&crds).unwrap();
         assert_eq!(crds["items"].as_array().unwrap().len(), 0);
@@ -5474,11 +6211,7 @@ mod tests {
             "reason":"Started","message":"Started container","type":"Normal",
             "lastTimestamp":"2026-05-01T12:00:00Z"
         }"#;
-        let (code, _) = store.handle(
-            "POST",
-            "/api/v1/namespaces/default/events",
-            body,
-        );
+        let (code, _) = store.handle("POST", "/api/v1/namespaces/default/events", body);
         assert_eq!(code, 201);
 
         let (code, core) = store.handle("GET", "/api/v1/namespaces/default/events", b"");
@@ -5662,7 +6395,12 @@ mod tests {
         let closed = held
             .iter_mut()
             .map(|rx| rx.try_recv())
-            .filter(|got| matches!(got, Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)))
+            .filter(|got| {
+                matches!(
+                    got,
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+                )
+            })
             .count();
         assert_eq!(closed, 48);
 
@@ -5681,12 +6419,17 @@ mod tests {
             Some(format!("admin@{hog}×15").as_str())
         );
         // Well-behaved clients are never evicted, so the next one is refused.
-        let (code, _) = store.subscribe("CovHogKind", "", "kubelet", "").unwrap_err();
+        let (code, _) = store
+            .subscribe("CovHogKind", "", "kubelet", "")
+            .unwrap_err();
         assert_eq!(code, 503);
-        assert!(others.iter_mut().chain([fresh].iter_mut()).all(|rx| matches!(
-            rx.try_recv(),
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-        )));
+        assert!(others
+            .iter_mut()
+            .chain([fresh].iter_mut())
+            .all(|rx| matches!(
+                rx.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            )));
     }
 
     #[test]
@@ -5737,18 +6480,27 @@ mod tests {
         );
         assert_eq!(code, 201);
         let created: Value = serde_json::from_slice(&created).unwrap();
-        let read = created["metadata"]["resourceVersion"].as_str().unwrap().to_string();
+        let read = created["metadata"]["resourceVersion"]
+            .as_str()
+            .unwrap()
+            .to_string();
 
         let (code, _) = b.handle(
             "PUT",
             "/api/v1/namespaces/default/configmaps/cm",
-            format!(r#"{{"metadata":{{"name":"cm","resourceVersion":"{read}"}},"data":{{"k":"b"}}}}"#).as_bytes(),
+            format!(
+                r#"{{"metadata":{{"name":"cm","resourceVersion":"{read}"}},"data":{{"k":"b"}}}}"#
+            )
+            .as_bytes(),
         );
         assert_eq!(code, 200);
         let (code, body) = a.handle(
             "PUT",
             "/api/v1/namespaces/default/configmaps/cm",
-            format!(r#"{{"metadata":{{"name":"cm","resourceVersion":"{read}"}},"data":{{"k":"a"}}}}"#).as_bytes(),
+            format!(
+                r#"{{"metadata":{{"name":"cm","resourceVersion":"{read}"}},"data":{{"k":"a"}}}}"#
+            )
+            .as_bytes(),
         );
         assert_eq!(code, 409, "{}", String::from_utf8_lossy(&body));
         let status: Value = serde_json::from_slice(&body).unwrap();
@@ -5794,7 +6546,11 @@ mod tests {
                     .to_string()
             })
             .collect();
-        assert_eq!(names.len(), 20, "generateName within one second must not collide");
+        assert_eq!(
+            names.len(),
+            20,
+            "generateName within one second must not collide"
+        );
     }
 
     #[test]
@@ -5821,7 +6577,11 @@ mod tests {
         assert_eq!(created["type"], "Opaque");
         let (_, list) = store.handle("GET", "/api/v1/secrets", b"");
         let list: Value = serde_json::from_slice(&list).unwrap();
-        assert!(list["items"].as_array().unwrap().iter().all(|s| s["type"] == "Opaque"));
+        assert!(list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["type"] == "Opaque"));
 
         let (code, svc) = store.handle(
             "PUT",
@@ -5849,7 +6609,8 @@ mod tests {
     #[test]
     fn patch_content_types_merge_keyed_lists() {
         let store = Store::default();
-        let path = "/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations/cov-patch-kinds";
+        let path =
+            "/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations/cov-patch-kinds";
         let config = json!({
             "metadata": {"name": "cov-patch-kinds"},
             "webhooks": [
@@ -5887,9 +6648,10 @@ mod tests {
 
         // Strategic merge: `$patch: delete` removes one keyed element.
         let smp = json!({"webhooks": [{"name": "b.example.com", "$patch": "delete"}]});
-        let (code, _) = with_request_context(None, Some("application/strategic-merge-patch+json"), || {
-            store.handle("PATCH", path, smp.to_string().as_bytes())
-        });
+        let (code, _) =
+            with_request_context(None, Some("application/strategic-merge-patch+json"), || {
+                store.handle("PATCH", path, smp.to_string().as_bytes())
+            });
         assert_eq!(code, 200);
         let obj = get(&store);
         assert_eq!(obj["webhooks"].as_array().unwrap().len(), 1);
@@ -5901,7 +6663,88 @@ mod tests {
             store.handle("PATCH", path, ops.to_string().as_bytes())
         });
         assert_eq!(code, 200);
-        assert_eq!(get(&store)["webhooks"][0]["clientConfig"]["url"], "https://c.invalid/v");
+        assert_eq!(
+            get(&store)["webhooks"][0]["clientConfig"]["url"],
+            "https://c.invalid/v"
+        );
+
+        // HTTPS TCP and HTTP/3 UDP share port 443; a re-apply must keep both.
+        let svc_path = "/api/v1/namespaces/default/services/cov-dual-port";
+        let service = json!({
+            "metadata": {"name": "cov-dual-port"},
+            "spec": {"ports": [
+                {"name": "https", "port": 443, "protocol": "TCP", "targetPort": "https"},
+                {"name": "http3", "port": 443, "protocol": "UDP", "targetPort": "http3"}
+            ]}
+        });
+        let (code, body) = store.handle(
+            "POST",
+            "/api/v1/namespaces/default/services",
+            service.to_string().as_bytes(),
+        );
+        assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+        let reapply = json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {"name": "cov-dual-port"},
+            "spec": {"ports": [
+                {"name": "https", "port": 443, "protocol": "TCP", "targetPort": "https"},
+                {"name": "http3", "port": 443, "protocol": "UDP", "targetPort": "http3"}
+            ]}
+        });
+        let (code, body) =
+            with_request_context(None, Some("application/strategic-merge-patch+json"), || {
+                store.handle("PATCH", svc_path, reapply.to_string().as_bytes())
+            });
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let (_, body) = store.handle("GET", svc_path, b"");
+        let saved: Value = serde_json::from_slice(&body).unwrap();
+        let ports = saved["spec"]["ports"].as_array().unwrap();
+        assert_eq!(ports.len(), 2, "{ports:?}");
+        assert!(ports
+            .iter()
+            .any(|p| p["name"] == "https" && p["protocol"] == "TCP" && p["port"] == 443));
+        assert!(ports
+            .iter()
+            .any(|p| p["name"] == "http3" && p["protocol"] == "UDP" && p["port"] == 443));
+
+        let deploy_path = "/apis/apps/v1/namespaces/default/deployments/cov-dual-port";
+        let deploy = json!({
+            "metadata": {"name": "cov-dual-port"},
+            "spec": {
+                "selector": {"matchLabels": {"app": "cov-dual-port"}},
+                "template": {
+                    "metadata": {"labels": {"app": "cov-dual-port"}},
+                    "spec": {"containers": [{"name": "ingress", "image": "ingress", "ports": [
+                        {"name": "https", "containerPort": 8443, "protocol": "TCP"},
+                        {"name": "http3", "containerPort": 8443, "protocol": "UDP"}
+                    ]}]}
+                }
+            }
+        });
+        let (code, body) = store.handle(
+            "POST",
+            "/apis/apps/v1/namespaces/default/deployments",
+            deploy.to_string().as_bytes(),
+        );
+        assert_eq!(code, 201, "{}", String::from_utf8_lossy(&body));
+        let (code, body) =
+            with_request_context(None, Some("application/strategic-merge-patch+json"), || {
+                store.handle("PATCH", deploy_path, deploy.to_string().as_bytes())
+            });
+        assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
+        let (_, body) = store.handle("GET", deploy_path, b"");
+        let saved: Value = serde_json::from_slice(&body).unwrap();
+        let ports = saved["spec"]["template"]["spec"]["containers"][0]["ports"]
+            .as_array()
+            .unwrap();
+        assert_eq!(ports.len(), 2, "{ports:?}");
+        assert!(ports
+            .iter()
+            .any(|p| p["name"] == "https" && p["protocol"] == "TCP"));
+        assert!(ports
+            .iter()
+            .any(|p| p["name"] == "http3" && p["protocol"] == "UDP"));
 
         // JSON merge patch still replaces lists wholesale.
         let merge = json!({"webhooks": [{"name": "d.example.com"}]});
@@ -6002,11 +6845,7 @@ mod tests {
             b"",
         );
         assert_eq!(code, 200);
-        let (code, _) = store.handle(
-            "GET",
-            "/api/v1/namespaces/default/configmaps/cov-cm-c",
-            b"",
-        );
+        let (code, _) = store.handle("GET", "/api/v1/namespaces/default/configmaps/cov-cm-c", b"");
         assert_eq!(code, 404);
     }
 
@@ -6031,11 +6870,13 @@ mod tests {
         );
         assert_eq!(code, 201);
         let created: Value = serde_json::from_slice(&created).unwrap();
-        assert!(created["status"]["acceptedNames"]["plural"]
-            .as_str()
-            .unwrap_or("")
-            .contains("covwidget")
-            || created["status"].is_object());
+        assert!(
+            created["status"]["acceptedNames"]["plural"]
+                .as_str()
+                .unwrap_or("")
+                .contains("covwidget")
+                || created["status"].is_object()
+        );
 
         let (code, _) = store.handle("GET", "/apis/example.com/v1", b"");
         assert_eq!(code, 200);
@@ -6060,39 +6901,88 @@ mod tests {
     fn deleting_a_namespace_removes_its_contents_then_itself() {
         let store = Store::default();
         let put = |path: &str, body: &str| store.handle("PUT", path, body.as_bytes()).0;
-        assert_eq!(put("/api/v1/namespaces/gone", r#"{"metadata":{"name":"gone"}}"#), 201);
-        put("/api/v1/namespaces/gone/configmaps/cfg", r#"{"metadata":{"name":"cfg"},"data":{"a":"b"}}"#);
-        put("/api/v1/namespaces/gone/pods/bound", r#"{"metadata":{"name":"bound"},"spec":{"nodeName":"worker"}}"#);
-        put("/api/v1/namespaces/gone/pods/pending", r#"{"metadata":{"name":"pending"},"spec":{}}"#);
-        put("/api/v1/namespaces/kept/configmaps/cfg", r#"{"metadata":{"name":"cfg"}}"#);
+        assert_eq!(
+            put("/api/v1/namespaces/gone", r#"{"metadata":{"name":"gone"}}"#),
+            201
+        );
+        put(
+            "/api/v1/namespaces/gone/configmaps/cfg",
+            r#"{"metadata":{"name":"cfg"},"data":{"a":"b"}}"#,
+        );
+        put(
+            "/api/v1/namespaces/gone/pods/bound",
+            r#"{"metadata":{"name":"bound"},"spec":{"nodeName":"worker"}}"#,
+        );
+        put(
+            "/api/v1/namespaces/gone/pods/pending",
+            r#"{"metadata":{"name":"pending"},"spec":{}}"#,
+        );
+        put(
+            "/api/v1/namespaces/kept/configmaps/cfg",
+            r#"{"metadata":{"name":"cfg"}}"#,
+        );
 
         let (code, body) = store.handle("DELETE", "/api/v1/namespaces/gone", b"");
         assert_eq!(code, 200);
         let ns: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(ns["status"]["phase"], "Terminating");
-        assert_eq!(store.handle("GET", "/api/v1/namespaces/gone/configmaps/cfg", b"").0, 404);
-        assert_eq!(store.handle("GET", "/api/v1/namespaces/gone/pods/pending", b"").0, 404);
+        assert_eq!(
+            store
+                .handle("GET", "/api/v1/namespaces/gone/configmaps/cfg", b"")
+                .0,
+            404
+        );
+        assert_eq!(
+            store
+                .handle("GET", "/api/v1/namespaces/gone/pods/pending", b"")
+                .0,
+            404
+        );
         let (_, pod) = store.handle("GET", "/api/v1/namespaces/gone/pods/bound", b"");
         let pod: Value = serde_json::from_slice(&pod).unwrap();
         assert!(pod["metadata"]["deletionTimestamp"].is_string());
-        assert_eq!(put("/api/v1/namespaces/gone/configmaps/new", r#"{"metadata":{"name":"new"}}"#), 403);
-        assert_eq!(store.handle("GET", "/api/v1/namespaces/kept/configmaps/cfg", b"").0, 200);
+        assert_eq!(
+            put(
+                "/api/v1/namespaces/gone/configmaps/new",
+                r#"{"metadata":{"name":"new"}}"#
+            ),
+            403
+        );
+        assert_eq!(
+            store
+                .handle("GET", "/api/v1/namespaces/kept/configmaps/cfg", b"")
+                .0,
+            200
+        );
 
         store.finalize_namespaces();
         assert_eq!(store.handle("GET", "/api/v1/namespaces/gone", b"").0, 200);
-        store.handle("DELETE", "/api/v1/namespaces/gone/pods/bound?gracePeriodSeconds=0", b"");
+        store.handle(
+            "DELETE",
+            "/api/v1/namespaces/gone/pods/bound?gracePeriodSeconds=0",
+            b"",
+        );
         store.finalize_namespaces();
         assert_eq!(store.handle("GET", "/api/v1/namespaces/gone", b"").0, 404);
 
-        put("/api/v1/namespaces/kube-system", r#"{"metadata":{"name":"kube-system"}}"#);
-        assert_eq!(store.handle("DELETE", "/api/v1/namespaces/kube-system", b"").0, 403);
+        put(
+            "/api/v1/namespaces/kube-system",
+            r#"{"metadata":{"name":"kube-system"}}"#,
+        );
+        assert_eq!(
+            store
+                .handle("DELETE", "/api/v1/namespaces/kube-system", b"")
+                .0,
+            403
+        );
     }
 
     #[test]
     fn updates_do_not_resurrect_deleted_objects() {
         let store = Store::default();
         let path = "/apis/batch/v1/namespaces/default/jobs/gone";
-        let (code, created) = store.handle("PUT", path, br#"{"metadata":{"name":"gone"},"spec":{}}"#);
+        let (code, created) =
+            store.handle("PUT", path, br#"{"metadata":{"name":"gone"},"spec":{}}"#);
         assert_eq!(code, 201);
         let mut fetched: Value = serde_json::from_slice(&created).unwrap();
         assert_eq!(store.handle("DELETE", path, b"").0, 200);
@@ -6145,9 +7035,15 @@ mod tests {
         assert_eq!(code, 201, "{}", String::from_utf8_lossy(&created));
         let created: Value = serde_json::from_slice(&created).unwrap();
         let stored = &created["spec"]["versions"][0]["schema"]["openAPIV3Schema"];
-        assert_eq!(stored["properties"]["spec"]["properties"]["scanner"]["properties"]["serviceAccountName"]["default"], "scanner-sa");
+        assert_eq!(
+            stored["properties"]["spec"]["properties"]["scanner"]["properties"]
+                ["serviceAccountName"]["default"],
+            "scanner-sa"
+        );
         assert!(stored["properties"]["spec"]["description"].is_null());
-        assert!(stored["properties"]["spec"]["properties"]["scanner"]["properties"]["image"].is_null());
+        assert!(
+            stored["properties"]["spec"]["properties"]["scanner"]["properties"]["image"].is_null()
+        );
 
         let (code, obj) = store.handle(
             "PUT",
@@ -6155,7 +7051,11 @@ mod tests {
             br#"{"apiVersion":"example.com/v1","kind":"DefWidget","metadata":{"name":"w1"},"spec":{"scanner":{},"ports":[{},{"protocol":"UDP"}],"mode":null,"replicas":3}}"#,
         );
         assert_eq!(code, 201, "{}", String::from_utf8_lossy(&obj));
-        let (_, got) = store.handle("GET", "/apis/example.com/v1/namespaces/default/defwidgets/w1", b"");
+        let (_, got) = store.handle(
+            "GET",
+            "/apis/example.com/v1/namespaces/default/defwidgets/w1",
+            b"",
+        );
         let got: Value = serde_json::from_slice(&got).unwrap();
         assert_eq!(got["spec"]["scanner"]["serviceAccountName"], "scanner-sa");
         assert_eq!(got["spec"]["ports"][0]["protocol"], "TCP");
@@ -6298,7 +7198,10 @@ mod tests {
         );
         assert_eq!(code, 201);
         let pod: Value = serde_json::from_slice(&pod).unwrap();
-        assert_eq!(pod["spec"]["containers"][0]["resources"]["requests"]["cpu"], "1");
+        assert_eq!(
+            pod["spec"]["containers"][0]["resources"]["requests"]["cpu"],
+            "1"
+        );
         assert_eq!(
             pod["spec"]["containers"][0]["resources"]["limits"]["cpu"],
             "2.5"
@@ -6309,7 +7212,10 @@ mod tests {
     fn openapi_v2_is_non_empty_swagger() {
         let doc = openapi_v2();
         assert_eq!(doc["swagger"], "2.0");
-        assert!(doc["info"]["version"].as_str().unwrap_or("").contains("1.38"));
+        assert!(doc["info"]["version"]
+            .as_str()
+            .unwrap_or("")
+            .contains("1.38"));
         assert!(doc["paths"].as_object().unwrap().len() > 10);
     }
 
@@ -6340,7 +7246,11 @@ mod tests {
                 "metadata": {"name": name, "namespace": "web", "labels": {"app": "ing"}},
                 "spec": {"containers": [{"name": "c", "image": "busybox"}]},
             });
-            let (code, _) = store.handle("POST", "/api/v1/namespaces/web/pods", body.to_string().as_bytes());
+            let (code, _) = store.handle(
+                "POST",
+                "/api/v1/namespaces/web/pods",
+                body.to_string().as_bytes(),
+            );
             assert_eq!(code, 201);
             let status = json!({
                 "metadata": {"name": name, "namespace": "web"},
@@ -6355,7 +7265,11 @@ mod tests {
         };
         let evict = |name: &str| {
             store
-                .handle("POST", &format!("/api/v1/namespaces/web/pods/{name}/eviction"), b"{}")
+                .handle(
+                    "POST",
+                    &format!("/api/v1/namespaces/web/pods/{name}/eviction"),
+                    b"{}",
+                )
                 .0
         };
         for name in ["a", "b", "c"] {
@@ -6473,7 +7387,10 @@ mod tests {
             "spec": {"replicas": 2, "selector": {"matchLabels": {"app": "web"}},
                      "template": {"metadata": {"labels": {"app": "web"}}, "spec": {"containers": []}}}});
         let base = "/apis/apps/v1/namespaces/default/deployments";
-        assert_eq!(store.handle("POST", base, deploy.to_string().as_bytes()).0, 201);
+        assert_eq!(
+            store.handle("POST", base, deploy.to_string().as_bytes()).0,
+            201
+        );
 
         let (code, body) = store.handle("GET", &format!("{base}/web/scale"), b"");
         assert_eq!(code, 200);
@@ -6483,18 +7400,43 @@ mod tests {
         assert_eq!(scale["status"]["selector"], "app=web");
 
         // What `kubectl scale --replicas=0` sends.
-        let (code, body) = store.handle("PATCH", &format!("{base}/web/scale"), br#"{"spec":{"replicas":0}}"#);
+        let (code, body) = store.handle(
+            "PATCH",
+            &format!("{base}/web/scale"),
+            br#"{"spec":{"replicas":0}}"#,
+        );
         assert_eq!(code, 200, "{}", String::from_utf8_lossy(&body));
         let (_, body) = store.handle("GET", &format!("{base}/web"), b"");
         let stored: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(stored["spec"]["replicas"], 0);
-        assert_eq!(stored["spec"]["selector"]["matchLabels"]["app"], "web", "rest of the spec kept");
+        assert_eq!(
+            stored["spec"]["selector"]["matchLabels"]["app"], "web",
+            "rest of the spec kept"
+        );
 
-        assert_eq!(store.handle("PATCH", &format!("{base}/web/scale"), br#"{"spec":{"replicas":-1}}"#).0, 422);
-        assert_eq!(store.handle("GET", "/api/v1/namespaces/default/pods/web/scale", b"").0, 404, "pods do not scale");
+        assert_eq!(
+            store
+                .handle(
+                    "PATCH",
+                    &format!("{base}/web/scale"),
+                    br#"{"spec":{"replicas":-1}}"#
+                )
+                .0,
+            422
+        );
+        assert_eq!(
+            store
+                .handle("GET", "/api/v1/namespaces/default/pods/web/scale", b"")
+                .0,
+            404,
+            "pods do not scale"
+        );
 
         let (_, body) = store.handle("GET", "/apis/apps/v1", b"");
-        assert!(String::from_utf8_lossy(&body).contains("deployments/scale"), "kubectl finds it via discovery");
+        assert!(
+            String::from_utf8_lossy(&body).contains("deployments/scale"),
+            "kubectl finds it via discovery"
+        );
     }
 
     #[test]
@@ -6504,15 +7446,35 @@ mod tests {
             let pod = json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": name},
                 "spec": {"nodeName": node, "terminationGracePeriodSeconds": 45,
                          "containers": [{"name": "c", "image": "busybox"}]}});
-            let (code, _) = store.handle("POST", "/api/v1/namespaces/default/pods", pod.to_string().as_bytes());
+            let (code, _) = store.handle(
+                "POST",
+                "/api/v1/namespaces/default/pods",
+                pod.to_string().as_bytes(),
+            );
             assert_eq!(code, 201);
         };
-        let get = |name: &str| store.handle("GET", &format!("/api/v1/namespaces/default/pods/{name}"), b"");
+        let get = |name: &str| {
+            store.handle(
+                "GET",
+                &format!("/api/v1/namespaces/default/pods/{name}"),
+                b"",
+            )
+        };
         // What Go kubectl sends for `kubectl delete pod x`.
-        let go_options = br#"{"kind":"DeleteOptions","apiVersion":"v1","propagationPolicy":"Background"}"#;
+        let go_options =
+            br#"{"kind":"DeleteOptions","apiVersion":"v1","propagationPolicy":"Background"}"#;
 
         create("bound", "wk-1");
-        assert_eq!(store.handle("DELETE", "/api/v1/namespaces/default/pods/bound", go_options).0, 200);
+        assert_eq!(
+            store
+                .handle(
+                    "DELETE",
+                    "/api/v1/namespaces/default/pods/bound",
+                    go_options
+                )
+                .0,
+            200
+        );
         let (code, pod) = get("bound");
         assert_eq!(code, 200, "kept until the kubelet stops it");
         let pod: Value = serde_json::from_slice(&pod).unwrap();
@@ -6521,11 +7483,29 @@ mod tests {
 
         create("forced", "wk-1");
         let force = br#"{"kind":"DeleteOptions","apiVersion":"v1","gracePeriodSeconds":0}"#;
-        assert_eq!(store.handle("DELETE", "/api/v1/namespaces/default/pods/forced", force).0, 200);
-        assert_eq!(get("forced").0, 404, "body gracePeriodSeconds=0 deletes at once");
+        assert_eq!(
+            store
+                .handle("DELETE", "/api/v1/namespaces/default/pods/forced", force)
+                .0,
+            200
+        );
+        assert_eq!(
+            get("forced").0,
+            404,
+            "body gracePeriodSeconds=0 deletes at once"
+        );
 
         create("unbound", "");
-        assert_eq!(store.handle("DELETE", "/api/v1/namespaces/default/pods/unbound", go_options).0, 200);
+        assert_eq!(
+            store
+                .handle(
+                    "DELETE",
+                    "/api/v1/namespaces/default/pods/unbound",
+                    go_options
+                )
+                .0,
+            200
+        );
         assert_eq!(get("unbound").0, 404, "no kubelet to wait for");
     }
 
@@ -6538,7 +7518,13 @@ mod tests {
         assert_eq!(pod_delete_grace(&pod("wk-1", "Failed"), Some(30)), 0);
         assert_eq!(pod_delete_grace(&pod("wk-1", "Succeeded"), None), 0);
         assert_eq!(pod_delete_grace(&pod("", "Pending"), Some(30)), 0);
-        assert_eq!(requested_grace("dryRun=All&gracePeriodSeconds=7", br#"{"gracePeriodSeconds":1}"#), Some(7));
+        assert_eq!(
+            requested_grace(
+                "dryRun=All&gracePeriodSeconds=7",
+                br#"{"gracePeriodSeconds":1}"#
+            ),
+            Some(7)
+        );
         assert_eq!(requested_grace("", br#"{"gracePeriodSeconds":3}"#), Some(3));
         assert_eq!(requested_grace("", b""), None);
     }

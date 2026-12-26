@@ -407,7 +407,9 @@ data:
            ttl 30
         }
         prometheus :9153
-        forward . /etc/resolv.conf {
+        # Public resolvers first. Lab DNS can NXDOMAIN names such as
+        # sid.ns.cloudflare.com, which cert-manager DNS-01 must resolve.
+        forward . 1.1.1.1 8.8.8.8 /etc/resolv.conf {
            max_concurrent 1000
         }
         cache 30

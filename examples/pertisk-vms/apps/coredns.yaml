@@ -48,7 +48,7 @@ data:
            ttl 30
         }
         prometheus :9153
-        forward . 10.1.1.10 {
+        forward . 1.1.1.1 8.8.8.8 10.1.1.10 {
            max_concurrent 1000
         }
         cache 30
